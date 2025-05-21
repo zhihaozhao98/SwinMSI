@@ -1,0 +1,245 @@
+import os
+import sys
+import torch
+import numpy as np
+import gc
+
+# 导入自定义模块
+from config import *
+from data_utils.imzml_processing import pair_files
+from data_utils.dataset import MSIPatchDatasetOverlapping, batch_norm_collate
+from models.unet import UNet
+from losses import compute_loss
+from training import train_model, plot_loss_curves
+from torch.utils.data import Dataset, DataLoader
+from tqdm import tqdm
+from torch import nn, optim
+
+if __name__ == '__main__':
+    try:
+        reference_mzs = np.load(REF_MZ_FILE)
+        print(f"Loaded reference m/z list with {len(reference_mzs)} peaks from {REF_MZ_FILE}")
+        # Ensure m/z values are unique if needed
+        unique_ref_mzs = np.unique(reference_mzs)
+        if len(unique_ref_mzs) < len(reference_mzs):
+            print(f"Warning: Found {len(reference_mzs) - len(unique_ref_mzs)} duplicate m/z values in the reference list.")
+        reference_mzs = unique_ref_mzs # Use unique values
+        print(f"Using {len(reference_mzs)} unique reference m/z peaks.")
+        if len(reference_mzs) == 0:
+            raise ValueError("Reference m/z list is empty after loading/uniquifying.")
+
+    except FileNotFoundError:
+        print(f"Error: Reference m/z file not found at {REF_MZ_FILE}")
+        exit(1)
+    except Exception as e:
+        print(f"Error loading or processing reference m/z file: {e}")
+        exit(1)
+
+    file_pairs = pair_files(IMZML_FOLDER, LR_SUFFIX)
+    if not file_pairs:
+        print("No HR/LR file pairs found. Exiting.")
+        exit(1)
+
+    # === 新增：用户交互式选择数据加载方式 ===
+    print("\n=== 数据加载选项 ===")
+    print("1. 从之前保存的预处理数据加载")
+    print("2. 重新处理数据")
+    
+    while True:
+        choice = input("请选择数据加载方式 [1/2]: ").strip()
+        if choice in ['1', '2']:
+            break
+        print("无效的选择，请输入1或2")
+    
+    data_load_path = None
+    data_save_path = None
+    
+    if choice == '1':
+        # 用户选择加载已处理的数据
+        print("\n您选择了从预处理数据加载。")
+        default_path = os.path.join(IMZML_FOLDER, f"preprocessed_data_df{DOWNSAMPLE_FACTOR}.pkl")
+        
+        if os.path.exists(default_path):
+            use_default = input(f"检测到默认路径的数据文件：{default_path}\n是否使用此文件? [Y/n]: ").strip().lower()
+            if use_default == '' or use_default == 'y':
+                data_load_path = default_path
+                print(f"将使用默认路径: {data_load_path}")
+            else:
+                data_load_path = input("请输入预处理数据文件的路径: ").strip()
+                if not os.path.exists(data_load_path):
+                    print(f"警告: 指定的文件 {data_load_path} 不存在！")
+                    retry = input("是否重新输入路径? [Y/n]: ").strip().lower()
+                    if retry == '' or retry == 'y':
+                        data_load_path = input("请输入预处理数据文件的路径: ").strip()
+                    else:
+                        print("将重新处理数据。")
+                        choice = '2'  # 重置为重新处理数据的选项
+        else:
+            print(f"未找到默认路径下的数据文件: {default_path}")
+            data_load_path = input("请输入预处理数据文件的路径: ").strip()
+            if not os.path.exists(data_load_path):
+                print(f"警告: 指定的文件 {data_load_path} 不存在！")
+                retry = input("是否重新输入路径? [Y/n]: ").strip().lower()
+                if retry == '' or retry == 'y':
+                    data_load_path = input("请输入预处理数据文件的路径: ").strip()
+                else:
+                    print("将重新处理数据。")
+                    choice = '2'  # 重置为重新处理数据的选项
+    
+    if choice == '2':
+        # 用户选择重新处理数据
+        print("\n您选择了重新处理数据。")
+        save_choice = input("处理完成后是否保存预处理数据以便将来使用? [Y/n]: ").strip().lower()
+        if save_choice == '' or save_choice == 'y':
+            default_save_path = os.path.join(IMZML_FOLDER, f"preprocessed_data_df{DOWNSAMPLE_FACTOR}.pkl")
+            print(f"默认保存路径: {default_save_path}")
+            use_default_save = input("是否使用此默认路径? [Y/n]: ").strip().lower()
+            if use_default_save == '' or use_default_save == 'y':
+                data_save_path = default_save_path
+            else:
+                data_save_path = input("请输入保存路径: ").strip()
+                # 确保目录存在
+                save_dir = os.path.dirname(data_save_path)
+                if save_dir and not os.path.exists(save_dir):
+                    create_dir = input(f"目录 {save_dir} 不存在，是否创建? [Y/n]: ").strip().lower()
+                    if create_dir == '' or create_dir == 'y':
+                        os.makedirs(save_dir, exist_ok=True)
+                        print(f"已创建目录: {save_dir}")
+    
+    # --- 创建数据集和数据加载器 ---
+    try:
+        # 实例化主数据集，包括归一化策略和加载/保存路径
+        norm_strategy = 'mixed'  # 'patch', 'image', 'channel', 'batch'
+        print(f"使用归一化策略: {norm_strategy}")
+        
+        full_dataset = MSIPatchDatasetOverlapping(
+            file_pairs, reference_mzs,
+            PATCH_SIZE_LR, PATCH_SIZE_HR,
+            STEP_LR, STEP_HR, DOWNSAMPLE_FACTOR,
+            train_ratio=TRAIN_RATIO,
+            val_ratio=VAL_RATIO,
+            random_seed=RANDOM_SEED,
+            norm_strategy=norm_strategy,
+            load_path=data_load_path,
+            save_path=data_save_path
+        )
+    
+        # 获取训练、验证和测试子集
+        train_dataset = full_dataset.get_train_dataset()
+        val_dataset = full_dataset.get_val_dataset()
+        test_dataset = full_dataset.get_test_dataset()
+    
+        # 创建DataLoader
+        num_workers = 0
+        # 根据归一化策略决定是否使用自定义的collate_fn
+        collate_fn = batch_norm_collate if norm_strategy == 'batch' else None
+        
+        train_dataloader = DataLoader(
+            train_dataset, batch_size=BATCH_SIZE, shuffle=True, 
+            num_workers=num_workers, pin_memory=True if DEVICE=='cuda' else False,
+            collate_fn=collate_fn
+        )
+        
+        val_dataloader = DataLoader(
+            val_dataset, batch_size=BATCH_SIZE, shuffle=False, 
+            num_workers=num_workers, pin_memory=True if DEVICE=='cuda' else False,
+            collate_fn=collate_fn
+        )
+        
+        test_dataloader = DataLoader(
+            test_dataset, batch_size=BATCH_SIZE, shuffle=False, 
+            num_workers=num_workers, pin_memory=True if DEVICE=='cuda' else False,
+            collate_fn=collate_fn
+        )
+    
+        print(f"创建了数据加载器:")
+        print(f" - 训练集: {len(train_dataset)} 样本, {len(train_dataloader)} 批次")
+        print(f" - 验证集: {len(val_dataset)} 样本, {len(val_dataloader)} 批次")
+        print(f" - 测试集: {len(test_dataset)} 样本, {len(test_dataloader)} 批次")
+    
+    except ValueError as e:
+        print(f"创建数据集或DataLoader时出错: {e}")
+        exit(1)
+    except Exception as e:
+        print(f"数据集/DataLoader创建过程中发生意外错误: {e}")
+        import traceback
+        traceback.print_exc()
+        exit(1)
+
+    # --- Initialize Model, Criterion, Optimizer ---
+    model = UNet(n_channels_in=1, n_channels_out=1, bilinear=True, dropout_p=0.3).to(DEVICE)
+    # Check model parameter count
+    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"模型参数量: {num_params:,}")
+
+    criterion = nn.MSELoss() # Mean Squared Error for regression task
+    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
+    # Consider a learning rate scheduler for potentially better convergence
+    # scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.1) # Example
+
+    # --- Train the Model ---
+    try:
+        train_losses, val_losses, test_losses = train_model(
+            model,
+            train_dataloader,
+            val_dataloader,
+            criterion,
+            optimizer,
+            NUM_EPOCHS,
+            DEVICE,
+            test_dataloader,
+            loss_type='comprehensive'  # 使用综合损失函数
+        )
+    except Exception as e:
+        print(f"\n训练过程中发生错误: {e}")
+        import traceback
+        traceback.print_exc()
+        error_model_save_path = os.path.join(IMZML_FOLDER, "unet_superres_model_ERROR.pth")
+        torch.save(model.state_dict(), error_model_save_path)
+        print(f"因错误中断训练，当前模型状态已保存到 {error_model_save_path}")
+        exit(1)
+
+    # --- Save the Final Model ---
+    # Note: The best model based on validation loss was already saved during training
+    final_model_save_path = os.path.join(IMZML_FOLDER, "unet_superres_model_final.pth")
+    torch.save(model.state_dict(), final_model_save_path)
+    print(f"最终模型已保存到 {final_model_save_path}")
+    print(f"最佳验证模型保存在 unet_superres_best_model.pth (验证损失: {min(val_losses):.6f})")
+
+    # --- Plot Loss Curves ---
+    loss_plot_path = os.path.join(IMZML_FOLDER, "training_validation_loss_curves.png")
+    # 使用已定义的plot_loss_curves函数代替重复代码
+    plot_loss_curves(train_losses, val_losses, test_losses, loss_plot_path)
+
+    # --- Final Evaluation on Test Set ---
+    print("\n--- 开始在测试集上评估最终模型 ---")
+    # Load the best model for final evaluation
+    best_model_path = os.path.join(IMZML_FOLDER, "unet_superres_best_model.pth")
+    if os.path.exists(best_model_path):
+         print(f"加载最佳验证模型: {best_model_path}")
+         model.load_state_dict(torch.load(best_model_path, map_location=DEVICE))
+    else:
+         print("警告: 未找到最佳验证模型文件，将使用训练结束时的最终模型进行评估。")
+         # model already contains the final state
+
+    model.eval() # Set model to evaluation mode
+    test_loss = 0.0
+    with torch.no_grad():
+        progress_bar_test = tqdm(test_dataloader, desc="评估测试集", leave=False)
+        for lr_patches, hr_patches in progress_bar_test:
+            lr_patches = lr_patches.to(DEVICE)
+            hr_patches = hr_patches.to(DEVICE)
+
+            outputs = model(lr_patches)
+            loss = compute_loss(outputs, hr_patches, loss_type='comprehensive')
+            test_loss += loss.item()
+            progress_bar_test.set_postfix({'Loss': f"{loss.item():.6f}"})
+
+
+    if len(test_dataloader) > 0:
+         avg_test_loss = test_loss / len(test_dataloader)
+         print(f"\n测试集上的最终平均损失 (MSE): {avg_test_loss:.6f}")
+    else:
+         print("测试集为空，无法计算测试损失。")
+
+    print("--- 脚本执行完毕 ---")

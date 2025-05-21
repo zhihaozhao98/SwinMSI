@@ -1,0 +1,35 @@
+import os
+import torch
+
+# 路径配置
+IMZML_FOLDER = r"D:\metaspace data\downsampled-2-average\6-filter_spatial_coherence\6.3-filtered\sc_filtered_100_thr"
+REF_MZ_FILE = r"D:\metaspace data\downsampled-2-average\6-filter_spatial_coherence\6.2-filtered_mzs\peaks_above_10_sc.npy"
+LR_SUFFIX = "_downsampled_2_average.imzML"
+
+# 数据处理配置
+DOWNSAMPLE_FACTOR = 2
+PATCH_SIZE_LR = 32
+PATCH_SIZE_HR = PATCH_SIZE_LR * DOWNSAMPLE_FACTOR
+STEP_FACTOR = 0.75
+STEP_LR = int(PATCH_SIZE_LR * STEP_FACTOR)
+STEP_HR = int(PATCH_SIZE_HR * STEP_FACTOR)
+MAX_PATCHES_PER_FILE = 500000
+MZ_CHANNEL_BATCH_SIZE = 10
+
+# 数据集划分配置
+TRAIN_RATIO = 0.7
+VAL_RATIO = 0.2
+RANDOM_SEED = 42
+
+# 训练配置
+BATCH_SIZE = 16
+LEARNING_RATE = 1e-4
+NUM_EPOCHS = 100
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# 显示配置信息的函数
+def print_config():
+    print(f"使用设备: {DEVICE}")
+    print(f"配置: PATCH_SIZE_LR={PATCH_SIZE_LR}, PATCH_SIZE_HR={PATCH_SIZE_HR}, STEP_LR={STEP_LR}, STEP_HR={STEP_HR}")
+    print(f"数据集划分: 训练集={TRAIN_RATIO*100:.0f}%, 验证集={VAL_RATIO*100:.0f}%, 测试集={(1-TRAIN_RATIO-VAL_RATIO)*100:.0f}%")
+    print(f"DOWNSAMPLE_FACTOR={DOWNSAMPLE_FACTOR}")
