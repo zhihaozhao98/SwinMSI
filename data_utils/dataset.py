@@ -19,8 +19,10 @@ class MSIPatchDatasetOverlapping(Dataset):
                  downsample_factor,
                  train_ratio=0.7, val_ratio=0.2, random_seed=42,
                  norm_strategy='patch',
-                 load_path=None, save_path=None):  # 添加加载和保存路径参数
+                 global_scale_factor=None,  # 新增：全局缩放因子
+                 load_path=None, save_path=None):  
         
+        self.global_scale_factor = global_scale_factor  # 新增：存储全局缩放因子        
         self.file_pairs = file_pairs
         self.reference_mzs = reference_mzs
         self.patch_size_lr = patch_size_lr
@@ -32,6 +34,9 @@ class MSIPatchDatasetOverlapping(Dataset):
         # 新增：归一化策略
         self.norm_strategy = norm_strategy
         print(f"使用归一化策略: {norm_strategy}")
+        if norm_strategy == 'absolute':
+            print(f"将保留绝对强度信息" + 
+                  (f", 全局缩放因子: {global_scale_factor}" if global_scale_factor else ""))
         
         # Store ratios
         if not (0 < train_ratio < 1 and 0 < val_ratio < 1 and (train_ratio + val_ratio) < 1):
@@ -539,6 +544,45 @@ class MSIPatchDatasetOverlapping(Dataset):
                 min_val_hr, max_val_hr = hr_tensor.min(), hr_tensor.max()
                 hr_tensor = (hr_tensor - min_val_hr) / (max_val_hr - min_val_hr + 1e-8) if max_val_hr > min_val_hr else torch.zeros_like(hr_tensor)
         
+        elif self.norm_strategy == 'absolute':
+            # 绝对强度保留模式
+            if idx < len(self.patch_source_info):
+                hr_path, lr_path = self.patch_source_info[idx]
+                
+                # 仅处理异常值，保留绝对强度
+                if torch.isnan(lr_tensor).any() or torch.isinf(lr_tensor).any():
+                    lr_tensor = torch.nan_to_num(lr_tensor, nan=0.0, 
+                                                posinf=torch.max(lr_tensor[~torch.isinf(lr_tensor)]), 
+                                                neginf=0.0)
+                    
+                if torch.isnan(hr_tensor).any() or torch.isinf(hr_tensor).any():
+                    hr_tensor = torch.nan_to_num(hr_tensor, nan=0.0, 
+                                                posinf=torch.max(hr_tensor[~torch.isinf(hr_tensor)]), 
+                                                neginf=0.0)
+                
+                # 可选：应用轻微的全局缩放以避免数值过大
+                # 但保持HR和LR之间的强度比例关系
+                if self.global_scale_factor is not None:
+                    lr_tensor = lr_tensor * self.global_scale_factor
+                    hr_tensor = hr_tensor * self.global_scale_factor
+
+        elif self.norm_strategy == 'joint_scale':
+            # 对HR和LR使用相同的归一化参数，保留它们之间的相对比例
+            if idx < len(self.patch_source_info):
+                hr_path, lr_path = self.patch_source_info[idx]
+                
+                # 计算联合的最大最小值
+                joint_min = min(torch.min(lr_tensor).item(), torch.min(hr_tensor).item())
+                joint_max = max(torch.max(lr_tensor).item(), torch.max(hr_tensor).item())
+                
+                # 应用相同的归一化参数
+                if joint_max > joint_min:
+                    lr_tensor = (lr_tensor - joint_min) / (joint_max - joint_min + 1e-8)
+                    hr_tensor = (hr_tensor - joint_min) / (joint_max - joint_min + 1e-8)
+                else:
+                    lr_tensor = torch.zeros_like(lr_tensor)
+                    hr_tensor = torch.zeros_like(hr_tensor)
+
         elif self.norm_strategy == 'channel':
             # m/z通道级归一化不是很适用，因为我们已经是单通道patch
             # 这里我们仍然使用图像级归一化，但实际应用中需要根据具体情况调整

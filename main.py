@@ -3,6 +3,7 @@ import sys
 import torch
 import numpy as np
 import gc
+import time
 
 # 导入自定义模块
 from config import *
@@ -105,6 +106,14 @@ if __name__ == '__main__':
                     if create_dir == '' or create_dir == 'y':
                         os.makedirs(save_dir, exist_ok=True)
                         print(f"已创建目录: {save_dir}")
+            
+            # 添加保存警告提示
+            if data_save_path:
+                print("\n⚠️ 警告: 数据保存可能需要较长时间")
+                print(f"  • 有大量样本(可能超过80万个)需要保存")
+                print(f"  • 根据您的系统性能，这可能需要几分钟到几十分钟不等")
+                print(f"  • 保存过程中请勿关闭程序")
+                print(f"  • 保存路径: {data_save_path}\n")
     
     # --- 创建数据集和数据加载器 ---
     try:
@@ -112,6 +121,12 @@ if __name__ == '__main__':
         norm_strategy = 'mixed'  # 'patch', 'image', 'channel', 'batch'
         print(f"使用归一化策略: {norm_strategy}")
         
+        # 记录开始时间
+        start_time = time.time()
+        
+        print("开始处理数据集，这可能需要一些时间...")
+        
+        # 不传递未知参数
         full_dataset = MSIPatchDatasetOverlapping(
             file_pairs, reference_mzs,
             PATCH_SIZE_LR, PATCH_SIZE_HR,
@@ -119,10 +134,20 @@ if __name__ == '__main__':
             train_ratio=TRAIN_RATIO,
             val_ratio=VAL_RATIO,
             random_seed=RANDOM_SEED,
-            norm_strategy=norm_strategy,
+            norm_strategy='absolute',
+            global_scale_factor=0.01,
             load_path=data_load_path,
             save_path=data_save_path
         )
+        
+        # 计算加载/处理时间
+        processing_time = time.time() - start_time
+        print(f"数据处理完成，耗时: {processing_time:.2f}秒 ({processing_time/60:.2f}分钟)")
+        
+        # 如果保存操作正在进行或完成，提供反馈
+        if data_save_path:
+            print(f"如果数据保存看起来卡住了，请耐心等待。大量数据保存可能需要几分钟到几十分钟。")
+            print(f"保存文件到: {data_save_path}")
     
         # 获取训练、验证和测试子集
         train_dataset = full_dataset.get_train_dataset()
