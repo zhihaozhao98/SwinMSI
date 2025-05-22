@@ -39,7 +39,7 @@ def multi_scale_training(model, lr_patches, hr_patches, criterion, device):
     return total_loss, outputs
 
 # --- 修改train_model函数，使用改进的训练策略 ---
-def train_model(model, train_dataloader, val_dataloader, criterion, optimizer, num_epochs, device, test_dataloader=None, loss_type='comprehensive'):
+def train_model(model, train_dataloader, val_dataloader, criterion, optimizer, num_epochs, device, test_dataloader=None, loss_type='mse'):
     """使用改进的训练策略训练模型"""
     model.to(device)
     train_losses = []
@@ -168,34 +168,73 @@ def train_model(model, train_dataloader, val_dataloader, criterion, optimizer, n
 # --- 修改后的损失曲线绘制函数 ---
 def plot_loss_curves(train_losses, val_losses, test_losses=None, save_path=None):
     """Plots the training, validation, and optionally test loss curves."""
-    epochs = range(1, len(train_losses) + 1)
-    plt.figure(figsize=(10, 6))
-    plt.plot(epochs, train_losses, 'bo-', label='Training Loss')
-    plt.plot(epochs, val_losses, 'ro-', label='Validation Loss')
-    if test_losses:
-        plt.plot(epochs, test_losses, 'go-', label='Test Loss')
-    plt.title('Training, Validation and Test Loss')
-    plt.xlabel('Epochs')
-    plt.ylabel('Loss')
-    plt.legend()
-    plt.grid(True)
-    
-    if save_path:
-        try:
-            plt.savefig(save_path, dpi=300)
-            print(f"损失曲线已保存到: {save_path}")
+    print("开始绘制损失曲线...")
+    try:
+        epochs = range(1, len(train_losses) + 1)
+        plt.figure(figsize=(10, 6))
+        plt.plot(epochs, train_losses, 'bo-', label='Training Loss')
+        plt.plot(epochs, val_losses, 'ro-', label='Validation Loss')
+        if test_losses:
+            plt.plot(epochs, test_losses, 'go-', label='Test Loss')
+        plt.title('Training, Validation and Test Loss')
+        plt.xlabel('Epochs')
+        plt.ylabel('Loss')
+        plt.legend()
+        plt.grid(True)
+        
+        if save_path:
+            # 首先确保目录存在
+            save_dir = os.path.dirname(save_path)
+            if save_dir and not os.path.exists(save_dir):
+                os.makedirs(save_dir, exist_ok=True)
+                print(f"创建目录: {save_dir}")
+                
+            # 保存图像
+            try:
+                plt.savefig(save_path, dpi=300)
+                print(f"损失曲线已保存到: {save_path}")
+            except Exception as e:
+                print(f"保存损失曲线图像时出错: {e}")
+                print(f"尝试使用不同路径...")
+                alt_path = os.path.join(os.path.expanduser("~"), "loss_curve.png")
+                try:
+                    plt.savefig(alt_path, dpi=300)
+                    print(f"损失曲线已保存到备用路径: {alt_path}")
+                except Exception as e2:
+                    print(f"备用路径保存也失败: {e2}")
             
             # 保存CSV数据
-            csv_path = save_path.replace('.png', '.csv')
-            with open(csv_path, 'w') as f:
-                f.write("epoch,train_loss,val_loss" + (",test_loss" if test_losses else "") + "\n")
-                for i, (train_loss, val_loss) in enumerate(zip(train_losses, val_losses)):
-                    line = f"{i+1},{train_loss},{val_loss}"
-                    if test_losses and i < len(test_losses):
-                        line += f",{test_losses[i]}"
-                    f.write(line + "\n")
-            print(f"损失数据已保存到: {csv_path}")
-        except Exception as e:
-            print(f"保存损失曲线或数据时出错: {e}")
-    
-    plt.close()
+            try:
+                csv_path = save_path.replace('.png', '.csv')
+                with open(csv_path, 'w') as f:
+                    f.write("epoch,train_loss,val_loss" + (",test_loss" if test_losses else "") + "\n")
+                    for i, (train_loss, val_loss) in enumerate(zip(train_losses, val_losses)):
+                        line = f"{i+1},{train_loss},{val_loss}"
+                        if test_losses and i < len(test_losses):
+                            line += f",{test_losses[i]}"
+                        f.write(line + "\n")
+                print(f"损失数据已保存到: {csv_path}")
+            except Exception as e:
+                print(f"保存CSV数据时出错: {e}")
+                print(f"尝试使用不同路径...")
+                alt_csv_path = os.path.join(os.path.expanduser("~"), "loss_data.csv")
+                try:
+                    with open(alt_csv_path, 'w') as f:
+                        f.write("epoch,train_loss,val_loss" + (",test_loss" if test_losses else "") + "\n")
+                        for i, (train_loss, val_loss) in enumerate(zip(train_losses, val_losses)):
+                            line = f"{i+1},{train_loss},{val_loss}"
+                            if test_losses and i < len(test_losses):
+                                line += f",{test_losses[i]}"
+                            f.write(line + "\n")
+                    print(f"损失数据已保存到备用路径: {alt_csv_path}")
+                except Exception as e2:
+                    print(f"备用路径保存CSV也失败: {e2}")
+    except Exception as e:
+        print(f"绘制损失曲线时出错: {e}")
+        import traceback
+        traceback.print_exc()
+    finally:
+        try:
+            plt.close()
+        except:
+            pass

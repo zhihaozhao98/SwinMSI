@@ -1,4 +1,7 @@
 import os
+os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
+
+import os
 import sys
 import torch
 import numpy as np
@@ -213,7 +216,7 @@ if __name__ == '__main__':
             NUM_EPOCHS,
             DEVICE,
             test_dataloader,
-            loss_type='comprehensive'  # 使用综合损失函数
+            loss_type='mse'  # 使用综合损失函数
         )
     except Exception as e:
         print(f"\n训练过程中发生错误: {e}")
@@ -256,7 +259,7 @@ if __name__ == '__main__':
             hr_patches = hr_patches.to(DEVICE)
 
             outputs = model(lr_patches)
-            loss = compute_loss(outputs, hr_patches, loss_type='comprehensive')
+            loss = compute_loss(outputs, hr_patches, loss_type='mse')
             test_loss += loss.item()
             progress_bar_test.set_postfix({'Loss': f"{loss.item():.6f}"})
 

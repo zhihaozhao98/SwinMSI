@@ -23,7 +23,7 @@ RANDOM_SEED = 42
 
 # 训练配置
 BATCH_SIZE = 16
-LEARNING_RATE = 1e-4
+LEARNING_RATE = 1e-5
 NUM_EPOCHS = 100
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 

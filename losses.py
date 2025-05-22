@@ -98,7 +98,7 @@ def pytorch_psnr_loss(pred, target, epsilon=1e-8):
     return -torch.mean(psnr)
 
 # --- 扩展计算损失函数 ---
-def compute_loss(pred, target, loss_type='comprehensive'):
+def compute_loss(pred, target, loss_type='mse'):
     """
     综合损失函数，平衡局部细节和全局一致性
     
