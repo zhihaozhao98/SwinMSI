@@ -18,7 +18,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                  patch_size_lr, patch_size_hr, step_lr, step_hr,
                  downsample_factor,
                  train_ratio=0.7, val_ratio=0.2, random_seed=42,
-                 norm_strategy='patch',
+                 norm_strategy='absolute',
                  global_scale_factor=None,  # 新增：全局缩放因子
                  load_path=None, save_path=None):  
         

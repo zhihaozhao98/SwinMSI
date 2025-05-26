@@ -6,12 +6,12 @@ import matplotlib.pyplot as plt
 from tqdm import tqdm
 import os
 from losses import compute_loss, edge_aware_loss
-from config import IMZML_FOLDER
+from config import IMZML_FOLDER, LOSS_TYPE
 import torch.nn.functional as F
 import torch.optim as optim
 
 # --- 多尺度监督训练 ---
-def multi_scale_training(model, lr_patches, hr_patches, criterion, device):
+def multi_scale_training(model, lr_patches, hr_patches, loss_type, device):
     """
     在多个尺度上训练模型，增强模型泛化能力和全局一致性
     """
@@ -20,7 +20,7 @@ def multi_scale_training(model, lr_patches, hr_patches, criterion, device):
     hr_patches = hr_patches.to(device)
     
     outputs = model(lr_patches)
-    loss_original = criterion(outputs, hr_patches)
+    loss_original = compute_loss(outputs, hr_patches, loss_type=loss_type)
     
     # 缩小尺度的损失（关注全局特征）
     scale_factor = 0.5
@@ -28,7 +28,7 @@ def multi_scale_training(model, lr_patches, hr_patches, criterion, device):
     hr_small = F.interpolate(hr_patches, scale_factor=scale_factor, mode='bilinear')
     
     outputs_small = model(lr_small)
-    loss_small = criterion(outputs_small, hr_small)
+    loss_small = compute_loss(outputs_small, hr_small, loss_type=loss_type)
     
     # 边缘强调损失
     loss_edge = edge_aware_loss(outputs, hr_patches)
@@ -39,8 +39,12 @@ def multi_scale_training(model, lr_patches, hr_patches, criterion, device):
     return total_loss, outputs
 
 # --- 修改train_model函数，使用改进的训练策略 ---
-def train_model(model, train_dataloader, val_dataloader, criterion, optimizer, num_epochs, device, test_dataloader=None, loss_type='mse'):
+def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, device, test_dataloader=None, loss_type=None):
     """使用改进的训练策略训练模型"""
+    # 如果没有指定损失类型，使用全局配置
+    if loss_type is None:
+        loss_type = LOSS_TYPE
+        
     model.to(device)
     train_losses = []
     val_losses = []
@@ -60,7 +64,7 @@ def train_model(model, train_dataloader, val_dataloader, criterion, optimizer, n
     total_train_steps = len(train_dataloader)
     total_val_steps = len(val_dataloader)
 
-    print("\n--- Starting Training ---")
+    print(f"\n--- Starting Training with loss type: {loss_type} ---")
     training_start_time = time.time()
 
     for epoch in range(num_epochs):
@@ -74,14 +78,11 @@ def train_model(model, train_dataloader, val_dataloader, criterion, optimizer, n
             lr_patches = lr_patches.to(device)
             hr_patches = hr_patches.to(device)
 
-            # 使用综合损失函数
             optimizer.zero_grad()
             
             # 前向传播和损失计算
             if random.random() < 0.3:  # 30%的概率使用多尺度训练
-                loss, outputs = multi_scale_training(model, lr_patches, hr_patches, 
-                                                   lambda p, t: compute_loss(p, t, loss_type), 
-                                                   device)
+                loss, outputs = multi_scale_training(model, lr_patches, hr_patches, loss_type, device)
             else:
                 outputs = model(lr_patches)
                 loss = compute_loss(outputs, hr_patches, loss_type=loss_type)

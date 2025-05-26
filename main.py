@@ -7,6 +7,8 @@ import torch
 import numpy as np
 import gc
 import time
+import csv
+from datetime import datetime
 
 # 导入自定义模块
 from config import *
@@ -18,6 +20,92 @@ from training import train_model, plot_loss_curves
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 from torch import nn, optim
+
+# 以下只列出需要修改的函数部分
+
+def save_training_parameters(save_path=None):
+    """收集并保存所有训练相关的超参数到CSV文件"""
+    if save_path is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        save_path = os.path.join(IMZML_FOLDER, f"training_parameters_{timestamp}.csv")
+    
+    # 收集所有可配置参数
+    parameters = {
+        # 基础路径配置
+        "IMZML_FOLDER": IMZML_FOLDER,
+        "REF_MZ_FILE": REF_MZ_FILE,
+        "LR_SUFFIX": LR_SUFFIX,
+        
+        # 数据处理配置
+        "DOWNSAMPLE_FACTOR": DOWNSAMPLE_FACTOR,
+        "PATCH_SIZE_LR": PATCH_SIZE_LR,
+        "PATCH_SIZE_HR": PATCH_SIZE_HR,
+        "STEP_FACTOR": STEP_FACTOR,
+        "STEP_LR": STEP_LR,
+        "STEP_HR": STEP_HR,
+        "MAX_PATCHES_PER_FILE": MAX_PATCHES_PER_FILE,
+        "MZ_CHANNEL_BATCH_SIZE": MZ_CHANNEL_BATCH_SIZE,
+        
+        # 数据集划分配置
+        "TRAIN_RATIO": TRAIN_RATIO,
+        "VAL_RATIO": VAL_RATIO,
+        "RANDOM_SEED": RANDOM_SEED,
+        
+        # 训练配置
+        "BATCH_SIZE": BATCH_SIZE,
+        "LEARNING_RATE": LEARNING_RATE,
+        "NUM_EPOCHS": NUM_EPOCHS,
+        "DEVICE": str(DEVICE),
+        "LOSS_TYPE": LOSS_TYPE,
+        
+        # 归一化配置
+        "NORM_STRATEGY": NORM_STRATEGY,
+        "GLOBAL_SCALE_FACTOR": GLOBAL_SCALE_FACTOR,
+        
+        # 数据处理参数
+        "NORMALIZATION_STRATEGY": full_dataset.norm_strategy if hasattr(full_dataset, 'norm_strategy') else "unknown",
+        "GLOBAL_SCALE_FACTOR": full_dataset.global_scale_factor if hasattr(full_dataset, 'global_scale_factor') else None,
+        
+        # patch_has_sufficient_data 参数 (从patch_operations.py中提取)
+        "PATCH_MIN_NONZERO_RATIO": 0.0001,  # 默认值，如果修改过请更新
+        "PATCH_MIN_INTENSITY_THRESHOLD": 1e-7,  # 默认值，如果修改过请更新
+        
+        # 模型结构信息
+        "MODEL_TYPE": "UNet",
+        "MODEL_BILINEAR": True,
+        "MODEL_DROPOUT": 0.3,
+        "MODEL_PARAMS_COUNT": sum(p.numel() for p in model.parameters() if p.requires_grad),
+        
+        # 训练结果
+        "TRAINED_EPOCHS": len(train_losses),
+        "BEST_VAL_LOSS": min(val_losses) if val_losses else float('nan'),
+        "FINAL_TEST_LOSS": test_losses[-1] if test_losses else float('nan'),
+        
+        # 时间戳
+        "RUN_TIMESTAMP": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    }
+    
+    # 写入CSV文件
+    try:
+        with open(save_path, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(["Parameter", "Value"])
+            for key, value in parameters.items():
+                writer.writerow([key, value])
+        print(f"训练参数已保存到: {save_path}")
+    except Exception as e:
+        print(f"保存训练参数时出错: {e}")
+        # 尝试备用路径
+        backup_path = os.path.join(os.path.expanduser("~"), "training_params.csv")
+        try:
+            with open(backup_path, 'w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(["Parameter", "Value"])
+                for key, value in parameters.items():
+                    writer.writerow([key, value])
+            print(f"训练参数已保存到备用路径: {backup_path}")
+        except Exception as e2:
+            print(f"备用路径保存也失败: {e2}")
 
 if __name__ == '__main__':
     try:
@@ -121,15 +209,14 @@ if __name__ == '__main__':
     # --- 创建数据集和数据加载器 ---
     try:
         # 实例化主数据集，包括归一化策略和加载/保存路径
-        norm_strategy = 'mixed'  # 'patch', 'image', 'channel', 'batch'
-        print(f"使用归一化策略: {norm_strategy}")
+        # norm_strategy = 'absolute'
+        # print(f"使用归一化策略: {norm_strategy}")
         
         # 记录开始时间
         start_time = time.time()
         
         print("开始处理数据集，这可能需要一些时间...")
         
-        # 不传递未知参数
         full_dataset = MSIPatchDatasetOverlapping(
             file_pairs, reference_mzs,
             PATCH_SIZE_LR, PATCH_SIZE_HR,
@@ -137,8 +224,8 @@ if __name__ == '__main__':
             train_ratio=TRAIN_RATIO,
             val_ratio=VAL_RATIO,
             random_seed=RANDOM_SEED,
-            norm_strategy='absolute',
-            global_scale_factor=0.01,
+            norm_strategy=NORM_STRATEGY,  # 使用config中定义的归一化策略
+            global_scale_factor=GLOBAL_SCALE_FACTOR,  # 使用config中定义的全局缩放因子
             load_path=data_load_path,
             save_path=data_save_path
         )
@@ -156,7 +243,7 @@ if __name__ == '__main__':
         train_dataset = full_dataset.get_train_dataset()
         val_dataset = full_dataset.get_val_dataset()
         test_dataset = full_dataset.get_test_dataset()
-    
+        norm_strategy = full_dataset.norm_strategy
         # 创建DataLoader
         num_workers = 0
         # 根据归一化策略决定是否使用自定义的collate_fn
@@ -200,10 +287,8 @@ if __name__ == '__main__':
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"模型参数量: {num_params:,}")
 
-    criterion = nn.MSELoss() # Mean Squared Error for regression task
+    # 移除这里的 criterion 定义
     optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
-    # Consider a learning rate scheduler for potentially better convergence
-    # scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.1) # Example
 
     # --- Train the Model ---
     try:
@@ -211,12 +296,10 @@ if __name__ == '__main__':
             model,
             train_dataloader,
             val_dataloader,
-            criterion,
             optimizer,
             NUM_EPOCHS,
             DEVICE,
-            test_dataloader,
-            loss_type='mse'  # 使用综合损失函数
+            test_dataloader
         )
     except Exception as e:
         print(f"\n训练过程中发生错误: {e}")
@@ -259,10 +342,10 @@ if __name__ == '__main__':
             hr_patches = hr_patches.to(DEVICE)
 
             outputs = model(lr_patches)
-            loss = compute_loss(outputs, hr_patches, loss_type='mse')
+            # 使用全局损失类型
+            loss = compute_loss(outputs, hr_patches, loss_type=LOSS_TYPE)
             test_loss += loss.item()
             progress_bar_test.set_postfix({'Loss': f"{loss.item():.6f}"})
-
 
     if len(test_dataloader) > 0:
          avg_test_loss = test_loss / len(test_dataloader)
@@ -270,4 +353,5 @@ if __name__ == '__main__':
     else:
          print("测试集为空，无法计算测试损失。")
 
+    save_training_parameters()
     print("--- 脚本执行完毕 ---")
