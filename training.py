@@ -81,7 +81,7 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
             optimizer.zero_grad()
             
             # 前向传播和损失计算
-            if random.random() < 0.3:  # 30%的概率使用多尺度训练
+            if random.random() < 0:  # 30%的概率使用多尺度训练
                 loss, outputs = multi_scale_training(model, lr_patches, hr_patches, loss_type, device)
             else:
                 outputs = model(lr_patches)

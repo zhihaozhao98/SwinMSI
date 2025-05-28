@@ -22,7 +22,16 @@ VAL_RATIO = 0.2
 RANDOM_SEED = 42
 
 # 新增：数据归一化配置
-NORM_STRATEGY = 'absolute'  # 可选: 'absolute', 'patch', 'image', 'channel', 'joint_scale', 'batch', 'mixed'
+NORM_STRATEGY = 'patch'  # 可选: 'absolute', 'patch', 'image', 'channel', 'joint_scale', 'batch', 'mixed'
+# 归一化策略说明:
+# - 'absolute': 使用绝对值归一化，保留绝对强度，可配合全局缩放因子使用
+# - 'patch': 每个patch独立归一化
+# - 'image': 整个图像归一化
+# - 'channel': 每个m/z通道独立归一化
+# - 'joint_scale': 结合全局和局部信息进行归一化，保持HR和LR之间相对比例的联合缩放
+# - 'batch': 在批处理维度上归一化，批次级归一化（需要特殊的collate函数）
+# - 'mixed': 混合多种归一化策略，混合归一化（默认通道级和图像级的结合）
+
 GLOBAL_SCALE_FACTOR = 0.01  # 全局缩放因子，仅在某些归一化策略下使用
 
 # 训练配置
