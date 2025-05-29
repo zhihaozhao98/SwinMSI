@@ -22,7 +22,7 @@ VAL_RATIO = 0.2
 RANDOM_SEED = 42
 
 # 新增：数据归一化配置
-NORM_STRATEGY = 'patch'  # 可选: 'absolute', 'patch', 'image', 'channel', 'joint_scale', 'batch', 'mixed'
+NORM_STRATEGY = 'image'  # 可选: 'absolute', 'patch', 'image', 'channel', 'joint_scale', 'batch', 'mixed'
 # 归一化策略说明:
 # - 'absolute': 使用绝对值归一化，保留绝对强度，可配合全局缩放因子使用
 # - 'patch': 每个patch独立归一化
