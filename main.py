@@ -207,11 +207,7 @@ if __name__ == '__main__':
                 print(f"  • 保存路径: {data_save_path}\n")
     
     # --- 创建数据集和数据加载器 ---
-    try:
-        # 实例化主数据集，包括归一化策略和加载/保存路径
-        # norm_strategy = 'absolute'
-        # print(f"使用归一化策略: {norm_strategy}")
-        
+    try:        
         # 记录开始时间
         start_time = time.time()
         

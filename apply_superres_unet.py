@@ -140,19 +140,7 @@ def create_edge_weight_mask(patch_size):
     return weight_mask
 
 def reconstruct_from_patches(patches, original_shape, patch_size, step, mode='uniform'):
-    """
-    从patches重建完整图像，使用改进的融合算法
-    
-    参数:
-        patches: 图像patches列表
-        original_shape: 原始图像形状 (h, w)
-        patch_size: patch的大小
-        step: 步长
-        mode: 权重模式，可选值:
-            - 'uniform': 均匀权重 (无平滑)
-            - 'advanced': 改进的权重模式，更好的全局一致性
-            - 'gaussian': 高斯权重窗口
-    """
+    """从patches重建完整图像，修复坐标偏移问题"""
     h, w = original_shape[:2]
     
     # 创建输出图像和权重图
@@ -161,7 +149,6 @@ def reconstruct_from_patches(patches, original_shape, patch_size, step, mode='un
     
     # 根据所选模式创建权重掩码
     if mode == 'uniform':
-        # 均匀权重 - 简单的全1矩阵
         edge_weights = np.ones((patch_size, patch_size), dtype=np.float32)
     elif mode == 'gaussian':
         # 高斯权重窗口
@@ -177,7 +164,7 @@ def reconstruct_from_patches(patches, original_shape, patch_size, step, mode='un
     
     # 计算期望的patches数量
     expected_patches, patch_rows, patch_cols = calculate_expected_patches(
-        h, w, patch_size, step, with_padding=True
+        h, w, patch_size, step, with_padding=False
     )
     
     # 使用所有可用patches
@@ -247,7 +234,7 @@ def reconstruct_from_patches(patches, original_shape, patch_size, step, mode='un
     return output
 
 def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device):
-    """应用模型到整个LR图像，使用混合归一化策略并增强对比度"""
+    """应用模型到整个LR图像，修复内容偏移和右下角缺失问题"""
     h, w, c = lr_cube.shape
     hr_h, hr_w = h*DOWNSAMPLE_FACTOR, w*DOWNSAMPLE_FACTOR
     hr_cube = np.zeros((hr_h, hr_w, c), dtype=np.float32)
@@ -267,31 +254,44 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device):
         else:
             channel_mins[i], channel_maxs[i] = 0, 1
     
-    # 添加额外的边缘填充以减少边缘伪影
-    padding = patch_size // 4  # 使用1/4的patch大小作为填充
+    # 不使用额外填充，避免位置偏移
+    padding = 0
     
     for channel_idx in tqdm(range(c), desc="处理m/z通道"):
         channel_image = lr_cube[:, :, channel_idx]
         
         # 只处理含有数据的通道
         if np.max(channel_image) > 1e-6:
-            # 添加边缘填充减少边缘伪影
-            padded_image = np.pad(channel_image, ((padding, padding), (padding, padding)), mode='reflect')
+            padded_image = channel_image
+            h_img, w_img = padded_image.shape
+            patches = []
+            patch_positions = []  # 记录每个patch对应的位置
             
-            # 提取patches (包含填充)
-            patches, _ = extract_patches_overlapping(
-                padded_image.reshape(padded_image.shape[0], padded_image.shape[1], 1), 
-                patch_size, step
-            )
+            # 修改: 使用ceil函数确保覆盖整个图像
+            i_steps = int(np.ceil((h_img - patch_size + step) / step))
+            j_steps = int(np.ceil((w_img - patch_size + step) / step))
             
-            patches = [p.squeeze() for p in patches]
+            for i_step in range(i_steps):
+                for j_step in range(j_steps):
+                    i = min(i_step * step, h_img - patch_size)
+                    j = min(j_step * step, w_img - patch_size)
+                    
+                    # 确保不超出图像边界
+                    if i < 0 or j < 0 or i + patch_size > h_img or j + patch_size > w_img:
+                        continue
+                    
+                    # 提取标准patch
+                    patch = padded_image[i:i+patch_size, j:j+patch_size]
+                    patches.append(patch)
+                    patch_positions.append((i, j))  # 记录patch的起始位置
+            
             if not patches:
                 continue
                 
             # 将patches转为张量
             patches_tensor = torch.stack([torch.from_numpy(p.astype(np.float32)).unsqueeze(0) for p in patches])
             
-            # 新增: 混合归一化 (结合通道级和图像级归一化的优点)
+            # 混合归一化 (结合通道级和图像级归一化的优点)
             channel_min = channel_mins[channel_idx]
             channel_max = channel_maxs[channel_idx]
             
@@ -335,104 +335,121 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device):
             
             sr_patches = [np.maximum(p, 0) for p in sr_patches]
             
-            # 使用改进的patch重建策略，边缘更平滑
-            hr_padded = reconstruct_from_patches(
-                sr_patches, 
-                (padded_image.shape[0]*DOWNSAMPLE_FACTOR, padded_image.shape[1]*DOWNSAMPLE_FACTOR), 
-                patch_size*DOWNSAMPLE_FACTOR, 
-                step*DOWNSAMPLE_FACTOR,
-                mode='advanced'  # 使用高级权重模式
-            )
+            # 关键修改: 位置感知的patch重建
+            hr_result = np.zeros((hr_h, hr_w))
+            hr_weights = np.zeros((hr_h, hr_w))
             
-            # 移除填充，只保留有效区域
-            padding_hr = padding * DOWNSAMPLE_FACTOR
-            hr_channel = hr_padded[padding_hr:padding_hr+hr_h, padding_hr:padding_hr+hr_w]
+            for idx, (sr_patch, (i, j)) in enumerate(zip(sr_patches, patch_positions)):
+                # 计算在HR图像中的位置
+                hr_i = i * DOWNSAMPLE_FACTOR
+                hr_j = j * DOWNSAMPLE_FACTOR
+                hr_patch_size = patch_size * DOWNSAMPLE_FACTOR
+                
+                # 创建权重掩码
+                weight_mask = create_edge_weight_mask(hr_patch_size)
+                
+                # 确保不会越界
+                if hr_i + hr_patch_size > hr_h or hr_j + hr_patch_size > hr_w:
+                    # 计算有效部分大小
+                    valid_h = min(hr_patch_size, hr_h - hr_i)
+                    valid_w = min(hr_patch_size, hr_w - hr_j)
+                    
+                    # 只使用有效部分
+                    hr_result[hr_i:hr_i+valid_h, hr_j:hr_j+valid_w] += sr_patch[:valid_h, :valid_w] * weight_mask[:valid_h, :valid_w]
+                    hr_weights[hr_i:hr_i+valid_h, hr_j:hr_j+valid_w] += weight_mask[:valid_h, :valid_w]
+                else:
+                    # 完整patch
+                    hr_result[hr_i:hr_i+hr_patch_size, hr_j:hr_j+hr_patch_size] += sr_patch * weight_mask
+                    hr_weights[hr_i:hr_i+hr_patch_size, hr_j:hr_j+hr_patch_size] += weight_mask
             
-            # 新增: 对比度增强（增强图像细节而不会引入伪影）
-            # 只对有信号的区域增强对比度
-            if np.any(hr_channel > 0):
+            # 应用权重归一化
+            mask = hr_weights > 0
+            hr_result[mask] /= hr_weights[mask]
+            
+            hr_cube[:, :, channel_idx] = hr_result
+            
+            # 对比度增强（增强图像细节而不会引入伪影）
+            if np.any(hr_result > 0):
                 # 计算非零像素的分位数，用于确定合理的对比度拉伸范围
-                non_zero = hr_channel[hr_channel > 0]
+                non_zero = hr_result[hr_result > 0]
                 p_low = np.percentile(non_zero, 5) if len(non_zero) > 0 else 0
                 p_high = np.percentile(non_zero, 95) if len(non_zero) > 0 else 1
                 
                 # 只拉伸有效范围内的值，避免扩大噪声
                 if p_high > p_low:
                     # 对比度拉伸
-                    mask = (hr_channel > p_low) & (hr_channel < p_high)
+                    mask = (hr_result > p_low) & (hr_result < p_high)
                     if np.any(mask):
-                        hr_channel[mask] = (hr_channel[mask] - p_low) / (p_high - p_low) * (p_high - p_low) + p_low
+                        hr_result[mask] = (hr_result[mask] - p_low) / (p_high - p_low) * (p_high - p_low) + p_low
                         
-                    # 可选：对于强信号区域应用额外的局部增强
-                    strong_signal = hr_channel > np.mean(non_zero)
+                    # 对于强信号区域应用额外的局部增强
+                    strong_signal = hr_result > np.mean(non_zero)
                     if np.sum(strong_signal) > 100:  # 确保有足够的强信号像素
-                        # 提取强信号区域的边缘
                         try:
                             from scipy import ndimage
-                            edges = ndimage.sobel(hr_channel)
+                            edges = ndimage.sobel(hr_result)
                             # 仅在强信号区域增强边缘
-                            hr_channel = hr_channel + 0.1 * edges * strong_signal
+                            hr_result = hr_result + 0.1 * edges * strong_signal
                             # 确保值在有效范围内
-                            hr_channel = np.clip(hr_channel, 0, None)
+                            hr_result = np.clip(hr_result, 0, None)
                         except ImportError:
                             pass  # 如果没有scipy，跳过边缘增强
-            
-            hr_cube[:, :, channel_idx] = hr_channel
+                
+                hr_cube[:, :, channel_idx] = hr_result
             
             # 清理内存
-            del patches, patches_tensor, sr_patches, hr_padded
+            del patches, patches_tensor, sr_patches, hr_result, hr_weights
             gc.collect()
         
     return hr_cube
 
-def save_imzml(hr_cube, reference_mzs, output_path):
-    """将超分辨率结果保存为imzML文件"""
+def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path=None):
+    """将超分辨率结果保存为imzML文件，修复坐标轴映射问题"""
     h, w, c = hr_cube.shape
     
-    # 添加内存优化
     print(f"保存imzML文件，图像大小: {h}x{w}，通道数: {c}")
     
     # 确保参考m/z列表为numpy数组
     reference_mzs_array = np.array(reference_mzs, dtype=np.float64)
     
-    # 修改：使用与原始imzML文件兼容的方式保存数据
-    with ImzMLWriter(output_path, mz_dtype=np.float64, intensity_dtype=np.float32) as writer:
-        # 改进进度条显示
-        for y in tqdm(range(h), desc="保存imzML (行)", position=0, leave=True, ncols=100):
+    # 获取原始坐标系信息
+    x_offset = 0
+    y_offset = 0
+    if original_imzml_path:
+        try:
+            parser = ImzMLParser(original_imzml_path)
+            all_coords = np.array(parser.coordinates)
+            x_min = np.min(all_coords[:, 0])
+            y_min = np.min(all_coords[:, 1])
+            x_offset = x_min - 1
+            y_offset = y_min - 1
+            print(f"原始文件坐标偏移: x_offset={x_offset}, y_offset={y_offset}")
+        except Exception as e:
+            print(f"读取原始坐标系信息失败: {e}")
+    
+    with ImzMLWriter(output_path, mz_dtype=np.float64, intensity_dtype=np.float32, mode="processed") as writer:
+        for y in tqdm(range(h), desc="保存imzML (行)"):
             for x in range(w):
-                # 获取当前像素的数据
                 pixel_data = hr_cube[y, x, :]
+                non_zero_indices = np.where(pixel_data > 1e-4)[0]
                 
-                # 使用NumPy操作找到非零强度值（性能更好） 
-                non_zero_indices = np.where(pixel_data > 1e-6)[0]  # 使用稍大的阈值避免极小值
-                
-                # 如果有非零值
                 if len(non_zero_indices) > 0:
-                    # 直接获取对应的m/z值和强度值（更高效，减少复制操作）
-                    mzs_array = reference_mzs_array[non_zero_indices]
-                    ints_array = pixel_data[non_zero_indices]
+                    mzs_array = reference_mzs_array[non_zero_indices].astype(np.float64)
+                    ints_array = pixel_data[non_zero_indices].astype(np.float32)
                     
-                    # 确保值的类型正确
-                    mzs_array = mzs_array.astype(np.float64)
-                    ints_array = ints_array.astype(np.float32)
+                    # 关键修复: 确保坐标系统正确映射 - 数组[y,x]对应imzML(x,y)
+                    # x对应数组的列(width)，y对应数组的行(height)
+                    imzml_x = x + 1 + x_offset  # 数组列索引→imzML的x坐标
+                    imzml_y = y + 1 + y_offset  # 数组行索引→imzML的y坐标
                     
-                    # imzML坐标从1开始，注意对齐
-                    writer.addSpectrum(mzs_array, ints_array, (x+1, y+1, 1))
+                    writer.addSpectrum(mzs_array, ints_array, (imzml_x, imzml_y, 1))
                 else:
-                    # 对于没有信号的像素，添加单个参考点但使用比之前大的强度值
+                    # 空谱，添加一个极小值避免错误
                     writer.addSpectrum(
-                        np.array([reference_mzs_array[0]], dtype=np.float64), 
-                        np.array([0.0], dtype=np.float32),  # 使用0而不是极小值
-                        (x+1, y+1, 1)
+                        np.array([reference_mzs_array[0]], dtype=np.float64),
+                        np.array([0.0001], dtype=np.float32),
+                        (x + 1 + x_offset, y + 1 + y_offset, 1)
                     )
-                
-                # 每处理10个像素清理一次内存
-                if x % 100 == 0:
-                    gc.collect()
-            
-            # 每行处理完后主动清理内存
-            if y % 5 == 0:
-                gc.collect()
 
 # 添加一个新的自定义模型类，用于尝试加载不同结构的模型
 class GenericModel(torch.nn.Module):
@@ -799,7 +816,7 @@ def main():
                 return
         
         print(f"模型加载完成，使用设备: {device}")
-        
+
         # 加载输入LR图像
         lr_cube, height, width = load_imzml_to_cube(args.input, reference_mzs)
         if lr_cube is None:
@@ -866,26 +883,12 @@ def main():
             non_zero_ratio = np.count_nonzero(hr_cube) / hr_cube.size
             print(f"HR数据中非零值比例: {non_zero_ratio:.6f}")
             
-            if non_zero_ratio < 0.0001:  # 如果非零值比例过低，给出警告
-                print("警告: 超分辨率数据中非零值比例极低，可能导致生成的imzML文件缺少数据")
-                
-                # 尝试调整低于阈值的值
-                small_values = (hr_cube > 0) & (hr_cube < 1e-6)
-                if np.any(small_values):
-                    print(f"发现 {np.count_nonzero(small_values)} 个过小的非零值，尝试调整...")
-                    hr_cube[small_values] = 1e-6  # 将过小的值调整为更合理的阈值
-            
-            # 添加调试信息
+            # HR数据统计信息
             print(f"HR数据统计: 最小值={hr_cube.min()}, 最大值={hr_cube.max()}, 平均值={hr_cube.mean()}")
             
-            # 保存结果
-            save_imzml(hr_cube, reference_mzs, args.output)
+            # 使用转置后的数据保存
+            save_imzml(hr_cube, reference_mzs, args.output, args.input)
             print(f"超分辨率处理完成，结果已保存到 {args.output}")
-            
-            # 添加验证提示
-            print("建议使用以下命令验证imzML文件:")
-            print(f"1. 检查.ibd文件是否与.imzML文件在同一目录")
-            print(f"2. 尝试使用多个m/z值测试，包括原始数据中存在的m/z值")
             
         except MemoryError as me:
             print(f"保存时内存不足: {str(me)}")
