@@ -20,7 +20,7 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 # --- 配置参数 ---
 DOWNSAMPLE_FACTOR = 2
 PATCH_SIZE_LR = 32
-OVERLAP_FACTOR = 0.75 
+OVERLAP_FACTOR = 0.25 
 STEP_LR = int(PATCH_SIZE_LR * (1 - OVERLAP_FACTOR))  # 步长更大，推理时更快
 
 def parse_args():
@@ -51,7 +51,7 @@ def parse_args():
         
         # 设置默认设备和批次大小
         args.device = device
-        args.batch_size = 32
+        args.batch_size = 64
         
         # 通过文件对话框选择文件
         root = Tk()
@@ -451,190 +451,25 @@ def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path=None):
                         (x + 1 + x_offset, y + 1 + y_offset, 1)
                     )
 
-# 添加一个新的自定义模型类，用于尝试加载不同结构的模型
-class GenericModel(torch.nn.Module):
-    def __init__(self, n_channels_in=1, n_channels_out=1):
-        super(GenericModel, self).__init__()
-        self.model_type = "generic"
-        self.n_channels_in = n_channels_in
-        self.n_channels_out = n_channels_out
-        # 这是一个简单的占位符，实际上会从预训练模型中加载
-        self.layers = torch.nn.Sequential()
-        
-    def forward(self, x):
-        return self.layers(x)
-
 def load_model(model_path, device):
-    """尝试加载不同架构的模型"""
-    print(f"尝试加载模型: {model_path}")
+    """加载U-Net模型"""
+    print(f"加载模型: {model_path}")
     
-    # 首先尝试加载模型结构
     try:
-        raw_state_dict = torch.load(model_path, map_location=device)
+        # 加载模型状态字典
+        state_dict = torch.load(model_path, map_location=device)
         
-        # 检查模型格式
-        if isinstance(raw_state_dict, dict):
-            # 是否为state_dict格式
-            if all(isinstance(k, str) for k in raw_state_dict.keys()):
-                # 检查键的前缀，尝试判断模型类型
-                keys = list(raw_state_dict.keys())
-                
-                if any(k.startswith('inc.') or k.startswith('down') or k.startswith('up') for k in keys):
-                    print("检测到UNet模型结构")
-                    model = UNet(n_channels_in=1, n_channels_out=1, bilinear=True)
-                    model.load_state_dict(raw_state_dict)
-                elif any(k.startswith('layers.') for k in keys):
-                    print("检测到非UNet模型结构，将尝试加载为通用模型")
-                    model = GenericModel(n_channels_in=1, n_channels_out=1)
-                    # 为避免结构不匹配，我们不尝试加载，而是提供提示
-                    raise ValueError("模型结构不兼容: 您选择的模型似乎不是UNet结构，而是其他类型的网络架构。\n"
-                                    "请选择使用train_superres_unet.py训练的UNet模型文件。")
-                else:
-                    raise ValueError("无法识别的模型结构")
-                
-                # 将模型移到指定设备
-                model.to(device)
-                model.eval()
-                return model
-            else:
-                raise ValueError("模型文件不是有效的state_dict格式")
-        else:
-            raise ValueError("模型文件格式不支持")
-            
+        # 创建U-Net模型并加载状态
+        model = UNet(n_channels_in=1, n_channels_out=1, bilinear=True)
+        model.load_state_dict(state_dict)
+        
+        # 将模型移到指定设备并设置为评估模式
+        model.to(device)
+        model.eval()
+        return model
+        
     except Exception as e:
         print(f"加载模型时出错: {str(e)}")
-        return None
-
-def train_new_model():
-    """
-    通过GUI启动UNet模型训练过程
-    """
-    root = Tk()
-    root.withdraw()
-    
-    # 询问必要的训练参数
-    train_params = {}
-    
-    # 选择imzML文件夹
-    train_params['imzml_folder'] = filedialog.askdirectory(title="选择包含训练imzML文件的文件夹")
-    if not train_params['imzml_folder']:
-        messagebox.showinfo("训练取消", "未选择文件夹，训练已取消")
-        root.destroy()
-        return None
-    
-    # 选择参考m/z文件
-    train_params['ref_mz_file'] = filedialog.askopenfilename(title="选择参考m/z数组文件", 
-                                                           filetypes=[("NumPy数组", "*.npy")])
-    if not train_params['ref_mz_file']:
-        messagebox.showinfo("训练取消", "未选择参考m/z文件，训练已取消")
-        root.destroy()
-        return None
-    
-    # 输入必要的参数
-    train_params['lr_suffix'] = simpledialog.askstring("输入参数", "输入低分辨率文件后缀:", 
-                                                     initialvalue="_downsampled_2.imzML")
-    if train_params['lr_suffix'] is None:
-        messagebox.showinfo("训练取消", "未提供低分辨率文件后缀，训练已取消")
-        root.destroy()
-        return None
-    
-    train_params['epochs'] = simpledialog.askinteger("输入参数", "输入训练轮数:", 
-                                                   initialvalue=20, minvalue=1, maxvalue=100)
-    if train_params['epochs'] is None:
-        messagebox.showinfo("训练取消", "未提供训练轮数，训练已取消")
-        root.destroy()
-        return None
-    
-    train_params['batch_size'] = simpledialog.askinteger("输入参数", "输入批次大小:", 
-                                                       initialvalue=16, minvalue=1, maxvalue=64)
-    if train_params['batch_size'] is None:
-        messagebox.showinfo("训练取消", "未提供批次大小，训练已取消")
-        root.destroy()
-        return None
-    
-    # 询问保存模型的位置
-    train_params['model_save_path'] = filedialog.asksaveasfilename(title="选择模型保存位置", 
-                                                                 filetypes=[("PyTorch模型", "*.pth")],
-                                                                 defaultextension=".pth")
-    if not train_params['model_save_path']:
-        messagebox.showinfo("训练取消", "未选择模型保存位置，训练已取消")
-        root.destroy()
-        return None
-    
-    # 关闭对话框
-    root.destroy()
-    
-    # 确认训练参数
-    message = f"即将开始训练模型，参数如下:\n\n" \
-              f"训练数据文件夹: {train_params['imzml_folder']}\n" \
-              f"参考m/z文件: {train_params['ref_mz_file']}\n" \
-              f"低分辨率文件后缀: {train_params['lr_suffix']}\n" \
-              f"训练轮数: {train_params['epochs']}\n" \
-              f"批次大小: {train_params['batch_size']}\n" \
-              f"模型保存位置: {train_params['model_save_path']}\n\n" \
-              f"是否继续?"
-    
-    if not messagebox.askyesno("确认训练参数", message):
-        return None
-    
-    # 启动训练过程
-    print("开始训练模型...")
-    
-    try:
-        # 导入训练模块
-        train_module = importlib.import_module("train_superres_unet")
-        
-        # 修改模块中的全局变量
-        train_module.IMZML_FOLDER = train_params['imzml_folder']
-        train_module.REF_MZ_FILE = train_params['ref_mz_file']
-        train_module.LR_SUFFIX = train_params['lr_suffix']
-        train_module.NUM_EPOCHS = train_params['epochs']
-        train_module.BATCH_SIZE = train_params['batch_size']
-        
-        # 获取训练所需的组件
-        print("加载训练数据...")
-        reference_mzs = np.load(train_params['ref_mz_file'])
-        reference_mzs = np.unique(reference_mzs)
-        file_pairs = train_module.pair_files(train_params['imzml_folder'], train_params['lr_suffix'])
-        
-        if not file_pairs:
-            raise ValueError("没有找到匹配的文件对。请检查文件夹和后缀设置。")
-        
-        print(f"找到 {len(file_pairs)} 对匹配文件")
-        
-        # 创建数据集和数据加载器
-        dataset = train_module.MSIPatchDatasetOverlapping(
-            file_pairs, reference_mzs,
-            train_module.PATCH_SIZE_LR, train_module.PATCH_SIZE_HR,
-            train_module.STEP_LR, train_module.STEP_HR,
-            train_module.DOWNSAMPLE_FACTOR
-        )
-        
-        dataloader = torch.utils.data.DataLoader(
-            dataset, batch_size=train_params['batch_size'], 
-            shuffle=True, num_workers=0
-        )
-        
-        # 创建模型和优化器
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model = train_module.UNet(n_channels_in=1, n_channels_out=1).to(device)
-        criterion = torch.nn.MSELoss()
-        optimizer = torch.optim.Adam(model.parameters(), lr=train_module.LEARNING_RATE)
-        
-        # 训练模型
-        print(f"开始训练模型，共 {train_params['epochs']} 轮...")
-        train_module.train_model(model, dataloader, criterion, optimizer, train_params['epochs'], device)
-        
-        # 保存模型
-        torch.save(model.state_dict(), train_params['model_save_path'])
-        print(f"模型训练完成并保存到: {train_params['model_save_path']}")
-        
-        return train_params['model_save_path']
-    
-    except Exception as e:
-        print(f"训练过程中发生错误: {str(e)}")
-        import traceback
-        traceback.print_exc()
         return None
 
 def main():
@@ -774,46 +609,25 @@ def main():
             reference_mzs = np.unique(reference_mzs)
             print(f"从参考文件中加载了 {len(reference_mzs)} 个唯一 m/z 值")
         
-        # 使用新的加载模型函数
+        # 加载U-Net模型
         model = load_model(args.model, device)
         if model is None:
-            error_msg = ("模型加载失败。\n\n"
+            error_msg = ("U-Net模型加载失败。\n\n"
                          "可能的原因:\n"
-                         "1. 选择的模型与UNet架构不兼容\n"
+                         "1. 模型文件与UNet架构不兼容\n"
                          "2. 模型是使用不同版本的PyTorch保存的\n"
                          "3. 模型文件可能已损坏\n\n"
                          "请确保选择使用train_superres_unet.py训练的UNet模型文件。")
             print(error_msg)
             
-            # 如果在GUI模式下，显示错误对话框并询问是否要训练新模型
+            # 如果在GUI模式下，显示错误对话框
             if len(sys.argv) == 1:
                 root = Tk()
                 root.withdraw()
-                
-                if messagebox.askyesno("模型加载错误", error_msg + "\n\n是否要现在训练一个新的UNet模型?"):
-                    root.destroy()
-                    # 启动训练过程
-                    new_model_path = train_new_model()
-                    
-                    # 如果成功训练了新模型，尝试重新加载
-                    if new_model_path:
-                        print(f"尝试加载新训练的模型: {new_model_path}")
-                        args.model = new_model_path
-                        model = load_model(new_model_path, device)
-                        
-                        if model is None:
-                            messagebox.showerror("错误", "无法加载新训练的模型，程序将退出。")
-                            return
-                        
-                        print("成功加载新训练的模型，继续执行...")
-                    else:
-                        messagebox.showinfo("信息", "未能成功训练新模型，程序将退出。")
-                        return
-                else:
-                    root.destroy()
-                    return
-            else:
-                return
+                messagebox.showerror("模型加载错误", error_msg)
+                root.destroy()
+            
+            return
         
         print(f"模型加载完成，使用设备: {device}")
 
