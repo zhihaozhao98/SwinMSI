@@ -1,6 +1,20 @@
 import torch
 import torch.nn.functional as F
 
+# --- 添加MAE损失函数 ---
+def mae_loss(pred, target):
+    """
+    计算平均绝对误差(MAE)损失
+    
+    Args:
+        pred: 预测值张量
+        target: 目标值张量
+    
+    Returns:
+        MAE损失值
+    """
+    return torch.mean(torch.abs(pred - target))
+
 # --- 改进边界感知损失函数 ---
 def edge_aware_loss(pred, target, edge_weight=10.0):
     """
@@ -97,6 +111,50 @@ def pytorch_psnr_loss(pred, target, epsilon=1e-8):
     # 取平均值，转为负值（因为PSNR越大越好）
     return -torch.mean(psnr)
 
+# 计算PSNR评估指标（非损失函数）
+def calculate_psnr(pred, target, max_val=1.0):
+    """
+    计算峰值信噪比(PSNR)作为评估指标
+    
+    Args:
+        pred: 预测图像张量
+        target: 目标图像张量
+        max_val: 图像可能的最大像素值(默认为1.0，假设图像已归一化)
+        
+    Returns:
+        PSNR值，越高表示质量越好
+    """
+    mse = torch.mean((pred - target) ** 2)
+    if mse == 0:
+        return float('inf')  # MSE为0表示完全相同
+    psnr = 20 * torch.log10(torch.tensor(max_val)) - 10 * torch.log10(mse)
+    return psnr.item()
+
+# 计算SSIM评估指标（非损失函数）
+def calculate_ssim(pred, target):
+    """
+    计算结构相似性指数(SSIM)作为评估指标
+    
+    Returns:
+        SSIM值，范围[0,1]，越高表示质量越好
+    """
+    C1 = (0.01 * 1) ** 2
+    C2 = (0.03 * 1) ** 2
+    
+    mu_x = F.avg_pool2d(pred, kernel_size=11, stride=1, padding=5)
+    mu_y = F.avg_pool2d(target, kernel_size=11, stride=1, padding=5)
+    
+    mu_x_sq = mu_x.pow(2)
+    mu_y_sq = mu_y.pow(2)
+    mu_xy = mu_x * mu_y
+    
+    sigma_x_sq = F.avg_pool2d(pred * pred, kernel_size=11, stride=1, padding=5) - mu_x_sq
+    sigma_y_sq = F.avg_pool2d(target * target, kernel_size=11, stride=1, padding=5) - mu_y_sq
+    sigma_xy = F.avg_pool2d(pred * target, kernel_size=11, stride=1, padding=5) - mu_xy
+    
+    ssim_map = ((2 * mu_xy + C1) * (2 * sigma_xy + C2)) / ((mu_x_sq + mu_y_sq + C1) * (sigma_x_sq + sigma_y_sq + C2))
+    return ssim_map.mean().item()
+
 # --- 扩展计算损失函数 ---
 def compute_loss(pred, target, loss_type='mse'):
     """
@@ -104,13 +162,17 @@ def compute_loss(pred, target, loss_type='mse'):
     
     loss_type选项:
     - 'mse': 传统MSE损失
+    - 'mae': 平均绝对误差损失
     - 'ssim': 结构相似性损失
     - 'edge': 边界感知损失
     - 'frequency': 频域损失
-    - 'comprehensive': 综合多种损失（默认）
+    - 'comprehensive': 综合多种损失
     """
     if loss_type == 'mse':
         return F.mse_loss(pred, target)
+        
+    elif loss_type == 'mae':
+        return mae_loss(pred, target)
     
     elif loss_type == 'ssim':
         return pytorch_ssim_loss(pred, target)

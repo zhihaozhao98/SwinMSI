@@ -13,16 +13,19 @@ from config import MZ_CHANNEL_BATCH_SIZE, MAX_PATCHES_PER_FILE
 # 导入patch操作函数
 from .patch_operations import extract_patches_overlapping, patch_has_sufficient_data, calculate_expected_patches
 
+# 只展示修改的__init__方法
+
 class MSIPatchDatasetOverlapping(Dataset):
     def __init__(self, file_pairs, reference_mzs,
                  patch_size_lr, patch_size_hr, step_lr, step_hr,
                  downsample_factor,
                  train_ratio=0.7, val_ratio=0.2, random_seed=42,
                  norm_strategy='absolute',
-                 global_scale_factor=None,  # 新增：全局缩放因子
+                 global_scale_factor=None,
+                 downsample_method='skip',  # 新增参数，默认为skip
                  load_path=None, save_path=None):  
         
-        self.global_scale_factor = global_scale_factor  # 新增：存储全局缩放因子        
+        self.global_scale_factor = global_scale_factor        
         self.file_pairs = file_pairs
         self.reference_mzs = reference_mzs
         self.patch_size_lr = patch_size_lr
@@ -30,6 +33,10 @@ class MSIPatchDatasetOverlapping(Dataset):
         self.step_lr = step_lr
         self.step_hr = step_hr
         self.downsample_factor = downsample_factor
+        self.downsample_method = downsample_method  # 存储下采样方法
+        
+        # 打印下采样方法信息
+        print(f"使用下采样方法: {downsample_method}")
         
         # 新增：归一化策略
         self.norm_strategy = norm_strategy
@@ -105,6 +112,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                 'step_lr': self.step_lr,
                 'step_hr': self.step_hr,
                 'downsample_factor': self.downsample_factor,
+                'downsample_method': self.downsample_method,  # 添加下采样方法
                 'train_ratio': self.train_ratio,
                 'val_ratio': self.val_ratio,
                 'random_seed': self.random_seed,
@@ -240,6 +248,9 @@ class MSIPatchDatasetOverlapping(Dataset):
         skipped_files = 0
         patch_index = 0
 
+        # 导入新的paired patches提取函数
+        from .patch_operations import extract_paired_patches
+
         for hr_path, lr_path in tqdm(self.file_pairs, desc="Loading Files"):
             hr_cube, lr_cube = None, None # Initialize
             hr_patches_file, lr_patches_file = [], [] # Initialize patch lists for this file pair
@@ -263,28 +274,28 @@ class MSIPatchDatasetOverlapping(Dataset):
 
                 # Check and adjust dimensions
                 if hr_h // self.downsample_factor != lr_h or hr_w // self.downsample_factor != lr_w:
-                     print(f"检测到尺寸不匹配: HR={hr_h}x{hr_w}, LR={lr_h}x{lr_w}, 期望比例={self.downsample_factor}")
-                     lr_cube_adj, hr_cube_adj, adjust_info = adjust_dimensions_for_superres(
-                         lr_cube, hr_cube, self.downsample_factor, 'both' # Use intelligent adjustment
-                     )
-                     if not adjust_info["success"]:
-                         print(f"尺寸调整失败: {adjust_info['message']}. 跳过此文件对。")
-                         skipped_files += 1
-                         continue
-                     print(f"已调整尺寸。方法: {adjust_info.get('method_used', 'N/A')} {adjust_info.get('auto_chosen_mode', '')}")
-                     print(f"调整后: HR={adjust_info['final_hr_shape']}, LR={adjust_info['final_lr_shape']}")
-                     hr_cube = hr_cube_adj # Use adjusted cubes
-                     lr_cube = lr_cube_adj
-                     # Update dimensions if needed, though original_shapes stores pre-adjustment
-                     hr_h, hr_w = adjust_info['final_hr_shape']
-                     lr_h, lr_w = adjust_info['final_lr_shape']
-                     # Verify again after adjustment
-                     if hr_h // self.downsample_factor != lr_h or hr_w // self.downsample_factor != lr_w:
-                           print(f"*** 警告: 调整后尺寸仍然不匹配! HR={hr_h}x{hr_w}, LR={lr_h}x{lr_w}. 可能导致patch数量不一致。")
+                    print(f"检测到尺寸不匹配: HR={hr_h}x{hr_w}, LR={lr_h}x{lr_w}, 期望比例={self.downsample_factor}")
+                    lr_cube_adj, hr_cube_adj, adjust_info = adjust_dimensions_for_superres(
+                        lr_cube, hr_cube, self.downsample_factor, 'both' # Use intelligent adjustment
+                    )
+                    if not adjust_info["success"]:
+                        print(f"尺寸调整失败: {adjust_info['message']}. 跳过此文件对。")
+                        skipped_files += 1
+                        continue
+                    print(f"已调整尺寸。方法: {adjust_info.get('method_used', 'N/A')} {adjust_info.get('auto_chosen_mode', '')}")
+                    print(f"调整后: HR={adjust_info['final_hr_shape']}, LR={adjust_info['final_lr_shape']}")
+                    hr_cube = hr_cube_adj # Use adjusted cubes
+                    lr_cube = lr_cube_adj
+                    # Update dimensions if needed, though original_shapes stores pre-adjustment
+                    hr_h, hr_w = adjust_info['final_hr_shape']
+                    lr_h, lr_w = adjust_info['final_lr_shape']
+                    # Verify again after adjustment
+                    if hr_h // self.downsample_factor != lr_h or hr_w // self.downsample_factor != lr_w:
+                        print(f"*** 警告: 调整后尺寸仍然不匹配! HR={hr_h}x{hr_w}, LR={lr_h}x{lr_w}. 可能导致patch数量不一致。")
 
-                # === 新增：计算并存储各种归一化参数 ===
+                # === 归一化参数计算代码保持不变 ===
                 if self.norm_strategy in ['image', 'channel']:
-                    # 1. 图像级归一化参数
+                    # 图像级归一化参数
                     hr_min = np.min(hr_cube)
                     hr_max = np.max(hr_cube)
                     if hr_max <= hr_min:
@@ -299,7 +310,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                     self.image_norm_params[lr_path] = (lr_min, lr_max)
                     print(f"图像级归一化参数 - HR: [{hr_min:.6f}, {hr_max:.6f}], LR: [{lr_min:.6f}, {lr_max:.6f}]")
                     
-                    # 2. 通道级归一化参数
+                    # 通道级归一化参数
                     if self.norm_strategy == 'channel':
                         hr_channel_params = {}
                         lr_channel_params = {}
@@ -329,48 +340,39 @@ class MSIPatchDatasetOverlapping(Dataset):
                 lr_size_mb = (lr_cube.nbytes) / (1024 * 1024)
                 print(f"HR数据大小: {hr_size_mb:.2f} MB, LR数据大小: {lr_size_mb:.2f} MB")
 
-                # Extract patches (使用记忆优化的函数)
+                # 使用新的协调提取函数替换原来的单独提取
                 max_batch_size = MZ_CHANNEL_BATCH_SIZE  # 使用配置的批处理大小
-                print(f"提取HR patches (size={self.patch_size_hr}, step={self.step_hr})...")
-                hr_patches_file, _ = extract_patches_overlapping(hr_cube, self.patch_size_hr, self.step_hr, batch_size=max_batch_size)
-                gc.collect()  # 清理HR patch提取后的内存
+                print(f"同时提取HR-LR配对patches (HR size={self.patch_size_hr}, LR size={self.patch_size_lr})...")
+                hr_patches_file, lr_patches_file, _ = extract_paired_patches(
+                    hr_cube, lr_cube, 
+                    self.patch_size_hr, self.patch_size_lr, 
+                    self.step_hr, self.step_lr, 
+                    self.downsample_factor, 
+                    batch_size=max_batch_size
+                )
+                gc.collect()  # 清理内存
 
-                print(f"提取LR patches (size={self.patch_size_lr}, step={self.step_lr})...")
-                lr_patches_file, _ = extract_patches_overlapping(lr_cube, self.patch_size_lr, self.step_lr, batch_size=max_batch_size)
-                gc.collect()  # 清理LR patch提取后的内存
-
-                print(f"原始提取 patches: HR={len(hr_patches_file)}, LR={len(lr_patches_file)}")
+                # 避免使用索引判断，直接检查获得的patches
+                print(f"配对提取 patches: HR={len(hr_patches_file)}, LR={len(lr_patches_file)}")
                 total_patches_processed += len(hr_patches_file)  # 过滤前计数
 
                 # --- Patch 过滤与配对 ---
                 if len(hr_patches_file) == len(lr_patches_file) and len(hr_patches_file) > 0:
-                    valid_indices = []
-                    # 基于内容过滤
-                    for i in range(len(hr_patches_file)):
-                        # 检查HR和LR patches是否有效
-                        if patch_has_sufficient_data(hr_patches_file[i]) and patch_has_sufficient_data(lr_patches_file[i]):
-                            valid_indices.append(i)
-
-                    filtered_count = len(hr_patches_file) - len(valid_indices)
-                    if filtered_count > 0:
-                        print(f"内容过滤: 从 {len(hr_patches_file)} 对中移除 {filtered_count} 个无效/低信息量 patches ({filtered_count/len(hr_patches_file)*100:.1f}%)")
-
-                    # 选择有效patches
-                    valid_hr_patches = [hr_patches_file[i] for i in valid_indices]
-                    valid_lr_patches = [lr_patches_file[i] for i in valid_indices]
-
+                    valid_hr_patches = hr_patches_file
+                    valid_lr_patches = lr_patches_file
+                    
                     # 如有必要限制每个文件的patches数量
                     if len(valid_hr_patches) > MAX_PATCHES_PER_FILE:
                         print(f"限制数量: 从 {len(valid_hr_patches)} 个有效 patches 中随机采样 {MAX_PATCHES_PER_FILE} 个")
                         indices = np.random.choice(len(valid_hr_patches), MAX_PATCHES_PER_FILE, replace=False)
-                        valid_hr_patches = [valid_hr_patches[i] for i in indices]
-                        valid_lr_patches = [valid_lr_patches[i] for i in indices]
+                        valid_hr_patches = valid_hr_patches[indices]
+                        valid_lr_patches = valid_lr_patches[indices]
 
                     # 将选定的patches添加到主列表
                     self.hr_patches.extend(valid_hr_patches)
                     self.lr_patches.extend(valid_lr_patches)
                     
-                    # 新增：记录每个patch的源文件信息
+                    # 记录每个patch的源文件信息
                     for _ in range(len(valid_hr_patches)):
                         # 将文件路径和m/z通道索引(如果需要)存储在元组中
                         self.patch_source_info.append((hr_path, lr_path))
@@ -383,18 +385,9 @@ class MSIPatchDatasetOverlapping(Dataset):
                 elif len(hr_patches_file) == 0 and len(lr_patches_file) == 0:
                     print(f"Warning: No patches extracted for pair {os.path.basename(hr_path)} / {os.path.basename(lr_path)}. Skipping.")
                 else:
-                    # This case indicates a potential issue in patch extraction or dimension mismatch calculation
-                    print(f"*** 严重警告: Patch 数量不匹配! ***")
-                    print(f"文件对: {os.path.basename(hr_path)} / {os.path.basename(lr_path)}")
-                    print(f"HR patches: {len(hr_patches_file)}, LR patches: {len(lr_patches_file)}")
-                    print(f"HR 尺寸: {hr_h}x{hr_w}, LR 尺寸: {lr_h}x{lr_w}")
-                    print(f"HR patch 设置: size={self.patch_size_hr}, step={self.step_hr}")
-                    print(f"LR patch 设置: size={self.patch_size_lr}, step={self.step_lr}")
-                    # Calculate expected patches again for debugging
-                    exp_hr, _, _ = calculate_expected_patches(hr_h, hr_w, self.patch_size_hr, self.step_hr)
-                    exp_lr, _, _ = calculate_expected_patches(lr_h, lr_w, self.patch_size_lr, self.step_lr)
-                    print(f"期望 patches (基于当前尺寸): HR={exp_hr}, LR={exp_lr}")
-                    print("跳过此文件对，请检查imzML文件或调整逻辑。")
+                    # 由于使用了配对提取，这种情况不应该发生
+                    print(f"*** 严重错误: 配对提取后patch数量不一致! HR={len(hr_patches_file)}, LR={len(lr_patches_file)} ***")
+                    print("跳过此文件对，请检查extract_paired_patches函数实现。")
                     skipped_files += 1
 
             except MemoryError:
@@ -671,6 +664,25 @@ class MSIPatchDatasetOverlapping(Dataset):
             if torch.isnan(hr_tensor).any() or torch.isinf(hr_tensor).any():
                 print(f"警告: 检测到HR tensor中有NaN或Inf值，进行替换")
                 hr_tensor = torch.nan_to_num(hr_tensor, nan=0.0, posinf=1.0, neginf=0.0)
+        
+        elif self.norm_strategy == 'log':
+            # 应用对数变换 log(1+x)来压缩MSI数据的大动态范围
+            epsilon = 1e-8  # 防止取对数时出现问题
+            lr_tensor = torch.log1p(lr_tensor + epsilon)  # log(1+x)
+            hr_tensor = torch.log1p(hr_tensor + epsilon)  # log(1+x)
+            
+            # 对数变换后可选应用min-max归一化到[0,1]范围
+            # 对LR张量进行min-max归一化
+            lr_min = lr_tensor.min()
+            lr_max = lr_tensor.max()
+            if lr_max > lr_min:
+                lr_tensor = (lr_tensor - lr_min) / (lr_max - lr_min)
+            
+            # 对HR张量进行min-max归一化
+            hr_min = hr_tensor.min()
+            hr_max = hr_tensor.max()
+            if hr_max > hr_min:
+                hr_tensor = (hr_tensor - hr_min) / (hr_max - hr_min)
         
         else:
             # 未知归一化策略，回退到独立patch归一化

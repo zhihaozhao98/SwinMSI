@@ -20,7 +20,7 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 # --- 配置参数 ---
 DOWNSAMPLE_FACTOR = 2
 PATCH_SIZE_LR = 32
-OVERLAP_FACTOR = 0.25 
+OVERLAP_FACTOR = 0.75  
 STEP_LR = int(PATCH_SIZE_LR * (1 - OVERLAP_FACTOR))  # 步长更大，推理时更快
 
 def parse_args():
@@ -233,8 +233,10 @@ def reconstruct_from_patches(patches, original_shape, patch_size, step, mode='un
     
     return output
 
-def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device):
-    """应用模型到整个LR图像，修复内容偏移和右下角缺失问题"""
+# 只展示修改的函数部分
+
+def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device, downsample_method='skip'):
+    """应用模型到整个LR图像，支持不同的下采样方法"""
     h, w, c = lr_cube.shape
     hr_h, hr_w = h*DOWNSAMPLE_FACTOR, w*DOWNSAMPLE_FACTOR
     hr_cube = np.zeros((hr_h, hr_w, c), dtype=np.float32)
@@ -335,7 +337,7 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device):
             
             sr_patches = [np.maximum(p, 0) for p in sr_patches]
             
-            # 关键修改: 位置感知的patch重建
+            # 关键修改: 根据下采样方法调整重建策略
             hr_result = np.zeros((hr_h, hr_w))
             hr_weights = np.zeros((hr_h, hr_w))
             
@@ -471,6 +473,158 @@ def load_model(model_path, device):
     except Exception as e:
         print(f"加载模型时出错: {str(e)}")
         return None
+
+def calculate_metrics(original, prediction, mask=None):
+    """
+    计算图像质量评估指标: PSNR, SSIM, MAE, MSE
+    
+    Args:
+        original: 原始图像
+        prediction: 预测图像
+        mask: 可选的掩码，指定要评估的区域
+        
+    Returns:
+        包含各种评估指标的字典
+    """
+    # 创建掩码 (如果未提供)
+    if mask is None:
+        mask = (original > 0) | (prediction > 0)
+    
+    # 如果没有有效像素，返回默认值
+    if not np.any(mask):
+        return {'psnr': 0, 'ssim': 0, 'mae': float('inf'), 'mse': float('inf')}
+        
+    # 提取有效区域
+    orig_valid = original[mask]
+    pred_valid = prediction[mask]
+    
+    # 计算MSE
+    mse = np.mean((orig_valid - pred_valid) ** 2)
+    
+    # 计算MAE
+    mae = np.mean(np.abs(orig_valid - pred_valid))
+    
+    # 计算PSNR
+    max_val = max(np.max(orig_valid), np.max(pred_valid))
+    if mse == 0:  # 避免除以零
+        psnr = float('inf')
+    else:
+        psnr = 20 * np.log10(max_val) - 10 * np.log10(mse)
+    
+    # 对于SSIM，我们使用PyTorch tensor计算
+    # 这里我们简化SSIM计算
+    ssim = 0.0
+    try:
+        from skimage.metrics import structural_similarity as ssim_func
+        # 归一化图像以便于计算SSIM
+        orig_norm = original / (max_val + 1e-8)
+        pred_norm = prediction / (max_val + 1e-8)
+        ssim = ssim_func(orig_norm, pred_norm, data_range=1.0, multichannel=False)
+    except:
+        # 如果skimage不可用，返回一个基本计算
+        # 这是一个简化版本，仅作为备选
+        c1 = (0.01 * max_val) ** 2
+        c2 = (0.03 * max_val) ** 2
+        
+        orig_mean = np.mean(orig_valid)
+        pred_mean = np.mean(pred_valid)
+        
+        orig_var = np.var(orig_valid)
+        pred_var = np.var(pred_valid)
+        
+        cov = np.mean((orig_valid - orig_mean) * (pred_valid - pred_mean))
+        
+        numerator = (2 * orig_mean * pred_mean + c1) * (2 * cov + c2)
+        denominator = (orig_mean**2 + pred_mean**2 + c1) * (orig_var + pred_var + c2)
+        
+        ssim = numerator / denominator if denominator != 0 else 0
+    
+    return {
+        'psnr': psnr,
+        'ssim': ssim,
+        'mae': mae,
+        'mse': mse
+    }
+
+def evaluate_hr_cube(hr_cube, original_hr_cube=None):
+    """
+    评估HR图像立方体质量，如果提供了原始HR，则与之比较。
+    
+    Args:
+        hr_cube: 生成的高分辨率图像立方
+        original_hr_cube: 可选的原始高分辨率图像立方体(真值)
+        
+    Returns:
+        包含评估结果的字典
+    """
+    # 如果未提供原始HR进行比较，仅返回基本统计信息
+    if original_hr_cube is None:
+        # 计算基本统计量
+        non_zero = hr_cube[hr_cube > 0]
+        stats = {
+            'min': hr_cube.min(),
+            'max': hr_cube.max(),
+            'mean': hr_cube.mean(),
+            'median': np.median(hr_cube),
+            'non_zero_mean': non_zero.mean() if len(non_zero) > 0 else 0,
+            'non_zero_count': len(non_zero),
+            'total_elements': hr_cube.size,
+            'non_zero_ratio': len(non_zero) / hr_cube.size
+        }
+        return {'type': 'stats_only', 'stats': stats}
+    
+    # 确保维度匹配
+    h, w, c = hr_cube.shape
+    orig_h, orig_w, orig_c = original_hr_cube.shape
+    
+    if h != orig_h or w != orig_w or c != orig_c:
+        print(f"警告：HR维度({h}x{w}x{c})与原始HR维度({orig_h}x{orig_w}x{orig_c})不匹配")
+        # 裁剪到较小的尺寸
+        min_h = min(h, orig_h)
+        min_w = min(w, orig_w)
+        min_c = min(c, orig_c)
+        hr_cube = hr_cube[:min_h, :min_w, :min_c]
+        original_hr_cube = original_hr_cube[:min_h, :min_w, :min_c]
+    
+    # 计算每个通道的评估指标
+    channel_metrics = []
+    for i in tqdm(range(c), desc="评估通道"):
+        hr_channel = hr_cube[:, :, i]
+        orig_channel = original_hr_cube[:, :, i]
+        
+        # 创建掩码 (非零像素)
+        mask = (hr_channel > 0) | (orig_channel > 0)
+        
+        if np.any(mask):
+            metrics = calculate_metrics(orig_channel, hr_channel, mask)
+            channel_metrics.append(metrics)
+        else:
+            # 跳过空通道
+            channel_metrics.append({
+                'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0
+            })
+    
+    # 计算平均指标（仅考虑有效通道）
+    valid_channels = 0
+    avg_metrics = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
+    
+    for metrics in channel_metrics:
+        if metrics['psnr'] > 0:  # 有效通道
+            for key in avg_metrics:
+                avg_metrics[key] += metrics[key]
+            valid_channels += 1
+    
+    if valid_channels > 0:
+        for key in avg_metrics:
+            avg_metrics[key] /= valid_channels
+    
+    return {
+        'type': 'full_comparison',
+        'average_metrics': avg_metrics,
+        'channel_metrics': channel_metrics,
+        'valid_channels': valid_channels,
+        'total_channels': c
+    }
 
 def main():
     try:
@@ -716,6 +870,58 @@ def main():
             # 清理内存
             del hr_cube
             gc.collect()
+
+        # 检测是否需要进行PSNR评估
+        if len(sys.argv) == 1:  # GUI模式
+            # 添加评估选项对话框
+            root = Tk()
+            root.withdraw()
+            
+            # 如果启用评估，用户可以选择原始HR进行比较
+            evaluate_option = messagebox.askyesno("评估选项", 
+                                                "是否要计算PSNR等评估指标？\n\n如果选择是，您将需要提供原始高分辨率imzML文件进行比较。")
+            
+            if evaluate_option:
+                print("请选择用于比较的原始高分辨率imzML文件...")
+                original_hr_path = filedialog.askopenfilename(
+                    title="选择原始高分辨率imzML文件", 
+                    filetypes=[("imzML文件", "*.imzML")]
+                )
+                
+                if original_hr_path:
+                    print(f"加载原始HR文件进行比较: {original_hr_path}")
+                    # 加载原始HR数据
+                    original_hr_cube, orig_hr_height, orig_hr_width = load_imzml_to_cube(
+                        original_hr_path, reference_mzs
+                    )
+                    
+                    # 评估生成的HR数据
+                    print("计算评估指标...")
+                    eval_results = evaluate_hr_cube(hr_cube, original_hr_cube)
+                    
+                    # 输出评估结果
+                    print("\n===== 评估结果 =====")
+                    print(f"平均PSNR: {eval_results['average_metrics']['psnr']:.2f} dB")
+                    print(f"平均SSIM: {eval_results['average_metrics']['ssim']:.4f}")
+                    print(f"平均MAE: {eval_results['average_metrics']['mae']:.6f}")
+                    print(f"平均MSE: {eval_results['average_metrics']['mse']:.6f}")
+                    print(f"有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}")
+                    
+                    # 保存评估结果
+                    eval_output_path = args.output.replace('.imzML', '_evaluation.txt')
+                    with open(eval_output_path, 'w') as f:
+                        f.write("超分辨率重建评估结果\n")
+                        f.write("====================\n\n")
+                        f.write(f"原始HR文件: {original_hr_path}\n")
+                        f.write(f"重建HR文件: {args.output}\n\n")
+                        f.write(f"平均PSNR: {eval_results['average_metrics']['psnr']:.4f} dB\n")
+                        f.write(f"平均SSIM: {eval_results['average_metrics']['ssim']:.4f}\n")
+                        f.write(f"平均MAE: {eval_results['average_metrics']['mae']:.6f}\n")
+                        f.write(f"平均MSE: {eval_results['average_metrics']['mse']:.6f}\n\n")
+                        f.write(f"有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}\n")
+                    
+                    print(f"评估结果已保存到: {eval_output_path}")
+
     except SystemExit as e:
         # 检查是否是用户主动退出（如在文件选择中取消）
         if e.code != 0:
@@ -728,6 +934,7 @@ def main():
             print("  --ref_mz: 参考m/z数组文件路径")
             print("  --batch_size: 推理批次大小 (默认: 32)")
             print("  --device: 使用设备，可选 'cuda' 或 'cpu' (默认: cuda)")
+
     except Exception as e:
         error_msg = f"发生错误: {str(e)}"
         print(error_msg)

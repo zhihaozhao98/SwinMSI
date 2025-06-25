@@ -220,8 +220,9 @@ if __name__ == '__main__':
             train_ratio=TRAIN_RATIO,
             val_ratio=VAL_RATIO,
             random_seed=RANDOM_SEED,
-            norm_strategy=NORM_STRATEGY,  # 使用config中定义的归一化策略
-            global_scale_factor=GLOBAL_SCALE_FACTOR,  # 使用config中定义的全局缩放因子
+            norm_strategy=NORM_STRATEGY,
+            global_scale_factor=GLOBAL_SCALE_FACTOR,
+            downsample_method=DOWNSAMPLE_METHOD,  # 新增参数
             load_path=data_load_path,
             save_path=data_save_path
         )

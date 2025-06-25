@@ -2,6 +2,8 @@ import numpy as np
 import gc
 from skimage.util import view_as_windows
 from config import MZ_CHANNEL_BATCH_SIZE
+import math
+from tqdm import tqdm
 
 def calculate_expected_patches(image_height, image_width, patch_size, step, with_padding=True):
     """
@@ -40,85 +42,231 @@ def calculate_expected_patches(image_height, image_width, patch_size, step, with
     total_patches = patches_h * patches_w
     return total_patches, patches_h, patches_w
 
-def extract_patches_overlapping(data_cube, patch_size, step, batch_size=None):
+def extract_paired_patches(hr_cube, lr_cube, hr_patch_size, lr_patch_size, 
+                           hr_step, lr_step, downsample_factor, batch_size=10, debug=False):
     """
-    从数据立方体中提取指定大小的重叠patches (m/z通道优先)，使用0填充处理边缘。
-    增加批处理支持，减少内存消耗。
-
+    同时从HR和LR数据立方体提取对应的patch对，确保空间位置一一对应
+    改进版：使用实际计算的HR/LR比例而非固定下采样因子
+    
     参数:
-    - data_cube: 输入数据立方体 (height, width, channels)
-    - patch_size: patch的大小 (正方形)
-    - step: 在提取相邻patch时的步长
-    - batch_size: 每次处理的通道数量，默认None表示一次处理所有通道
+    - hr_cube: 高分辨率数据立方体 (height, width, channels)
+    - lr_cube: 低分辨率数据立方体 (height, width, channels)
+    - hr_patch_size: HR patch的大小
+    - lr_patch_size: LR patch的大小
+    - hr_step: HR步长
+    - lr_step: LR步长
+    - downsample_factor: 下采样因子（参考值）
+    - batch_size: 批处理大小
+    - debug: 是否开启调试信息
+    
+    返回:
+    - hr_patches: HR patches列表
+    - lr_patches: LR patches列表
+    - positions: 位置信息列表 [(hr_y, hr_x, channel_idx, lr_y, lr_x), ...]
     """
-    if data_cube is None:
-        return [], (0, 0, 0)  # Return empty list and original shape
-
-    h, w, c = data_cube.shape
-    original_shape = (h, w, c)  # Store original shape before padding
-
-    # --- 计算填充量 ---
-    pad_h = patch_size // 2
-    pad_w = patch_size // 2
-
-    expected_patches, _, _ = calculate_expected_patches(h, w, patch_size, step)
-
-    # 单个通道提取的patch数量
-    patches_per_channel = ((h + 2*pad_h - patch_size) // step + 1) * ((w + 2*pad_w - patch_size) // step + 1)
-    approx_memory_per_channel_mb = (patches_per_channel * patch_size * patch_size * 4) / (1024 * 1024)
-
-    # 如果未指定batch_size，则估算一个合适的值
-    if batch_size is None:
-        # 假设我们最多使用1GB内存
-        max_memory_mb = 1000
-        batch_size = max(1, int(max_memory_mb / approx_memory_per_channel_mb))
-        batch_size = min(batch_size, c)  # 不超过总通道数
-        # 使用硬编码值控制batch_size上限
-        batch_size = min(batch_size, MZ_CHANNEL_BATCH_SIZE)
-        # print(f"自动设置batch_size={batch_size}") # Can be verbose
-
-    patches_list = []
-
-    # 批处理通道
-    for batch_start in range(0, c, batch_size):
-        batch_end = min(batch_start + batch_size, c)
-        batch_patches = []
-
-        # 处理当前批次的通道
-        for i in range(batch_start, batch_end):
-            channel_image = data_cube[:, :, i]
-
-            # --- 应用反射填充 ---
-            padded_channel_image = np.pad(channel_image, ((pad_h, pad_h), (pad_w, pad_w)), mode='constant', constant_values=0)
-
-            # --- 使用 view_as_windows 提取重叠 patches ---
-            try:
-                patches_ch = view_as_windows(padded_channel_image, (patch_size, patch_size), step=step)
-
-                # 调整形状为 (num_patches, patch_h, patch_w)
-                num_patches_h, num_patches_w, _, _ = patches_ch.shape
-                patches_ch_flat = patches_ch.reshape(num_patches_h * num_patches_w, patch_size, patch_size)
-
-                # 将patches添加到当前批次列表
-                batch_patches.extend(list(patches_ch_flat))
-
-                # 清理中间变量
-                del patches_ch, patches_ch_flat
-
-            except MemoryError:
-                print(f"警告: 处理通道 {i} 时内存不足，尝试减小batch_size或增加step")
-                if len(batch_patches) > 0:
-                    print(f"保存当前已提取的 {len(batch_patches)} 个patches")
-                    patches_list.extend(batch_patches)
-                    batch_patches = []
+    if hr_cube is None or lr_cube is None or len(hr_cube.shape) < 3 or len(lr_cube.shape) < 3:
+        raise ValueError("Invalid input data cube")
+    
+    hr_h, hr_w, c = hr_cube.shape
+    lr_h, lr_w, _ = lr_cube.shape
+    
+    # 计算实际的HR和LR尺寸比例，而非使用理论下采样因子
+    hr_lr_h_ratio = hr_h / lr_h
+    hr_lr_w_ratio = hr_w / lr_w
+    
+    # 验证HR和LR尺寸关系
+    if debug:
+        print(f"HR尺寸: {hr_h}x{hr_w}, LR尺寸: {lr_h}x{lr_w}")
+        print(f"实际比例 - 行: {hr_lr_h_ratio:.2f}, 列: {hr_lr_w_ratio:.2f}")
+        print(f"参考下采样因子: {downsample_factor}")
+        
+        # 检查数据基本特性
+        hr_nonzero = np.count_nonzero(hr_cube > 1e-7)
+        lr_nonzero = np.count_nonzero(lr_cube > 1e-7)
+        print(f"HR非零元素: {hr_nonzero}/{hr_cube.size} ({hr_nonzero/hr_cube.size:.6f})")
+        print(f"LR非零元素: {lr_nonzero}/{lr_cube.size} ({lr_nonzero/lr_cube.size:.6f})")
+    
+    if abs(hr_lr_h_ratio - downsample_factor) > 0.5 or abs(hr_lr_w_ratio - downsample_factor) > 0.5:
+        print(f"警告: HR和LR尺寸关系与下采样因子 {downsample_factor} 相差较大")
+        print(f"实际比例 - 行: {hr_lr_h_ratio:.2f}, 列: {hr_lr_w_ratio:.2f}")
+        print(f"将使用实际比例而非理论下采样因子")
+    
+    # 初始化列表
+    hr_patches = []
+    lr_patches = []
+    positions = []
+    
+    # 计算总批次数
+    total_batches = math.ceil(c / batch_size)
+    
+    # 计算HR可以提取的patch数
+    hr_rows = max(0, (hr_h - hr_patch_size) // hr_step + 1)
+    hr_cols = max(0, (hr_w - hr_patch_size) // hr_step + 1)
+    
+    if debug:
+        print(f"计算得到的HR grid: {hr_rows}x{hr_cols} = {hr_rows*hr_cols} patches")
+    
+    # 创建HR patch位置网格
+    hr_positions = []
+    for i in range(hr_rows):
+        y = min(i * hr_step, hr_h - hr_patch_size)
+        for j in range(hr_cols):
+            x = min(j * hr_step, hr_w - hr_patch_size)
+            hr_positions.append((y, x))
+    
+    # 跟踪统计信息
+    valid_channels = 0
+    skipped_channels = 0
+    valid_patches = 0
+    failed_hr_checks = 0
+    failed_lr_checks = 0
+    boundary_issues = 0
+    
+    # 对每个通道批次提取patch对
+    for batch_idx in tqdm(range(total_batches), desc=f"提取HR-LR patch对", leave=False):
+        # 计算当前批次的通道范围
+        start_ch = batch_idx * batch_size
+        end_ch = min((batch_idx + 1) * batch_size, c)
+        
+        # 提取当前批次的通道
+        hr_batch = hr_cube[:, :, start_ch:end_ch]
+        lr_batch = lr_cube[:, :, start_ch:end_ch]
+        
+        # 对于每个通道提取patch对
+        for ch_idx in range(end_ch - start_ch):
+            hr_data = hr_batch[:, :, ch_idx]
+            lr_data = lr_batch[:, :, ch_idx]
+            
+            # 跳过全为0或接近为0的通道
+            hr_max = np.max(hr_data)
+            lr_max = np.max(lr_data)
+            if hr_max <= 1e-7 or lr_max <= 1e-7:
+                skipped_channels += 1
                 continue
-
-        # 将当前批次的patches添加到总列表
-        patches_list.extend(batch_patches)
-        del batch_patches
+                
+            valid_channels += 1
+            
+            # 对于每个HR位置，提取对应的HR和LR patch
+            for hr_y, hr_x in hr_positions:
+                # 提取HR patch
+                hr_patch = hr_data[hr_y:hr_y+hr_patch_size, hr_x:hr_x+hr_patch_size].copy()
+                
+                # 使用实际比例计算对应的LR位置
+                lr_y = int(hr_y / hr_lr_h_ratio)
+                lr_x = int(hr_x / hr_lr_w_ratio)
+                
+                # 确保LR patch不会超出边界
+                if lr_y + lr_patch_size <= lr_h and lr_x + lr_patch_size <= lr_w:
+                    # 提取LR patch
+                    lr_patch = lr_data[lr_y:lr_y+lr_patch_size, lr_x:lr_x+lr_patch_size].copy()
+                    
+                    # 使用宽松的阈值检查patch有效性
+                    hr_valid = patch_has_sufficient_data(hr_patch, min_nonzero_ratio=0.00005, 
+                                                        min_intensity_threshold=1e-8)
+                    lr_valid = patch_has_sufficient_data(lr_patch, min_nonzero_ratio=0.00005, 
+                                                        min_intensity_threshold=1e-8)
+                    
+                    # 仅添加两者都含有有效数据的patch对
+                    if hr_valid and lr_valid:
+                        hr_patches.append(hr_patch)
+                        lr_patches.append(lr_patch)
+                        positions.append((hr_y, hr_x, start_ch + ch_idx, lr_y, lr_x))
+                        valid_patches += 1
+                    else:
+                        if not hr_valid:
+                            failed_hr_checks += 1
+                        if not lr_valid:
+                            failed_lr_checks += 1
+                else:
+                    boundary_issues += 1
+        
+        # 清理当前批次的内存
+        del hr_batch, lr_batch
         gc.collect()
+    
+    if debug or len(hr_patches) == 0:
+        print(f"\n处理统计:")
+        print(f"  有效通道数: {valid_channels}/{c} (跳过: {skipped_channels})")
+        print(f"  边界问题数: {boundary_issues}")
+        print(f"  HR patch验证未通过: {failed_hr_checks}")
+        print(f"  LR patch验证未通过: {failed_lr_checks}")
+        print(f"  提取有效patch对数: {valid_patches}")
+    
+    if len(hr_patches) == 0:
+        print(f"警告: 未提取到任何有效的patch对，检查输入数据。")
+        
+        # 提供诊断信息
+        if debug:
+            # 尝试采样数据查看分布
+            sample_channels = min(3, c)
+            for ch in range(sample_channels):
+                hr_slice = hr_cube[:, :, ch]
+                lr_slice = lr_cube[:, :, ch]
+                print(f"通道 {ch} 样本:")
+                print(f"  HR: 最大值={np.max(hr_slice):.8f}, 非零占比={np.count_nonzero(hr_slice > 1e-7)/hr_slice.size:.6f}")
+                print(f"  LR: 最大值={np.max(lr_slice):.8f}, 非零占比={np.count_nonzero(lr_slice > 1e-7)/lr_slice.size:.6f}")
+        
+        return [], [], []
+    
+    print(f"成功提取了 {len(hr_patches)} 对HR-LR patches")
+    return np.array(hr_patches) if hr_patches else [], np.array(lr_patches) if lr_patches else [], positions
 
-    return patches_list, original_shape
+def extract_patches_overlapping(cube, patch_size, step, batch_size=10):
+    """
+    从数据立方体提取重叠的patch，使用内存优化的批处理方法
+    """
+    if cube is None or len(cube.shape) < 3:
+        raise ValueError("Invalid input data cube")
+        
+    h, w, c = cube.shape
+    patches = []
+    positions = []
+    
+    # 计算总批次数
+    total_batches = math.ceil(c / batch_size)
+    
+    # 对每个通道批次提取patch
+    for batch_idx in tqdm(range(total_batches), desc=f"提取patches (size={patch_size}, step={step})", leave=False):
+        # 计算当前批次的通道范围
+        start_ch = batch_idx * batch_size
+        end_ch = min((batch_idx + 1) * batch_size, c)
+        
+        # 仅提取当前批次的通道
+        batch_cube = cube[:, :, start_ch:end_ch]
+        
+        # 对于每个通道提取patch
+        for channel_idx in range(end_ch - start_ch):
+            channel_data = batch_cube[:, :, channel_idx]
+            
+            # 跳过全为0的通道
+            if np.max(channel_data) <= 1e-7:
+                continue
+                
+            # 计算可以提取的patch数
+            rows = (h - patch_size) // step + 1 + ((h - patch_size) % step > 0)
+            cols = (w - patch_size) // step + 1 + ((w - patch_size) % step > 0)
+            
+            # 提取当前通道的所有patch
+            for i in range(rows):
+                y = min(i * step, h - patch_size)
+                for j in range(cols):
+                    x = min(j * step, w - patch_size)
+                    patch = channel_data[y:y+patch_size, x:x+patch_size].copy()
+                    
+                    # 仅添加含有有效数据的patch
+                    if np.max(patch) > 1e-7:
+                        patches.append(patch)
+                        positions.append((y, x, start_ch + channel_idx))
+        
+        # 清理当前批次的内存
+        del batch_cube
+        gc.collect()
+    
+    if len(patches) == 0:
+        print(f"警告: 未提取到任何有效的patches，检查输入数据立方体 (形状={cube.shape})，patch_size={patch_size}, step={step}")
+        return [], []
+        
+    return np.array(patches), positions
 
 def reconstruct_from_patches_avg(patches, original_shape, patch_size, step):
     """
@@ -205,23 +353,85 @@ def reconstruct_from_patches_avg(patches, original_shape, patch_size, step):
 
 def patch_has_sufficient_data(patch, min_nonzero_ratio=0.0001, min_intensity_threshold=1e-7):
     """
-    检查patch是否包含足够的有效数据
-
-    参数:
-    - patch: 输入patch (2D numpy数组)
-    - min_nonzero_ratio: 最小非零像素比例 (默认5%)
-    - min_intensity_threshold: 最小强度阈值，低于此值被视为零 (默认1e-6)
-
-    返回:
-    - bool: 如果patch包含足够的有效数据则返回True，否则返回False
+    判断一个patch是否包含足够的有效数据
     """
+    # 检查patch是否为None或空数组
     if patch is None or patch.size == 0:
         return False
-
+        
+    # 检查是否有NaN或Inf值
+    if np.isnan(patch).any() or np.isinf(patch).any():
+        return False
+        
     # 计算非零像素比例
-    nonzero_pixels = np.sum(patch > min_intensity_threshold)
-    nonzero_ratio = nonzero_pixels / patch.size
+    nonzero_ratio = np.sum(patch > min_intensity_threshold) / patch.size
+    
+    # 检查最大值是否大于阈值，避免只有噪声的patch
+    max_value = np.max(patch)
+    
+    # 返回是否有足够的非零像素和足够的信号强度
+    return nonzero_ratio >= min_nonzero_ratio and max_value > min_intensity_threshold
 
-    is_valid = nonzero_ratio >= min_nonzero_ratio
+def calculate_expected_patches(h, w, patch_size, step, with_padding=False):
+    """
+    计算给定维度和参数下期望的patch数量
+    """
+    if with_padding:
+        # 如果使用填充，则可能会在边缘额外提取patch
+        rows = math.ceil((h - patch_size) / step) + 1
+        cols = math.ceil((w - patch_size) / step) + 1
+    else:
+        # 不使用填充，确保patch完全在图像内
+        rows = (h - patch_size) // step + 1 + ((h - patch_size) % step > 0)
+        cols = (w - patch_size) // step + 1 + ((w - patch_size) % step > 0)
+        
+        # 确保不会超出图像边界
+        rows = min(rows, (h - patch_size) // step + 1)
+        cols = min(cols, (w - patch_size) // step + 1)
+    
+    return rows * cols, rows, cols
 
-    return is_valid
+def generate_skip_downsampled_data(hr_cube, factor=2):
+    """
+    通过跳采样（skip sampling）生成低分辨率数据
+    
+    参数:
+        hr_cube: 高分辨率数据立方体 (height, width, channels)
+        factor: 下采样因子，默认为2（每隔一个像素取一个值）
+        
+    返回:
+        lr_cube: 低分辨率数据立方体
+    """
+    h, w, c = hr_cube.shape
+    lr_h, lr_w = h // factor, w // factor
+    lr_cube = np.zeros((lr_h, lr_w, c), dtype=hr_cube.dtype)
+    
+    # 使用跳采样 - 每隔factor个像素取一个值
+    for i in range(lr_h):
+        for j in range(lr_w):
+            lr_cube[i, j, :] = hr_cube[i * factor, j * factor, :]
+    
+    return lr_cube
+
+def generate_average_downsampled_data(hr_cube, factor=2):
+    """
+    通过区域平均（average pooling）生成低分辨率数据
+    
+    参数:
+        hr_cube: 高分辨率数据立方体 (height, width, channels)
+        factor: 下采样因子，默认为2（2x2区域取平均）
+        
+    返回:
+        lr_cube: 低分辨率数据立方体
+    """
+    h, w, c = hr_cube.shape
+    lr_h, lr_w = h // factor, w // factor
+    lr_cube = np.zeros((lr_h, lr_w, c), dtype=hr_cube.dtype)
+    
+    # 使用区域平均
+    for i in range(lr_h):
+        for j in range(lr_w):
+            area = hr_cube[i*factor:(i+1)*factor, j*factor:(j+1)*factor, :]
+            lr_cube[i, j, :] = np.mean(area, axis=(0, 1))
+    
+    return lr_cube

@@ -32,10 +32,19 @@ def load_imzml_to_cube(imzml_path, reference_mzs):
         print(f"Warning: No coordinates found in {imzml_path}. Skipping.")
         return None, None, None
 
-    # 获取图像尺寸 (需要+1，因为坐标从1开始)
-    max_x = max(coord[0] for coord in p.coordinates)
-    max_y = max(coord[1] for coord in p.coordinates)
-    height, width = max_y, max_x
+    # 获取图像尺寸 - 找出坐标的最小值和最大值
+    x_coords = [coord[0] for coord in p.coordinates]
+    y_coords = [coord[1] for coord in p.coordinates]
+    
+    min_x, max_x = min(x_coords), max(x_coords)
+    min_y, max_y = min(y_coords), max(y_coords)
+    
+    # 计算实际尺寸（包括边界点）
+    width = max_x - min_x + 1
+    height = max_y - min_y + 1
+    
+    print(f"图像坐标范围: X[{min_x}-{max_x}], Y[{min_y}-{max_y}], 尺寸: {height}x{width}")
+    
     num_mzs = len(reference_mzs)
 
     # 创建数据立方体，初始化为0
@@ -80,10 +89,16 @@ def load_imzml_to_cube(imzml_path, reference_mzs):
                          break # Take the first match for simplicity
                      pos += 1
 
-            # Assign collected intensities to the data cube
-            if 1 <= y <= height and 1 <= x <= width:
+            # 将原始坐标减去最小值来获取偏移量
+            cube_y = y - min_y
+            cube_x = x - min_x
+            
+            # 确保坐标在有效范围内
+            if 0 <= cube_y < height and 0 <= cube_x < width:
                 for mz_idx, intensity in pixel_intensities.items():
-                    data_cube[y - 1, x - 1, mz_idx] = intensity
+                    data_cube[cube_y, cube_x, mz_idx] = intensity
+            else:
+                print(f"警告: 坐标 ({x},{y}) 超出计算范围 ([0-{width-1}],[0-{height-1}])")
 
         except Exception as e:
             print(f"Error processing pixel {idx} (coord: {x},{y},{z}) in {os.path.basename(imzml_path)}: {e}")
