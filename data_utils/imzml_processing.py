@@ -4,19 +4,59 @@ import numpy as np
 from pyimzml.ImzMLParser import ImzMLParser
 from tqdm import tqdm
 
-def pair_files(folder, lr_suffix):
-    """查找文件夹中所有LR文件并配对相应的HR文件"""
-    lr_files = glob.glob(os.path.join(folder, f"*{lr_suffix}"))
+def pair_files(lr_folder, hr_folder, lr_suffix):
+    """
+    查找LR文件夹中所有LR文件并在HR文件夹中配对相应的HR文件
+    
+    参数:
+    - lr_folder: 低分辨率文件所在文件夹
+    - hr_folder: 高分辨率文件所在文件夹
+    - lr_suffix: LR文件的后缀，用于识别LR文件并推断对应的HR文件名
+    
+    返回:
+    - file_pairs: 配对的(hr_path, lr_path)元组列表
+    """
+    # 检查是否包含方法名的后缀格式
+    if "_{method}" in lr_suffix:
+        print(f"检测到后缀包含方法标识，正在尝试匹配调整后的文件名")
+        # 如果包含方法标识，则尝试简化后缀
+        simple_suffix = lr_suffix.replace("_{method}", "")
+        lr_files = glob.glob(os.path.join(lr_folder, f"*{simple_suffix}"))
+        if not lr_files:
+            # 如果找不到简化后缀的文件，回退到原始后缀
+            print(f"未找到简化后缀的文件，尝试原始后缀")
+            lr_files = glob.glob(os.path.join(lr_folder, f"*{lr_suffix}"))
+    else:
+        lr_files = glob.glob(os.path.join(lr_folder, f"*{lr_suffix}"))
+    
+    print(f"在 {lr_folder} 中找到 {len(lr_files)} 个LR文件")
+    
     file_pairs = []
+    skipped_files = 0
+    
     for lr_path in lr_files:
-        # 从LR文件名推断HR文件名
-        hr_filename = os.path.basename(lr_path).replace(lr_suffix, ".imzML")
-        hr_path = os.path.join(folder, hr_filename)
+        # 从LR文件名推断HR文件名 - 需要处理多种可能的命名模式
+        lr_basename = os.path.basename(lr_path)
+        
+        # 如果文件名包含下采样标识，则移除它
+        if "_downsampled_" in lr_basename:
+            # 提取基本文件名，处理不同可能的后缀格式
+            base_name = lr_basename.split("_downsampled_")[0] + ".imzML"
+        else:
+            # 回退方案：尝试直接替换后缀
+            base_name = lr_basename.replace(lr_suffix, ".imzML")
+        
+        # 在HR文件夹中查找对应的HR文件
+        hr_path = os.path.join(hr_folder, base_name)
+        
         if os.path.exists(hr_path):
             file_pairs.append((hr_path, lr_path))
+            print(f"匹配成功: {os.path.basename(hr_path)} <-> {os.path.basename(lr_path)}")
         else:
-            print(f"Warning: Could not find corresponding HR file for {lr_path}")
-    print(f"Found {len(file_pairs)} HR/LR file pairs.")
+            print(f"警告: 在 {hr_folder} 中未找到与 {lr_basename} 对应的HR文件")
+            skipped_files += 1
+    
+    print(f"找到 {len(file_pairs)} 对HR/LR文件对，跳过了 {skipped_files} 个找不到匹配的LR文件。")
     return file_pairs
 
 def load_imzml_to_cube(imzml_path, reference_mzs):

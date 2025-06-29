@@ -13,6 +13,7 @@ from data_utils import load_imzml_to_cube, extract_patches_overlapping, calculat
 import sys
 from tkinter import filedialog, Tk, messagebox, simpledialog
 import importlib
+# from config import DOWNSAMPLE_FACTOR
 
 # 添加环境变量设置，解决OpenMP错误
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
@@ -33,6 +34,8 @@ def parse_args():
     parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'], help='使用设备')
     parser.add_argument('--bin_width', type=float, default=0.01, help='m/z值binning宽度(Da)')
     parser.add_argument('--max_mzs', type=int, default=1000, help='最大处理的m/z值数量')
+    parser.add_argument('--scale_factor', type=int, default=DOWNSAMPLE_FACTOR, 
+                      help=f'放大倍数 (默认: {DOWNSAMPLE_FACTOR})')
     
     # 如果没有提供参数，则启用VSCode运行模式
     if len(sys.argv) == 1:
@@ -235,10 +238,10 @@ def reconstruct_from_patches(patches, original_shape, patch_size, step, mode='un
 
 # 只展示修改的函数部分
 
-def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device, downsample_method='skip'):
+def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device, downsample_method='skip', downsample_factor=DOWNSAMPLE_FACTOR):
     """应用模型到整个LR图像，支持不同的下采样方法"""
     h, w, c = lr_cube.shape
-    hr_h, hr_w = h*DOWNSAMPLE_FACTOR, w*DOWNSAMPLE_FACTOR
+    hr_h, hr_w = h*downsample_factor, w*downsample_factor
     hr_cube = np.zeros((hr_h, hr_w, c), dtype=np.float32)
     
     # 计算整个图像的全局归一化参数
@@ -343,9 +346,9 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device, d
             
             for idx, (sr_patch, (i, j)) in enumerate(zip(sr_patches, patch_positions)):
                 # 计算在HR图像中的位置
-                hr_i = i * DOWNSAMPLE_FACTOR
-                hr_j = j * DOWNSAMPLE_FACTOR
-                hr_patch_size = patch_size * DOWNSAMPLE_FACTOR
+                hr_i = i * downsample_factor
+                hr_j = j * downsample_factor
+                hr_patch_size = patch_size * downsample_factor
                 
                 # 创建权重掩码
                 weight_mask = create_edge_weight_mask(hr_patch_size)
@@ -629,13 +632,14 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None):
 def main():
     try:
         args = parse_args()
-        
+        downsample_factor = args.scale_factor
+
         # 打印设备和配置信息
         device = torch.device(args.device if torch.cuda.is_available() and args.device == 'cuda' else 'cpu')
         print(f"Using device: {device}")
-        PATCH_SIZE_HR = PATCH_SIZE_LR * DOWNSAMPLE_FACTOR
-        STEP_HR = STEP_LR * DOWNSAMPLE_FACTOR
-        print(f"配置: PATCH_SIZE_LR={PATCH_SIZE_LR}, PATCH_SIZE_HR={PATCH_SIZE_HR}, STEP_LR={STEP_LR}, STEP_HR={STEP_HR}")
+        PATCH_SIZE_HR = PATCH_SIZE_LR * downsample_factor
+        STEP_HR = STEP_LR * downsample_factor
+        print(f"配置: PATCH_SIZE_LR={PATCH_SIZE_LR}, PATCH_SIZE_HR={PATCH_SIZE_HR}, STEP_LR={STEP_LR}, STEP_HR={STEP_HR}, 放大倍数={downsample_factor}")
         
         # 修改加载参考m/z的逻辑：
         if not args.ref_mz:
@@ -818,7 +822,7 @@ def main():
         
         # 应用模型进行超分辨率处理
         print("应用模型生成超分辨率图像中...")
-        hr_cube = apply_model_to_image(model, lr_cube, PATCH_SIZE_LR, STEP_LR, args.batch_size, device)
+        hr_cube = apply_model_to_image(model, lr_cube, PATCH_SIZE_LR, STEP_LR, args.batch_size, device, downsample_factor=downsample_factor)
         
         # 添加基本检查，确保HR数据有效
         if hr_cube is None or hr_cube.size == 0:

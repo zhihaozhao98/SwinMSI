@@ -5,9 +5,7 @@ from torch.nn import init
 from .attention import NonLocalBlock, GlobalContextModule
 from config import DOWNSAMPLE_FACTOR
 
-# --- U-Net模型组件 (DoubleConv, Down, Up, OutConv) ---
-# (These classes remain unchanged)
-# 替换UNet中的BatchNorm2d为GroupNorm或者实例归一化 (Instance Normalization)或者 MSIN (Multi-Scale Instance Normalization)
+# --- U-Net模型组件 (保持不变，只显示必要代码) ---
 class DoubleConv(nn.Module):
     def __init__(self, in_channels, out_channels, mid_channels=None, dropout_p=0.3):
         super().__init__()
@@ -73,15 +71,28 @@ class OutConv(nn.Module):
     def forward(self, x):
         return self.conv(x)
 
-# --- U-Net 模型 (UNet) ---
-# (Model definition remains unchanged, but ensure final_upsample uses DOWNSAMPLE_FACTOR)
+# --- 修改U-Net模型以支持可变倍率 ---
 class UNet(nn.Module):
-    def __init__(self, n_channels_in=1, n_channels_out=1, bilinear=True, dropout_p=0.3):
+    def __init__(self, n_channels_in=1, n_channels_out=1, bilinear=True, dropout_p=0.3, sr_factor=None):
+        """
+        初始化U-Net模型
+        
+        参数:
+            n_channels_in: 输入通道数
+            n_channels_out: 输出通道数
+            bilinear: 是否使用双线性插值进行上采样
+            dropout_p: dropout比例
+            sr_factor: 超分辨率因子，如果为None则使用全局配置
+        """
         super(UNet, self).__init__()
         self.n_channels_in = n_channels_in
         self.n_channels_out = n_channels_out
         self.bilinear = bilinear
         self.dropout_p = dropout_p
+        
+        # 确定超分辨率因子
+        self.sr_factor = sr_factor if sr_factor is not None else DOWNSAMPLE_FACTOR
+        print(f"初始化UNet模型，超分辨率因子: x{self.sr_factor}")
         
         # 添加主干Dropout
         self.dropout = nn.Dropout2d(p=dropout_p)
@@ -113,11 +124,53 @@ class UNet(nn.Module):
         # 边界增强模块
         self.edge_conv = nn.Conv2d(64, 64, kernel_size=3, padding=1)
         
-        # Final upsampling to match HR patch size
-        self.final_upsample = nn.Upsample(scale_factor=DOWNSAMPLE_FACTOR, mode='bilinear', align_corners=True)
+        # 创建动态上采样模块
+        self.final_upsample = self._create_final_upsample(self.sr_factor)
 
         # 权重初始化
         self._initialize_weights()
+
+    def _create_final_upsample(self, factor):
+        """
+        根据超分辨率因子创建合适的上采样层
+        
+        参数:
+            factor: 超分辨率因子 (2, 4, 或 8)
+            
+        返回:
+            nn.Module: 上采样模块
+        """
+        if factor == 2:
+            return nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True)
+        
+        elif factor == 4:
+            return nn.Sequential(
+                nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True),
+                nn.Conv2d(self.n_channels_out, self.n_channels_out, kernel_size=3, padding=1),
+                nn.ReLU(inplace=True),
+                nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True)
+            )
+            
+        elif factor == 5:
+            return nn.Sequential(
+                nn.Upsample(scale_factor=5, mode='bilinear', align_corners=True),
+                nn.Conv2d(self.n_channels_out, self.n_channels_out, kernel_size=3, padding=1),
+                nn.ReLU(inplace=True),
+            )
+
+        elif factor == 8:
+            return nn.Sequential(
+                nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True),
+                nn.Conv2d(self.n_channels_out, self.n_channels_out, kernel_size=3, padding=1),
+                nn.ReLU(inplace=True),
+                nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True),
+                nn.Conv2d(self.n_channels_out, self.n_channels_out, kernel_size=3, padding=1),
+                nn.ReLU(inplace=True),
+                nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True)
+            )
+        else:
+            print(f"警告: 不常见的超分辨率因子 {factor}，使用单一上采样层。")
+            return nn.Upsample(scale_factor=factor, mode='bilinear', align_corners=True)
 
     def _initialize_weights(self):
         for m in self.modules():
@@ -173,3 +226,24 @@ class UNet(nn.Module):
         output = self.final_upsample(logits)
 
         return output
+        
+    def update_sr_factor(self, new_factor):
+        """
+        更新模型的超分辨率因子，并重建上采样层
+        
+        参数:
+            new_factor: 新的超分辨率因子
+            
+        返回:
+            bool: 是否成功更新
+        """
+        try:
+            if new_factor != self.sr_factor:
+                print(f"更新模型超分辨率因子: {self.sr_factor} -> {new_factor}")
+                self.sr_factor = new_factor
+                self.final_upsample = self._create_final_upsample(new_factor)
+                return True
+            return False
+        except Exception as e:
+            print(f"更新超分辨率因子时出错: {e}")
+            return False
