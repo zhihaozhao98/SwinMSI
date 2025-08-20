@@ -14,7 +14,7 @@ from datetime import datetime
 # 导入自定义模块
 from config import *
 from data_utils.imzml_processing import pair_files
-from data_utils.dataset import MSIPatchDatasetOverlapping, batch_norm_collate
+from data_utils.dataset import MSIPatchDatasetOverlapping, batch_norm_collate, log_batch_norm_collate
 from models.unet import UNet
 from losses import compute_loss
 from training import train_model, plot_loss_curves
@@ -39,6 +39,14 @@ def parse_args():
                         help='批次大小 (如不指定则使用配置文件中的默认值)')
     parser.add_argument('--lr', type=float, default=None,
                         help='学习率 (如不指定则使用配置文件中的默认值)')
+    parser.add_argument('--norm_strategy', type=str, default=None,
+                        choices=['absolute', 'patch', 'image', 'channel', 'joint_scale', 'batch', 'mixed', 'log+batch', 'log+absolute', 'patch_zscore', 'patch_minmax', 'standardize'],
+                        help='归一化策略')
+    # 新增掩码相关参数
+    parser.add_argument('--use_mask', type=bool, default=False,
+                        help='是否使用掩码只计算有信号区域的损失')
+    parser.add_argument('--mask_threshold', type=float, default=0.01,
+                        help='判定为有信号的阈值')
     return parser.parse_args()
 
 def save_training_parameters(save_path=None):
@@ -82,6 +90,10 @@ def save_training_parameters(save_path=None):
         "DEVICE": str(DEVICE),
         "LOSS_TYPE": LOSS_TYPE,
         
+        # 掩码配置
+        "USE_MASK": USE_MASK,
+        "MASK_THRESHOLD": MASK_THRESHOLD,
+        
         # 归一化配置
         "NORM_STRATEGY": NORM_STRATEGY,
         "GLOBAL_SCALE_FACTOR": GLOBAL_SCALE_FACTOR,
@@ -90,9 +102,13 @@ def save_training_parameters(save_path=None):
         "NORMALIZATION_STRATEGY": full_dataset.norm_strategy if hasattr(full_dataset, 'norm_strategy') else "unknown",
         "GLOBAL_SCALE_FACTOR": full_dataset.global_scale_factor if hasattr(full_dataset, 'global_scale_factor') else None,
         
-        # patch_has_sufficient_data 参数
-        "PATCH_MIN_NONZERO_RATIO": 0.0001,  # 默认值，如果修改过请更新
-        "PATCH_MIN_INTENSITY_THRESHOLD": 1e-7,  # 默认值，如果修改过请更新
+        # patch_has_sufficient_data 参数（新增HR/LR两套参数）
+        "PATCH_HR_MIN_NONZERO_RATIO": PATCH_HR_MIN_NONZERO_RATIO,
+        "PATCH_HR_MIN_INTENSITY_THRESHOLD": PATCH_HR_MIN_INTENSITY_THRESHOLD,
+        "PATCH_HR_MAX_INTENSITY_THRESHOLD": PATCH_HR_MAX_INTENSITY_THRESHOLD,
+        "PATCH_LR_MIN_NONZERO_RATIO": PATCH_LR_MIN_NONZERO_RATIO,
+        "PATCH_LR_MIN_INTENSITY_THRESHOLD": PATCH_LR_MIN_INTENSITY_THRESHOLD,
+        "PATCH_LR_MAX_INTENSITY_THRESHOLD": PATCH_LR_MAX_INTENSITY_THRESHOLD,
         
         # 模型结构信息
         "MODEL_TYPE": "UNet",
@@ -156,7 +172,13 @@ def load_model_with_mismatch_handler(model, pretrained_path, device):
     加载预训练模型，处理最后一层参数可能不匹配的问题
     """
     # 加载预训练权重
-    pretrained_weights = torch.load(pretrained_path, map_location=device)
+    pretrained_weights = torch.load(pretrained_path, map_location=device, weights_only=False)
+    # === 新增：兼容包含 'state_dict' 的模型文件 ===
+    model_config = {}
+    if isinstance(pretrained_weights, dict):
+        if 'state_dict' in pretrained_weights:
+            model_config = pretrained_weights.get('config', {})
+            pretrained_weights = pretrained_weights['state_dict']
     
     # 获取模型当前状态字典
     model_state_dict = model.state_dict()
@@ -164,6 +186,8 @@ def load_model_with_mismatch_handler(model, pretrained_path, device):
     # 筛选可用的权重（忽略尺寸不匹配的层）
     filtered_weights = {}
     mismatched_layers = []
+    expected_mismatches = []  # 预期的不匹配层
+    unexpected_mismatches = []  # 意外的不匹配层
     
     for name, param in pretrained_weights.items():
         if name in model_state_dict:
@@ -171,20 +195,46 @@ def load_model_with_mismatch_handler(model, pretrained_path, device):
                 filtered_weights[name] = param
             else:
                 mismatched_layers.append(f"{name}: 预训练尺寸 {param.size()} vs 当前尺寸 {model_state_dict[name].size()}")
-                if "final_upsample" not in name:  # 如果不是最终上采样层，记录警告
-                    print(f"警告: 非上采样层参数不匹配: {name}")
+                
+                # 判断是否为预期的不匹配（final_upconv相关层）
+                if ("final_upconv" in name and 
+                    (name.endswith(".weight") or name.endswith(".bias")) and
+                    ("PixelShuffle" in str(type(model)) or "9" in name or "10" in name)):
+                    expected_mismatches.append(name)
+                else:
+                    unexpected_mismatches.append(name)
         else:
             print(f"警告: 预训练模型中的层 '{name}' 在当前模型中不存在")
     
     # 报告加载情况
-    if mismatched_layers:
-        print(f"\n检测到 {len(mismatched_layers)} 个不匹配的层:")
-        for layer in mismatched_layers:
-            print(f"  - {layer}")
-        print(f"这些层将使用随机初始化权重。这在渐进式训练中是正常的，因为上采样层会随着阶段变化。\n")
+    if expected_mismatches:
+        print(f"\n✓ 检测到 {len(expected_mismatches)} 个预期的不匹配层（PixelShuffle相关）:")
+        for layer_name in expected_mismatches:
+            print(f"  - {layer_name}: 因超分辨率倍率改变而重新初始化")
+        print("这是渐进式训练的正常现象。")
+    
+    if unexpected_mismatches:
+        print(f"\n⚠️  检测到 {len(unexpected_mismatches)} 个意外的不匹配层:")
+        for layer_name in unexpected_mismatches:
+            matching_info = next((info for info in mismatched_layers if info.startswith(layer_name)), layer_name)
+            print(f"  - {matching_info}")
+        print("这些层可能需要检查模型结构是否一致。")
+    
+    if not expected_mismatches and not unexpected_mismatches:
+        print("✓ 所有层都完美匹配！")
     
     # 加载匹配的权重
     model.load_state_dict(filtered_weights, strict=False)
+    
+    # 打印模型配置信息
+    if model_config:
+        print("\n预训练模型配置信息:")
+        for key, value in model_config.items():
+            print(f"  - {key}: {value}")
+        
+        # 如果模型中有upscale_factor属性且加载的配置中有sr_factor，则更新
+        if hasattr(model, 'upscale_factor') and 'sr_factor' in model_config:
+            print(f"预训练模型SR因子: {model_config['sr_factor']}，当前设置SR因子: {model.upscale_factor}")
     
     return model, len(filtered_weights), len(mismatched_layers)
 
@@ -211,6 +261,15 @@ if __name__ == '__main__':
         LEARNING_RATE = args.lr
         print(f"使用命令行指定的学习率: {LEARNING_RATE}")
     
+    if args.norm_strategy is not None:
+        NORM_STRATEGY = args.norm_strategy
+        print(f"使用命令行指定的归一化策略: {NORM_STRATEGY}")
+    
+    # 添加掩码参数处理
+    USE_MASK = args.use_mask
+    MASK_THRESHOLD = args.mask_threshold
+    print(f"掩码设置 - 使用掩码: {USE_MASK}, 阈值: {MASK_THRESHOLD}")
+    
     # 如果启用渐进式训练，确定预训练模型路径
     if PROGRESSIVE_TRAINING:
         if args.model_path:
@@ -222,31 +281,15 @@ if __name__ == '__main__':
             print(f"警告: 未找到预训练模型。将从头开始训练 {CURRENT_STAGE}倍 模型。")
             PROGRESSIVE_TRAINING = False
         else:
-            print(f"找到预训练模型: {PRETRAINED_MODEL_PATH}")
+            print(f"✓ 找到预训练模型: {PRETRAINED_MODEL_PATH}")
+            # 显示渐进式训练信息
+            prev_stage = CURRENT_STAGE // 2
+            print(f"📈 渐进式训练: {prev_stage}倍 → {CURRENT_STAGE}倍")
+            print(f"预期最终上采样层将重新初始化（因输出通道数变化: {prev_stage**2} → {CURRENT_STAGE**2}）")
     
     # 打印当前配置
     print_config()
     
-    try:
-        # 加载参考m/z值
-        reference_mzs = np.load(REF_MZ_FILE)
-        print(f"从 {REF_MZ_FILE} 加载了 {len(reference_mzs)} 个参考m/z峰值")
-        # 确保m/z值唯一
-        unique_ref_mzs = np.unique(reference_mzs)
-        if len(unique_ref_mzs) < len(reference_mzs):
-            print(f"警告: 参考列表中发现 {len(reference_mzs) - len(unique_ref_mzs)} 个重复的m/z值。")
-        reference_mzs = unique_ref_mzs  # 使用唯一值
-        print(f"使用 {len(reference_mzs)} 个唯一参考m/z峰值。")
-        if len(reference_mzs) == 0:
-            raise ValueError("加载/去重后参考m/z列表为空。")
-
-    except FileNotFoundError:
-        print(f"错误: 在 {REF_MZ_FILE} 未找到参考m/z文件")
-        exit(1)
-    except Exception as e:
-        print(f"加载或处理参考m/z文件时出错: {e}")
-        exit(1)
-
     # 获取当前训练阶段的数据文件夹
     current_data_folder = get_current_data_folder()
     print(f"当前数据文件夹: {current_data_folder}")
@@ -255,29 +298,46 @@ if __name__ == '__main__':
     
     # 修改为从不同文件夹查找HR和LR文件对
     file_pairs = pair_files(current_data_folder, IMZML_FOLDER, LR_SUFFIX)
-    if not file_pairs:
-        print(f"在文件夹 {current_data_folder} 中未找到与 {IMZML_FOLDER} 中对应的HR/LR文件对。退出。")
+    if not file_pairs or not all(isinstance(pair, (tuple, list)) and len(pair) == 2 for pair in file_pairs):
+        print(f"错误: file_pairs 为空或格式不正确。请检查数据文件夹和LR_SUFFIX设置。")
+        print(f"file_pairs内容: {file_pairs}")
         exit(1)
     
-    # === 用户交互式选择数据加载方式 ===
+    # 从file_pairs中提取HR文件路径
+    hr_files = [hr_path for hr_path, _ in file_pairs]
+
+    # 加载参考m/z值
+    try:
+        reference_mzs = np.load(REF_MZ_FILE)
+        print(f"从 {REF_MZ_FILE} 加载了 {len(reference_mzs)} 个参考m/z峰值")
+        unique_ref_mzs = np.unique(reference_mzs)
+        if len(unique_ref_mzs) < len(reference_mzs):
+            print(f"警告: 参考列表中发现 {len(reference_mzs) - len(unique_ref_mzs)} 个重复的m/z值。")
+        reference_mzs = unique_ref_mzs
+        print(f"使用 {len(reference_mzs)} 个唯一参考m/z峰值。")
+        if len(reference_mzs) == 0:
+            raise ValueError("加载/去重后参考m/z列表为空。")
+    except FileNotFoundError:
+        print(f"错误: 在 {REF_MZ_FILE} 未找到参考m/z文件")
+        exit(1)
+    except Exception as e:
+        print(f"加载或处理参考m/z文件时出错: {e}")
+        exit(1)
+
+    # === 用户交互式选择数据加载方式（提前） ===
     print("\n=== 数据加载选项 ===")
     print("1. 从之前保存的预处理数据加载")
     print("2. 重新处理数据")
-    
     while True:
         choice = input("请选择数据加载方式 [1/2]: ").strip()
         if choice in ['1', '2']:
             break
         print("无效的选择，请输入1或2")
-    
     data_load_path = None
     data_save_path = None
-    
     if choice == '1':
-        # 用户选择加载已处理的数据
         print("\n您选择了从预处理数据加载。")
         default_path = os.path.join(RESULTS_FOLDER, f"preprocessed_data_df{DOWNSAMPLE_FACTOR}.pkl")
-        
         if os.path.exists(default_path):
             use_default = input(f"检测到默认路径的数据文件：{default_path}\n是否使用此文件? [Y/n]: ").strip().lower()
             if use_default == '' or use_default == 'y':
@@ -292,7 +352,7 @@ if __name__ == '__main__':
                         data_load_path = input("请输入预处理数据文件的路径: ").strip()
                     else:
                         print("将重新处理数据。")
-                        choice = '2'  # 重置为重新处理数据的选项
+                        choice = '2'
         else:
             print(f"未找到默认路径下的数据文件: {default_path}")
             data_load_path = input("请输入预处理数据文件的路径: ").strip()
@@ -303,10 +363,8 @@ if __name__ == '__main__':
                     data_load_path = input("请输入预处理数据文件的路径: ").strip()
                 else:
                     print("将重新处理数据。")
-                    choice = '2'  # 重置为重新处理数据的选项
-    
+                    choice = '2'
     if choice == '2':
-        # 用户选择重新处理数据
         print("\n您选择了重新处理数据。")
         save_choice = input("处理完成后是否保存预处理数据以便将来使用? [Y/n]: ").strip().lower()
         if save_choice == '' or save_choice == 'y':
@@ -317,22 +375,30 @@ if __name__ == '__main__':
                 data_save_path = default_save_path
             else:
                 data_save_path = input("请输入保存路径: ").strip()
-                # 确保目录存在
                 save_dir = os.path.dirname(data_save_path)
                 if save_dir and not os.path.exists(save_dir):
                     create_dir = input(f"目录 {save_dir} 不存在，是否创建? [Y/n]: ").strip().lower()
                     if create_dir == '' or create_dir == 'y':
                         os.makedirs(save_dir, exist_ok=True)
                         print(f"已创建目录: {save_dir}")
-            
-            # 添加保存警告提示
             if data_save_path:
                 print("\n⚠️ 警告: 数据保存可能需要较长时间")
                 print(f"  • 有大量样本可能需要保存")
                 print(f"  • 根据您的系统性能，这可能需要几分钟到几十分钟不等")
                 print(f"  • 保存过程中请勿关闭程序")
                 print(f"  • 保存路径: {data_save_path}\n")
-    
+
+    # === 新增：询问是否启用人工筛选 ===
+    print("\n=== Patch 筛选选项 ===")
+    print("1. 仅使用阈值筛选 (自动)")
+    print("2. 使用人工筛选 (手动选择保留的patch)")
+    while True:
+        filter_choice = input("请选择筛选方式 [1/2]: ").strip()
+        if filter_choice in ['1', '2']:
+            break
+        print("无效的选择，请输入1或2")
+    manual_filter = (filter_choice == '2')
+
     # --- 创建数据集和数据加载器 ---
     try:        
         # 记录开始时间
@@ -340,6 +406,10 @@ if __name__ == '__main__':
         
         print("开始处理数据集，这可能需要一些时间...")
         
+        # === 2. 传递 padding multiple 到数据集 ===
+        lr_pad_multiple = 64
+        hr_pad_multiple = 64 * CURRENT_STAGE
+
         full_dataset = MSIPatchDatasetOverlapping(
             file_pairs, reference_mzs,
             PATCH_SIZE_LR, PATCH_SIZE_HR,
@@ -351,7 +421,10 @@ if __name__ == '__main__':
             global_scale_factor=GLOBAL_SCALE_FACTOR,
             downsample_method=DOWNSAMPLE_METHOD,
             load_path=data_load_path,
-            save_path=data_save_path
+            save_path=data_save_path,
+            lr_pad_multiple=lr_pad_multiple,
+            hr_pad_multiple=hr_pad_multiple,
+            manual_filter=manual_filter  # 传递人工筛选选项
         )
         
         # 计算加载/处理时间
@@ -363,11 +436,197 @@ if __name__ == '__main__':
         val_dataset = full_dataset.get_val_dataset()
         test_dataset = full_dataset.get_test_dataset()
         norm_strategy = full_dataset.norm_strategy
-        
+
+        # ========== 随机保存部分HR-LR patch对到csv，便于人工检查 ==========
+        import random
+        import pandas as pd
+
+        def save_random_patch_pairs(dataset, reference_mzs, patch_source_info, num_pairs=5, save_dir=None):
+            if save_dir is None:
+                save_dir = os.path.join(RESULTS_FOLDER, "patch_pair_samples")
+            os.makedirs(save_dir, exist_ok=True)
+            total = len(dataset)
+            if total == 0:
+                print("数据集为空，无法保存patch对样本。")
+                return
+            indices = random.sample(range(total), min(num_pairs, total))
+            info_rows = []
+            for idx in indices:
+                sample = dataset[idx]
+                lr_patch = sample['lr']
+                hr_patch = sample['hr']
+                
+                # 保存patch到csv
+                lr_csv = os.path.join(save_dir, f"pair_{idx}_LR.csv")
+                hr_csv = os.path.join(save_dir, f"pair_{idx}_HR.csv")
+                
+                # === 新增：保存csv时在第一行写入m/z值 ===
+                def save_patch_with_mz(csv_path, patch, mz):
+                    import pandas as pd
+                    patch_arr = patch.squeeze().cpu().numpy()
+                    df = pd.DataFrame(patch_arr)
+                    with open(csv_path, 'w', encoding='utf-8', newline='') as f:
+                        f.write(f"# mz={mz}\n")
+                        df.to_csv(f, header=False, index=False)
+                # ================================
+
+                meta = {}
+                if hasattr(dataset.dataset, "patch_source_info") and idx < len(dataset.dataset.patch_source_info):
+                    src = dataset.dataset.patch_source_info[dataset.indices[idx]]
+                    if isinstance(src, (tuple, list)):
+                        meta['hr_file'] = os.path.basename(src[0])
+                        meta['lr_file'] = os.path.basename(src[1])
+                        meta['mz_idx'] = src[2] if len(src) > 2 else "unknown"
+                        meta['mz'] = reference_mzs[meta['mz_idx']] if isinstance(meta['mz_idx'], int) and meta['mz_idx'] < len(reference_mzs) else "unknown"
+                        meta['coord'] = src[3] if len(src) > 3 else "unknown"
+                    else:
+                        meta = dict.fromkeys(['hr_file', 'lr_file', 'mz_idx', 'mz', 'coord'], "unknown")
+                else:
+                    meta = dict.fromkeys(['hr_file', 'lr_file', 'mz_idx', 'mz', 'coord'], "unknown")
+
+                lr_csv = os.path.join(save_dir, f"pair_{idx}_LR.csv")
+                hr_csv = os.path.join(save_dir, f"pair_{idx}_HR.csv")
+                save_patch_with_mz(lr_csv, lr_patch, meta['mz'])
+                save_patch_with_mz(hr_csv, hr_patch, meta['mz'])
+                
+                # 提取meta信息
+                meta = {}
+                if hasattr(dataset.dataset, "patch_source_info") and idx < len(dataset.dataset.patch_source_info):
+                    src = dataset.dataset.patch_source_info[dataset.indices[idx]]
+                    if isinstance(src, (tuple, list)):
+                        meta['hr_file'] = os.path.basename(src[0])
+                        meta['lr_file'] = os.path.basename(src[1])
+                        meta['mz_idx'] = src[2] if len(src) > 2 else "unknown"
+                        meta['mz'] = reference_mzs[meta['mz_idx']] if isinstance(meta['mz_idx'], int) and meta['mz_idx'] < len(reference_mzs) else "unknown"
+                        meta['coord'] = src[3] if len(src) > 3 else "unknown"
+                    else:
+                        meta = dict.fromkeys(['hr_file', 'lr_file', 'mz_idx', 'mz', 'coord'], "unknown")
+                else:
+                    meta = dict.fromkeys(['hr_file', 'lr_file', 'mz_idx', 'mz', 'coord'], "unknown")
+                
+                info_rows.append({
+                    'pair_idx': idx,
+                    'lr_csv': lr_csv,
+                    'hr_csv': hr_csv,
+                    'hr_file': meta['hr_file'],
+                    'lr_file': meta['lr_file'],
+                    'mz_idx': meta['mz_idx'],
+                    'mz': meta['mz'],
+                    'coord': meta['coord']
+                })
+            
+            info_csv = os.path.join(save_dir, "patch_pair_info.csv")
+            pd.DataFrame(info_rows).to_csv(info_csv, index=False, encoding='utf-8-sig')
+            print(f"已随机保存{len(indices)}对HR-LR patch到{save_dir}，详情见patch_pair_info.csv")
+        # ========== end patch pair save ==========
+
+        # ========== 针对每个HR-LR文件对，强制保存5对patch到csv，便于人工检查 ==========
+        def save_patch_pairs_per_file(full_dataset, reference_mzs, num_pairs=5, save_dir=None):
+            if save_dir is None:
+                save_dir = os.path.join(RESULTS_FOLDER, "patch_pair_samples_per_file")
+            os.makedirs(save_dir, exist_ok=True)
+            from collections import defaultdict
+            import re
+            filepair_to_indices = defaultdict(list)
+            for idx, meta in enumerate(full_dataset.patch_source_info):
+                key = (os.path.basename(meta[0]), os.path.basename(meta[1]))
+                filepair_to_indices[key].append((idx, meta))
+            
+            info_rows = []
+            for (hr_file, lr_file), idx_meta_list in filepair_to_indices.items():
+                if len(idx_meta_list) >= num_pairs:
+                    sampled = random.sample(idx_meta_list, num_pairs)
+                else:
+                    sampled = random.choices(idx_meta_list, k=num_pairs) if idx_meta_list else []
+                
+                for i, (idx, meta) in enumerate(sampled if sampled else range(num_pairs)):
+                    if sampled and sampled[0]:
+                        sample = full_dataset[idx]
+                        lr_patch = sample['lr']
+                        hr_patch = sample['hr']
+                        mz_idx = meta[2] if len(meta) > 2 else "unknown"
+                        mz_val = reference_mzs[mz_idx] if isinstance(mz_idx, int) and mz_idx < len(reference_mzs) else "unknown"
+                        hr_coord = meta[3] if len(meta) > 3 else "unknown"
+                        lr_coord = meta[4] if len(meta) > 4 else "unknown"
+                    else:
+                        lr_patch = torch.zeros((1, full_dataset.patch_size_lr, full_dataset.patch_size_lr))
+                        hr_patch = torch.zeros((1, full_dataset.patch_size_hr, full_dataset.patch_size_hr))
+                        mz_idx = "none"
+                        mz_val = "none"
+                        hr_coord = "none"
+                        lr_coord = "none"
+
+                    # --- 强化文件名安全处理 ---
+                    def safe_filename(s, maxlen=60):
+                        # 替换所有非字母数字为下划线，并截断
+                        s = re.sub(r'[^A-Za-z0-9]+', '_', s)
+                        return s[:maxlen]
+                    hr_file_safe = safe_filename(hr_file)
+                    lr_file_safe = safe_filename(lr_file)
+                    # --------------------------------
+
+                    lr_csv = os.path.join(save_dir, f"{hr_file_safe}__{lr_file_safe}__{i}_LR.csv")
+                    hr_csv = os.path.join(save_dir, f"{hr_file_safe}__{lr_file_safe}__{i}_HR.csv")
+
+                    os.makedirs(os.path.dirname(lr_csv), exist_ok=True)
+                    os.makedirs(os.path.dirname(hr_csv), exist_ok=True)
+
+                    # === 新增：保存csv时在第一行写入m/z值 ===
+                    def save_patch_with_mz(csv_path, patch, mz):
+                        import pandas as pd
+                        patch_arr = patch.squeeze().cpu().numpy()
+                        df = pd.DataFrame(patch_arr)
+                        with open(csv_path, 'w', encoding='utf-8', newline='') as f:
+                            f.write(f"# mz={mz}\n")
+                            df.to_csv(f, header=False, index=False)
+                    save_patch_with_mz(lr_csv, lr_patch, mz_val)
+                    save_patch_with_mz(hr_csv, hr_patch, mz_val)
+                    # ================================
+
+                    # 坐标范围信息
+                    def coord_range(coord, patch_size):
+                        if isinstance(coord, tuple) and len(coord) == 2:
+                            y0, x0 = coord
+                            y1 = y0 + patch_size - 1
+                            x1 = x0 + patch_size - 1
+                            return f"{y0}:{y1},{x0}:{x1}"
+                        else:
+                            return str(coord)
+                    hr_coord_str = coord_range(hr_coord, full_dataset.patch_size_hr)
+                    lr_coord_str = coord_range(lr_coord, full_dataset.patch_size_lr)
+
+                    info_rows.append({
+                        'hr_file': hr_file,
+                        'lr_file': lr_file,
+                        'pair_idx': i,
+                        'lr_csv': lr_csv,
+                        'hr_csv': hr_csv,
+                        'mz_idx': mz_idx,
+                        'mz': mz_val,
+                        'hr_coord': hr_coord_str,
+                        'lr_coord': lr_coord_str
+                    })
+            
+            info_csv = os.path.join(save_dir, "patch_pair_info_per_file.csv")
+            pd.DataFrame(info_rows).to_csv(info_csv, index=False, encoding='utf-8-sig')
+            print(f"每个HR-LR文件对已强制保存{num_pairs}对patch到{save_dir}，详情见patch_pair_info_per_file.csv")
+
+        # 只要full_dataset有patch_source_info就执行
+        if hasattr(full_dataset, 'patch_source_info'):
+            save_patch_pairs_per_file(full_dataset, reference_mzs, num_pairs=5)
+        else:
+            print("当前数据集不支持提取patch元信息，跳过每文件对patch保存。")
+        # ========== end patch pair save per file ==========
+
         # 创建DataLoader
         num_workers = 0
         # 根据归一化策略决定是否使用自定义的collate_fn
-        collate_fn = batch_norm_collate if norm_strategy == 'batch' else None
+        if norm_strategy == 'batch':
+            collate_fn = batch_norm_collate
+        elif norm_strategy == 'log+batch':
+            collate_fn = log_batch_norm_collate
+        else:
+            collate_fn = None  # 使用默认的collate_fn
         
         train_dataloader = DataLoader(
             train_dataset, batch_size=BATCH_SIZE, shuffle=True, 
@@ -394,6 +653,84 @@ if __name__ == '__main__':
     
     except ValueError as e:
         print(f"创建数据集或DataLoader时出错: {e}")
+        print(f"file_pairs长度: {len(file_pairs)}，内容: {file_pairs}")
+        import pandas as pd
+        from collections import defaultdict
+
+        # 由于full_dataset未定义，需提前定义为None
+        full_dataset = None
+        try:
+            class Dummy:
+                pass
+            full_dataset = Dummy()
+            full_dataset.file_pairs = file_pairs
+            full_dataset.reference_mzs = reference_mzs
+            # 这里尝试获取shape信息
+            from data_utils.imzml_processing import load_imzml_to_cube
+            full_dataset.original_shapes_hr = {}
+            full_dataset.original_shapes_lr = {}
+            for hr_path, lr_path in file_pairs:
+                hr_cube, hr_h, hr_w = load_imzml_to_cube(hr_path, reference_mzs)
+                lr_cube, lr_h, lr_w = load_imzml_to_cube(lr_path, reference_mzs)
+                full_dataset.original_shapes_hr[hr_path] = (hr_h, hr_w, len(reference_mzs))
+                full_dataset.original_shapes_lr[lr_path] = (lr_h, lr_w, len(reference_mzs))
+        except Exception as _:
+            pass
+
+        if full_dataset and hasattr(full_dataset, 'file_pairs') and hasattr(full_dataset, 'reference_mzs'):
+            info_rows = []
+            # 这里补充理论patch坐标范围
+            for hr_path, lr_path in full_dataset.file_pairs:
+                hr_file = os.path.basename(hr_path)
+                lr_file = os.path.basename(lr_path)
+                hr_shape = full_dataset.original_shapes_hr.get(hr_path, None)
+                lr_shape = full_dataset.original_shapes_lr.get(lr_path, None)
+                if hr_shape and lr_shape:
+                    hr_h, hr_w, _ = hr_shape
+                    lr_h, lr_w, _ = lr_shape
+                    # 计算理论patch位置
+                    hr_rows = max(0, (hr_h - PATCH_SIZE_HR) // STEP_HR + 1)
+                    hr_cols = max(0, (hr_w - PATCH_SIZE_HR) // STEP_HR + 1)
+                    lr_rows = max(0, (lr_h - PATCH_SIZE_LR) // STEP_LR + 1)
+                    lr_cols = max(0, (lr_w - PATCH_SIZE_LR) // STEP_LR + 1)
+                    for mz_idx, mz in enumerate(full_dataset.reference_mzs):
+                        # 只输出前几个理论patch坐标（如前5个），避免csv过大
+                        for i in range(min(5, hr_rows)):
+                            for j in range(min(5, hr_cols)):
+                                hr_y0 = i * STEP_HR
+                                hr_x0 = j * STEP_HR
+                                hr_y1 = hr_y0 + PATCH_SIZE_HR - 1
+                                hr_x1 = hr_x0 + PATCH_SIZE_HR - 1
+                                # 理论对应LR patch位置
+                                lr_y0 = i * STEP_LR if i < lr_rows else None
+                                lr_x0 = j * STEP_LR if j < lr_cols else None
+                                lr_y1 = lr_y0 + PATCH_SIZE_LR - 1 if lr_y0 is not None else None
+                                lr_x1 = lr_x0 + PATCH_SIZE_LR - 1 if lr_x0 is not None else None
+                                info_rows.append({
+                                    'hr_file': hr_file,
+                                    'lr_file': lr_file,
+                                    'mz_idx': mz_idx,
+                                    'mz': mz,
+                                    'hr_shape': hr_shape,
+                                    'lr_shape': lr_shape,
+                                    'hr_patch_range': f"{hr_y0}:{hr_y1},{hr_x0}:{hr_x1}",
+                                    'lr_patch_range': f"{lr_y0}:{lr_y1},{lr_x0}:{lr_x1}"
+                                })
+                else:
+                    for mz_idx, mz in enumerate(full_dataset.reference_mzs):
+                        info_rows.append({
+                            'hr_file': hr_file,
+                            'lr_file': lr_file,
+                            'mz_idx': mz_idx,
+                            'mz': mz,
+                            'hr_shape': hr_shape,
+                            'lr_shape': lr_shape,
+                            'hr_patch_range': "",
+                            'lr_patch_range': ""
+                        })
+            info_csv = os.path.join(RESULTS_FOLDER, "patch_theoretical_info_with_coords.csv")
+            pd.DataFrame(info_rows).to_csv(info_csv, index=False, encoding='utf-8-sig')
+            print(f"已保存所有文件对的m/z和理论patch坐标信息到: {info_csv}")
         exit(1)
     except Exception as e:
         print(f"数据集/DataLoader创建过程中发生意外错误: {e}")
@@ -402,10 +739,19 @@ if __name__ == '__main__':
         exit(1)
 
     # --- 初始化模型 ---
-    model = UNet(n_channels_in=1, n_channels_out=1, bilinear=True, dropout_p=0.3).to(DEVICE)
+    model = UNet(
+        n_channels_in=1,
+        n_channels_out=1,
+        bilinear=True,
+        dropout_p=0.3,
+        norm_strategy=NORM_STRATEGY,
+        upscale_factor=CURRENT_STAGE  # 关键：传递当前超分辨率因子
+    ).to(DEVICE)
     
     # 检查模型参数量
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"初始化UNet模型，超分辨率因子: x{CURRENT_STAGE}")
+    print(f"模型实际SR因子: {model.upscale_factor}")  # 新增：打印模型实际使用的SR因子
     print(f"模型参数量: {num_params:,}")
 
     # --- 如果是渐进式训练，加载预训练模型 ---
@@ -416,6 +762,7 @@ if __name__ == '__main__':
                 model, PRETRAINED_MODEL_PATH, DEVICE
             )
             print(f"成功加载预训练模型: {num_matched} 个匹配层, {num_mismatched} 个不匹配层")
+            print(f"加载后模型SR因子: {model.upscale_factor}")  # 新增：打印加载后的SR因子
         except Exception as e:
             print(f"加载预训练模型时出错: {e}")
             print("将从头开始训练模型。")
@@ -433,7 +780,12 @@ if __name__ == '__main__':
             optimizer,
             NUM_EPOCHS,
             DEVICE,
-            test_dataloader
+            test_dataloader,
+            loss_type=LOSS_TYPE,
+            norm_strategy=norm_strategy,  # 这里确保传递归一化策略
+            global_scale_factor=full_dataset.global_scale_factor,  # 这里确保传递全局缩放因子
+            use_mask=USE_MASK,  # 添加掩码参数
+            mask_threshold=MASK_THRESHOLD  # 添加掩码阈值参数
         )
     except Exception as e:
         print(f"\n训练过程中发生错误: {e}")
@@ -447,21 +799,43 @@ if __name__ == '__main__':
     # --- 保存最终模型 ---
     # 注意: 基于验证损失的最佳模型已在训练过程中保存
     final_model_save_path = os.path.join(RESULTS_FOLDER, f"unet_superres_x{CURRENT_STAGE}_final.pth")
-    torch.save(model.state_dict(), final_model_save_path)
+    # 保存包含元数据的模型
+    torch.save({
+        'state_dict': model.state_dict(),
+        'config': {
+            'norm_strategy': NORM_STRATEGY,
+            'global_scale_factor': GLOBAL_SCALE_FACTOR,
+            'sr_factor': CURRENT_STAGE,  # 超分辨率因子
+            'patch_size_lr': PATCH_SIZE_LR,
+            'patch_size_hr': PATCH_SIZE_HR,
+            'downsample_method': DOWNSAMPLE_METHOD,
+            'loss_type': LOSS_TYPE,
+        }
+    }, final_model_save_path)
     print(f"最终模型已保存到 {final_model_save_path}")
     
     best_model_path = os.path.join(RESULTS_FOLDER, "unet_superres_best_model.pth")
-    if os.path.exists(best_model_path):
-        # 同时复制一个带倍率标记的最佳模型
-        best_model_with_stage_path = os.path.join(RESULTS_FOLDER, f"unet_superres_x{CURRENT_STAGE}_best.pth")
-        try:
-            import shutil
-            shutil.copy2(best_model_path, best_model_with_stage_path)
-            print(f"最佳验证模型已复制到 {best_model_with_stage_path} (验证损失: {min(val_losses):.6f})")
-        except Exception as e:
-            print(f"复制最佳模型时出错: {e}")
-    else:
-        print("警告: 未找到最佳验证模型文件")
+    # 保存包含元数据的最佳模型
+    torch.save({
+        'state_dict': model.state_dict(),
+        'config': {
+            'norm_strategy': NORM_STRATEGY,
+            'global_scale_factor': GLOBAL_SCALE_FACTOR,
+            'sr_factor': CURRENT_STAGE,
+            'patch_size_lr': PATCH_SIZE_LR,
+            'patch_size_hr': PATCH_SIZE_HR,
+            'downsample_method': DOWNSAMPLE_METHOD,
+            'loss_type': LOSS_TYPE,
+        }
+    }, best_model_path)
+    # 同时复制一个带倍率标记的最佳模型
+    best_model_with_stage_path = os.path.join(RESULTS_FOLDER, f"unet_superres_x{CURRENT_STAGE}_best.pth")
+    try:
+        import shutil
+        shutil.copy2(best_model_path, best_model_with_stage_path)
+        print(f"最佳验证模型已复制到 {best_model_with_stage_path} (验证损失: {min(val_losses):.6f})")
+    except Exception as e:
+        print(f"复制最佳模型时出错: {e}")
 
     # --- 绘制损失曲线 ---
     loss_plot_path = os.path.join(RESULTS_FOLDER, f"training_loss_curves_x{CURRENT_STAGE}.png")
@@ -473,7 +847,11 @@ if __name__ == '__main__':
     best_model_path = os.path.join(RESULTS_FOLDER, "unet_superres_best_model.pth")
     if os.path.exists(best_model_path):
         print(f"加载最佳验证模型: {best_model_path}")
-        model.load_state_dict(torch.load(best_model_path, map_location=DEVICE))
+        model_info = torch.load(best_model_path, map_location=DEVICE)
+        if isinstance(model_info, dict) and 'state_dict' in model_info:
+            model.load_state_dict(model_info['state_dict'])
+        else:
+            model.load_state_dict(model_info)
     else:
         print("警告: 未找到最佳验证模型文件，将使用训练结束时的最终模型进行评估。")
     
@@ -481,13 +859,52 @@ if __name__ == '__main__':
     test_loss = 0.0
     with torch.no_grad():
         progress_bar_test = tqdm(test_dataloader, desc="评估测试集", leave=False)
-        for lr_patches, hr_patches in progress_bar_test:
+        for batch in progress_bar_test:
+            if isinstance(batch, dict):
+                lr_patches = batch['lr']
+                hr_patches = batch['hr']
+                meta = batch.get('meta', None)
+            else:
+                lr_patches, hr_patches = batch[:2]
+                meta = None
+            # 推理时标准化
+            if NORM_STRATEGY == 'standardize' and meta is not None:
+                if isinstance(meta, list):
+                    lr_list, hr_list = [], []
+                    batch_len = len(meta)
+                    n = min(batch_len, lr_patches.shape[0])
+                    for i in range(n):
+                        m = meta[i]
+                        if isinstance(m, dict) and 'mean' in m and 'std' in m:
+                            mean = m['mean']
+                            std = m['std']
+                            lr_list.append((lr_patches[i] - mean) / (std + 1e-8))
+                            hr_list.append((hr_patches[i] - mean) / (std + 1e-8))
+                        else:
+                            lr_list.append(lr_patches[i])
+                            hr_list.append(hr_patches[i])
+                    lr_patches = torch.stack(lr_list)
+                    hr_patches = torch.stack(hr_list)
+                elif isinstance(meta, dict) and 'mean' in meta and 'std' in meta:
+                    mean = meta['mean']
+                    std = meta['std']
+                    lr_patches = (lr_patches - mean) / (std + 1e-8)
+                    hr_patches = (hr_patches - mean) / (std + 1e-8)
             lr_patches = lr_patches.to(DEVICE)
             hr_patches = hr_patches.to(DEVICE)
-
             outputs = model(lr_patches)
-            # 使用全局损失类型
-            loss = compute_loss(outputs, hr_patches, loss_type=LOSS_TYPE)
+            # === 修复：自动裁剪或填充 outputs 和 hr_patches 到相同空间尺寸 ===
+            out_shape = outputs.shape
+            tgt_shape = hr_patches.shape
+            if out_shape[2:] != tgt_shape[2:]:
+                min_h = min(out_shape[2], tgt_shape[2])
+                min_w = min(out_shape[3], tgt_shape[3])
+                outputs_for_loss = outputs[..., :min_h, :min_w]
+                hr_for_loss = hr_patches[..., :min_h, :min_w]
+            else:
+                outputs_for_loss = outputs
+                hr_for_loss = hr_patches
+            loss = compute_loss(outputs_for_loss, hr_for_loss, loss_type=LOSS_TYPE)
             test_loss += loss.item()
             progress_bar_test.set_postfix({'Loss': f"{loss.item():.6f}"})
 
@@ -506,7 +923,62 @@ if __name__ == '__main__':
         print(f"当前完成了 {CURRENT_STAGE}倍 超分辨率模型训练")
         print(f"要训练 {next_stage}倍 模型，请使用以下命令:")
         print(f"python main.py --stage {next_stage} --method {DOWNSAMPLE_METHOD} --progressive --model_path \"{final_model_save_path}\"")
-        print("或使用最佳验证模型:")
-        print(f"python main.py --stage {next_stage} --method {DOWNSAMPLE_METHOD} --progressive --model_path \"{best_model_with_stage_path}\"")
+        
+        # 确保最佳模型路径正确
+        original_best_model_path = os.path.join(RESULTS_FOLDER, "unet_superres_best_model.pth")
+        all_folder_best_model_path = os.path.join("D:\\metaspace data\\all", "unet_superres_best_model.pth")
+        
+        # 先检查RESULTS_FOLDER中是否有最佳模型
+        best_model_with_stage_path = os.path.join(RESULTS_FOLDER, f"unet_superres_x{CURRENT_STAGE}_best.pth")
+        
+        # 如果RESULTS_FOLDER中没有，则检查all文件夹
+        if not os.path.exists(original_best_model_path) and os.path.exists(all_folder_best_model_path):
+            print(f"在默认位置未找到最佳模型，但在D:\\metaspace data\\all找到。正在复制...")
+            try:
+                import shutil
+                shutil.copy2(all_folder_best_model_path, best_model_with_stage_path)
+                print(f"已从替代位置复制最佳模型到: {best_model_with_stage_path}")
+            except Exception as e:
+                print(f"复制最佳模型时出错: {e}")
+                best_model_with_stage_path = None
+        
+        if os.path.exists(best_model_with_stage_path):
+            print("或使用最佳验证模型:")
+            print(f"python main.py --stage {next_stage} --method {DOWNSAMPLE_METHOD} --progressive --model_path \"{best_model_with_stage_path}\"")
         
     print("--- 脚本执行完毕 ---")
+
+    # 创建DataLoader后，插入如下代码块进行可视化检查
+    import matplotlib.pyplot as plt
+    # === 新增：设置matplotlib字体为中文（如SimHei），避免中文乱码 ===
+    import matplotlib
+    try:
+        matplotlib.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS']
+        matplotlib.rcParams['axes.unicode_minus'] = False
+    except Exception as e:
+        print(f"设置matplotlib中文字体失败: {e}")
+    def visualize_lr_hr_pairs(dataset, patch_source_info, reference_mzs, num_pairs=5):
+        print("\n=== 随机可视化LR/HR patch对，检查一一对应关系 ===")
+        for i in range(num_pairs):
+            sample = dataset[i]
+            lr = sample['lr'].squeeze().cpu().numpy()
+            hr = sample['hr'].squeeze().cpu().numpy()
+            meta = sample['meta'] if 'meta' in sample else None
+            plt.figure(figsize=(10, 5))
+            plt.subplot(1, 2, 1)
+            plt.imshow(lr, cmap='gray')
+            plt.title(f"LR Patch {i}")
+            plt.subplot(1, 2, 2)
+            plt.imshow(hr, cmap='gray')
+            plt.title(f"HR Patch {i}")
+            plt.suptitle(f"Meta: {meta}")
+            plt.show()
+            # 打印均值/方差，辅助检查归一化
+            print(f"LR mean: {lr.mean():.4f}, std: {lr.std():.4f} | HR mean: {hr.mean():.4f}, std: {hr.std():.4f}")
+            if meta and isinstance(meta, (tuple, list)) and len(meta) > 2:
+                mz_idx = meta[2]
+                mz_val = reference_mzs[mz_idx] if isinstance(mz_idx, int) and mz_idx < len(reference_mzs) else "unknown"
+                print(f"HR file: {os.path.basename(meta[0])}, LR file: {os.path.basename(meta[1])}, m/z idx: {mz_idx}, m/z: {mz_val}")
+
+    # 可视化训练集前5对patch
+    # visualize_lr_hr_pairs(train_dataset, full_dataset.patch_source_info, reference_mzs, num_pairs=5)

@@ -3,6 +3,7 @@ import glob
 import numpy as np
 from pyimzml.ImzMLParser import ImzMLParser
 from tqdm import tqdm
+import pandas as pd
 
 def pair_files(lr_folder, hr_folder, lr_suffix):
     """
@@ -59,7 +60,7 @@ def pair_files(lr_folder, hr_folder, lr_suffix):
     print(f"找到 {len(file_pairs)} 对HR/LR文件对，跳过了 {skipped_files} 个找不到匹配的LR文件。")
     return file_pairs
 
-def load_imzml_to_cube(imzml_path, reference_mzs):
+def load_imzml_to_cube(imzml_path, reference_mzs, mz_tolerance=0.05):
     """将imzML文件加载为 (height, width, num_mzs) 的 NumPy 数组"""
     print(f"Loading {os.path.basename(imzml_path)}...")
     try:
@@ -72,90 +73,143 @@ def load_imzml_to_cube(imzml_path, reference_mzs):
         print(f"Warning: No coordinates found in {imzml_path}. Skipping.")
         return None, None, None
 
+    # ====== 使用与统计阶段相同的聚类方法 ======
+    from sklearn.cluster import DBSCAN
+
+    ref_mzs_sorted = np.sort(reference_mzs)
+    clustering = DBSCAN(eps=mz_tolerance, min_samples=1).fit(ref_mzs_sorted.reshape(-1, 1))
+    unique_labels = np.unique(clustering.labels_)
+    clustered_ref_mzs = []
+    for label in unique_labels:
+        if label != -1:  # 忽略噪声点
+            cluster_points = ref_mzs_sorted[clustering.labels_ == label]
+            clustered_ref_mzs.append(np.mean(cluster_points))
+    reference_mzs = np.array(clustered_ref_mzs)
+    print(f"聚类后参考m/z数量: {len(reference_mzs)} (容差: {mz_tolerance})")
+
     # 获取图像尺寸 - 找出坐标的最小值和最大值
     x_coords = [coord[0] for coord in p.coordinates]
     y_coords = [coord[1] for coord in p.coordinates]
-    
     min_x, max_x = min(x_coords), max(x_coords)
     min_y, max_y = min(y_coords), max(y_coords)
-    
-    # 计算实际尺寸（包括边界点）
     width = max_x - min_x + 1
     height = max_y - min_y + 1
-    
     print(f"图像坐标范围: X[{min_x}-{max_x}], Y[{min_y}-{max_y}], 尺寸: {height}x{width}")
-    
     num_mzs = len(reference_mzs)
 
     # 创建数据立方体，初始化为0
     data_cube = np.zeros((height, width, num_mzs), dtype=np.float32)
-    # 创建一个字典，用于快速查找 reference_mzs 的索引
-    # Use tolerance for mz matching
-    mz_tolerance = 0.01 # Example tolerance, adjust as needed
-    mz_map = {}
-    sorted_ref_mzs = sorted(reference_mzs)
-    for i, ref_mz in enumerate(sorted_ref_mzs):
-         mz_map[i] = ref_mz # Store original ref mz
 
-    # Create mz_to_index mapping based on the *original* reference_mzs order
+    # 更新映射关系
     mz_to_index = {mz: i for i, mz in enumerate(reference_mzs)}
-    # We still need sorted list for efficient lookup
     sorted_ref_mzs = sorted(reference_mzs)
 
     # 填充数据立方体
     for idx, (x, y, z) in enumerate(tqdm(p.coordinates, desc=f"Processing {os.path.basename(imzml_path)}", leave=False)):
         try:
             mzs, intensities = p.getspectrum(idx)
-            # Optimize intensity assignment: create a temporary sparse structure or dict
-            pixel_intensities = {} # mz_index: intensity
-            for mz, intensity in zip(mzs, intensities):
-                # Find closest reference mz within tolerance
-                # Use bisect_left for potentially faster search on sorted mzs
-                import bisect
-                pos = bisect.bisect_left(sorted_ref_mzs, mz - mz_tolerance)
-                found_match = False
-                while pos < len(sorted_ref_mzs) and sorted_ref_mzs[pos] <= mz + mz_tolerance:
-                     ref_mz_match = sorted_ref_mzs[pos]
-                     if ref_mz_match in mz_to_index: # Check if this mz exists in the original index map
-                         mz_idx = mz_to_index[ref_mz_match]
-                         # Assign intensity (handle potential multiple matches to the same ref mz if needed)
-                         if mz_idx not in pixel_intensities:
-                              pixel_intensities[mz_idx] = intensity
-                         else:
-                              # Strategy for multiple matches (e.g., sum, max, average)
-                              pixel_intensities[mz_idx] += intensity # Example: Sum intensities
-                         found_match = True
-                         # Decide if you want the first match or best match within tolerance
-                         break # Take the first match for simplicity
-                     pos += 1
-
-            # 将原始坐标减去最小值来获取偏移量
+            pixel_intensities = {}
+            import bisect
+            for mz_val, intensity_val in zip(mzs, intensities):
+                idx_left = bisect.bisect_left(sorted_ref_mzs, mz_val - mz_tolerance)
+                idx_right = bisect.bisect_right(sorted_ref_mzs, mz_val + mz_tolerance)
+                if idx_left < idx_right:
+                    candidates = sorted_ref_mzs[idx_left:idx_right]
+                    closest_idx = np.argmin(np.abs(candidates - mz_val))
+                    ref_mz_match = candidates[closest_idx]
+                    # 获取在参考m/z列表中的原始索引
+                    ref_idx = np.where(reference_mzs == ref_mz_match)[0][0]
+                    # 累加强度（或使用最大强度）
+                    if ref_idx not in pixel_intensities:
+                        pixel_intensities[ref_idx] = intensity_val
+                    else:
+                        pixel_intensities[ref_idx] = max(pixel_intensities[ref_idx], intensity_val)
             cube_y = y - min_y
             cube_x = x - min_x
-            
-            # 确保坐标在有效范围内
             if 0 <= cube_y < height and 0 <= cube_x < width:
                 for mz_idx, intensity in pixel_intensities.items():
                     data_cube[cube_y, cube_x, mz_idx] = intensity
             else:
                 print(f"警告: 坐标 ({x},{y}) 超出计算范围 ([0-{width-1}],[0-{height-1}])")
-
         except Exception as e:
             print(f"Error processing pixel {idx} (coord: {x},{y},{z}) in {os.path.basename(imzml_path)}: {e}")
             continue
 
+    # 检查imzML实际m/z分布
+    all_mzs = []
+    for idx in range(min(10, len(p.coordinates))):  # 只采样前10个像素
+        mzs, _ = p.getspectrum(idx)
+        all_mzs.extend(mzs)
+    all_mzs = np.array(all_mzs)
+    if len(all_mzs) > 0:
+        print(f"imzML文件 {os.path.basename(imzml_path)} 采样像素的m/z范围: [{all_mzs.min():.4f}, {all_mzs.max():.4f}]")
+        print(f"参考m/z范围: [{np.min(reference_mzs):.4f}, {np.max(reference_mzs):.4f}]")
+        
+        # 确定文件m/z范围
+        file_mz_min = np.min(all_mzs)
+        file_mz_max = np.max(all_mzs)
+        # 只考虑文件m/z范围加容差内的参考m/z
+        ref_mzs_in_range = reference_mzs[
+            (reference_mzs >= file_mz_min - mz_tolerance) & 
+            (reference_mzs <= file_mz_max + mz_tolerance)
+        ]
+        # 计算最小距离，仅限范围内的参考m/z
+        min_dists = []
+        for ref_mz in ref_mzs_in_range:
+            abs_dists = np.abs(all_mzs - ref_mz)
+            min_dist = abs_dists.min()
+            if min_dist <= mz_tolerance:
+                min_dists.append(min_dist)
+        min_dists = np.array(min_dists) if min_dists else np.array([])
+        # 输出统计信息
+        print(f"参考m/z在文件m/z范围内的数量: {len(ref_mzs_in_range)}")
+        if len(min_dists) > 0:
+            print(f"参考m/z与imzML实际m/z的最小距离统计 (在范围内且小于容差): "
+                  f"min={np.min(min_dists):.4g}, max={np.max(min_dists):.4g}, mean={np.mean(min_dists):.4g}")
+        else:
+            print("没有参考m/z在文件m/z范围内且匹配容差。")
+    # 打印cube的强度范围
+    print(f"cube强度范围: min={data_cube.min():.4g}, max={data_cube.max():.4g}")
+
     return data_cube, height, width
+
+def load_csv_to_cube(folder_path, mz_list):
+    """
+    从指定文件夹加载所有m/z通道的csv文件，拼接为cube
+    每个csv文件名为"{mz}.csv"，内容为二维强度矩阵
+    返回: cube (H, W, C), H, W
+    """
+    print(f"从CSV文件夹加载cube: {folder_path}")
+    cube_list = []
+    for mz in mz_list:
+        csv_path = os.path.join(folder_path, f"{mz}.csv")
+        if not os.path.exists(csv_path):
+            print(f"警告: 未找到 {csv_path}，用全零填充")
+            data = np.zeros_like(cube_list[0]) if cube_list else None
+        else:
+            data = pd.read_csv(csv_path, header=None).values
+            print(f"读取 {csv_path}，shape={data.shape}")
+        cube_list.append(data)
+    # 检查所有通道shape一致
+    shapes = [arr.shape for arr in cube_list if arr is not None]
+    if len(set(shapes)) > 1:
+        raise ValueError(f"CSV通道shape不一致: {shapes}")
+    cube = np.stack(cube_list, axis=-1)
+    h, w = cube.shape[:2]
+    print(f"拼接完成cube, shape={cube.shape}")
+    return cube, h, w
 
 def adjust_dimensions_for_superres(lr_cube, hr_cube=None, downsample_factor=2, mode='both'):
     """
     调整LR和/或HR数据立方体的尺寸，确保符合超分辨率重建的要求
-
+    强制确保HR尺寸是LR尺寸的精确整数倍
+    
     参数:
     - lr_cube: 低分辨率数据立方体 (height, width, channels)
     - hr_cube: 高分辨率数据立方体 (height, width, channels)，可以为None
     - downsample_factor: 下采样因子，默认为2
     - mode: 调整模式，可选'crop'(裁剪)、'resize'(插值)、'pad'(填充)、'both'(智能选择)
-
+    
     返回:
     - adjusted_lr_cube: 调整后的LR数据立方体
     - adjusted_hr_cube: 调整后的HR数据立方体，如果输入为None则返回None
@@ -167,9 +221,23 @@ def adjust_dimensions_for_superres(lr_cube, hr_cube=None, downsample_factor=2, m
     lr_h, lr_w, lr_c = lr_cube.shape
     hr_h, hr_w, hr_c = (0, 0, 0) if hr_cube is None else hr_cube.shape
 
-    # 计算理想尺寸
+    # 计算理想尺寸 - 确保是整数倍关系
     ideal_hr_h = lr_h * downsample_factor
     ideal_hr_w = lr_w * downsample_factor
+    
+    # 如果提供HR，确保其尺寸是下采样因子的整数倍
+    if hr_cube is not None:
+        # 对齐HR尺寸到最接近的整数倍
+        aligned_hr_h = (hr_h // downsample_factor) * downsample_factor
+        aligned_hr_w = (hr_w // downsample_factor) * downsample_factor
+        
+        # 如果需要对HR进行尺寸调整
+        if aligned_hr_h != hr_h or aligned_hr_w != hr_w:
+            print(f"对齐HR尺寸: 从 ({hr_h}, {hr_w}) 到 ({aligned_hr_h}, {aligned_hr_w})")
+            hr_cube = hr_cube[:aligned_hr_h, :aligned_hr_w, :]
+            hr_h, hr_w = aligned_hr_h, aligned_hr_w
+
+    # 计算理想的LR尺寸（基于调整后的HR）
     ideal_lr_h = hr_h // downsample_factor if hr_cube is not None else lr_h
     ideal_lr_w = hr_w // downsample_factor if hr_cube is not None else lr_w
 
@@ -187,8 +255,6 @@ def adjust_dimensions_for_superres(lr_cube, hr_cube=None, downsample_factor=2, m
             needs_adjustment = True
             print(f"尺寸不匹配: HR({hr_h},{hr_w}), LR({lr_h},{lr_w}), 期望HR({ideal_hr_h},{ideal_hr_w})")
         if lr_h != ideal_lr_h or lr_w != ideal_lr_w:
-             # This implies the LR cube doesn't match the downscaled HR. Less common if LR is generated from HR.
-             # We prioritize making HR match LR * factor.
              print(f"尺寸不匹配: LR({lr_h},{lr_w}), HR({hr_h},{hr_w}), 期望LR({ideal_lr_h},{ideal_lr_w}) based on HR")
 
     if not needs_adjustment:
@@ -210,112 +276,191 @@ def adjust_dimensions_for_superres(lr_cube, hr_cube=None, downsample_factor=2, m
         chosen_mode = mode
         # 智能选择最佳调整策略
         if mode == 'both':
-            # 如果比例接近但不完全等于目标比例，自动选择策略
-            ratios_close = (abs(hr_lr_ratio_h - downsample_factor) < 0.1 * downsample_factor and # Relative tolerance
-                            abs(hr_lr_ratio_w - downsample_factor) < 0.1 * downsample_factor)
-
+            # 优先选择裁剪HR
             can_crop_hr = (hr_h >= ideal_hr_h and hr_w >= ideal_hr_w)
-            # Can we crop LR instead? Less desirable usually.
-            # can_crop_lr = (lr_h >= ideal_lr_h and lr_w >= ideal_lr_w)
-
+            can_crop_lr = (lr_h >= ideal_lr_h and lr_w >= ideal_lr_w)
+            
+            # 优先裁剪HR，其次裁剪LR
             if can_crop_hr:
-                chosen_mode = 'crop_hr'  # 如果可以裁剪HR来匹配，优先选择
-            # elif can_crop_lr: # Avoid cropping LR if possible
-            #     chosen_mode = 'crop_lr'
-            elif ratios_close and (hr_h > 0 and hr_w > 0): # Check hr dims > 0 before resize
-                 # Prefer resizing HR if dimensions are close but not exact crop targets
-                 # Check if resize is feasible (needs skimage)
-                 try:
-                      from skimage.transform import resize
-                      chosen_mode = 'resize_hr'
-                 except ImportError:
-                      print("Scikit-image not found, cannot use resize. Falling back...")
-                      # Fallback: Try padding if necessary, otherwise fail
-                      if hr_h < ideal_hr_h or hr_w < ideal_hr_w:
-                           chosen_mode = 'pad_hr' # Need a general pad strategy
-                      else:
-                           # Should have been covered by crop_hr, but as fallback
-                           chosen_mode = 'fail'
-
-            elif hr_h < ideal_hr_h or hr_w < ideal_hr_w:
-                 chosen_mode = 'pad_hr' # Need padding
+                chosen_mode = 'crop_hr'
+            elif can_crop_lr:
+                chosen_mode = 'crop_lr'
             else:
-                 # Ratios not close, cannot crop perfectly, cannot resize (or not chosen), cannot pad
-                 chosen_mode = 'fail' # Or a more specific crop like crop_hr_height/width if only one dim is off
+                # 如果无法裁剪，尝试调整大小
+                try:
+                    from skimage.transform import resize
+                    chosen_mode = 'resize_hr'
+                except ImportError:
+                    # 回退到填充
+                    if hr_h < ideal_hr_h or hr_w < ideal_hr_w:
+                        chosen_mode = 'pad_hr'
+                    else:
+                        chosen_mode = 'fail'
 
             adjustment_info["auto_chosen_mode"] = chosen_mode
             print(f"自动选择调整模式: {chosen_mode}")
 
-
         # 执行选定的调整策略
         if chosen_mode == 'crop_hr':
-            print(f"Cropping HR from {(hr_h, hr_w)} to {(ideal_hr_h, ideal_hr_w)}")
+            print(f"裁剪HR: 从 {(hr_h, hr_w)} 到 {(ideal_hr_h, ideal_hr_w)}")
             adjusted_hr_cube = hr_cube[:ideal_hr_h, :ideal_hr_w, :]
             adjusted_lr_cube = lr_cube
             adjustment_info["method_used"] = "crop_hr"
             adjustment_info["crop_details"] = f"HR cropped from {(hr_h, hr_w)} to {(ideal_hr_h, ideal_hr_w)}"
 
+        elif chosen_mode == 'crop_lr':
+            print(f"裁剪LR: 从 {(lr_h, lr_w)} 到 {(ideal_lr_h, ideal_lr_w)}")
+            adjusted_lr_cube = lr_cube[:ideal_lr_h, :ideal_lr_w, :]
+            adjusted_hr_cube = hr_cube
+            adjustment_info["method_used"] = "crop_lr"
+            adjustment_info["crop_details"] = f"LR cropped from {(lr_h, lr_w)} to {(ideal_lr_h, ideal_lr_w)}"
+            
         elif chosen_mode == 'resize_hr':
             try:
                 from skimage.transform import resize
-                print(f"Resizing HR from {(hr_h, hr_w)} to {(ideal_hr_h, ideal_hr_w)} using bilinear interpolation")
+                print(f"调整HR大小: 从 {(hr_h, hr_w)} 到 {(ideal_hr_h, ideal_hr_w)} (双线性插值)")
                 adjusted_hr_cube = np.zeros((ideal_hr_h, ideal_hr_w, hr_c), dtype=hr_cube.dtype)
-                for i in tqdm(range(hr_c), desc="Resizing HR channels", leave=False):
+                for i in tqdm(range(hr_c), desc="调整HR通道大小", leave=False):
                     adjusted_hr_cube[:, :, i] = resize(
                         hr_cube[:, :, i],
                         (ideal_hr_h, ideal_hr_w),
-                        order=1,  # Bilinear
+                        order=1,  # 双线性
                         anti_aliasing=True,
-                        preserve_range=True # Important for intensity data
+                        preserve_range=True
                     )
                 adjusted_lr_cube = lr_cube
                 adjustment_info["method_used"] = "resize_hr"
                 adjustment_info["resize_details"] = f"HR resized from {(hr_h, hr_w)} to {(ideal_hr_h, ideal_hr_w)}"
             except ImportError:
-                 print("Error: Scikit-image needed for resize_hr mode.")
-                 return lr_cube, hr_cube, {**adjustment_info, "success": False, "message": "Resize failed (skimage missing)"}
+                 print("错误: 需要Scikit-image库来调整大小")
+                 return lr_cube, hr_cube, {**adjustment_info, "success": False, "message": "调整大小失败 (缺少skimage)"}
             except Exception as e:
-                 print(f"Error during HR resize: {e}")
-                 return lr_cube, hr_cube, {**adjustment_info, "success": False, "message": f"Resize failed: {e}"}
-
+                 print(f"调整HR大小时出错: {e}")
+                 return lr_cube, hr_cube, {**adjustment_info, "success": False, "message": f"调整大小失败: {e}"}
 
         elif chosen_mode == 'pad_hr':
-             # Pad HR to match ideal dimensions
+             # 填充HR以匹配理想尺寸
              pad_h_after = ideal_hr_h - hr_h
              pad_w_after = ideal_hr_w - hr_w
              if pad_h_after < 0 or pad_w_after < 0:
-                  print(f"Error: Padding calculated incorrectly ({pad_h_after}, {pad_w_after}). Should be non-negative.")
-                  return lr_cube, hr_cube, {**adjustment_info, "success": False, "message": "Padding calculation error"}
+                  print(f"错误: 填充计算错误 ({pad_h_after}, {pad_w_after})")
+                  return lr_cube, hr_cube, {**adjustment_info, "success": False, "message": "填充计算错误"}
 
-             print(f"Padding HR from {(hr_h, hr_w)} to {(ideal_hr_h, ideal_hr_w)} with zeros")
-             # Using (before, after) padding format for each axis (height, width, channel)
+             print(f"填充HR: 从 {(hr_h, hr_w)} 到 {(ideal_hr_h, ideal_hr_w)} (用零填充)")
              padding = ((0, pad_h_after), (0, pad_w_after), (0, 0))
              adjusted_hr_cube = np.pad(hr_cube, padding, mode='constant', constant_values=0)
              adjusted_lr_cube = lr_cube
              adjustment_info["method_used"] = "pad_hr"
              adjustment_info["pad_details"] = f"HR padded from {(hr_h, hr_w)} to {(ideal_hr_h, ideal_hr_w)}"
 
-        # Specific dimension crop/pad could be added here if needed as fallbacks
-
-        else: # Includes 'fail' or unhandled modes
-            print(f"无法处理的尺寸不匹配情况或不支持的模式: {chosen_mode}")
+        else: # 包括'fail'或其他未处理模式
+            print(f"无法处理尺寸不匹配或不支持的模式: {chosen_mode}")
             return lr_cube, hr_cube, {
                 **adjustment_info,
                 "success": False,
                 "message": f"尺寸调整失败，模式: {chosen_mode}",
             }
 
-    # Final check of dimensions
+    # 最终尺寸检查
     final_lr_shape = adjusted_lr_cube.shape[:2] if adjusted_lr_cube is not None else None
     final_hr_shape = adjusted_hr_cube.shape[:2] if adjusted_hr_cube is not None else None
     adjustment_info["final_lr_shape"] = final_lr_shape
     adjustment_info["final_hr_shape"] = final_hr_shape
 
-    # Verify final HR/LR relationship
+    # 验证最终的HR/LR关系
     if final_lr_shape and final_hr_shape:
-         if final_hr_shape[0] != final_lr_shape[0] * downsample_factor or \
-            final_hr_shape[1] != final_lr_shape[1] * downsample_factor:
-              print(f"警告: 调整后尺寸仍然不完全匹配期望比例! Final HR: {final_hr_shape}, Final LR: {final_lr_shape}, Factor: {downsample_factor}")
-              adjustment_info["warning"] = "Final dimensions mismatch expected ratio"
+        expected_hr_h = final_lr_shape[0] * downsample_factor
+        expected_hr_w = final_lr_shape[1] * downsample_factor
+        
+        if final_hr_shape[0] != expected_hr_h or final_hr_shape[1] != expected_hr_w:
+            print(f"警告: 调整后尺寸不完全匹配期望比例! "
+                  f"最终 HR: {final_hr_shape}, 最终 LR: {final_lr_shape}, "
+                  f"因子: {downsample_factor}, 期望 HR: ({expected_hr_h}, {expected_hr_w})")
+            adjustment_info["warning"] = "最终尺寸不匹配期望比例"
+        else:
+            print(f"尺寸验证成功: HR {final_hr_shape} 是 LR {final_lr_shape} 的 {downsample_factor} 倍")
 
     return adjusted_lr_cube, adjusted_hr_cube, adjustment_info
+
+def stat_mz_deviation_with_reference(imzml_path, reference_mzs, mz_tolerance=0.05, sample_pixels=100):
+    """
+    统计imzML文件中每个参考m/z与实际像素m/z的最小距离，仅考虑文件m/z范围内的参考m/z，
+    并与cube填充时的容差匹配方式一致。
+    
+    参数:
+    - imzml_path: imzML 文件路径
+    - reference_mzs: 参考m/z数组
+    - mz_tolerance: m/z容差，默认为0.05
+    - sample_pixels: 采样像素数，默认为100
+    
+    返回:
+    - min_dists: 每个参考m/z的最小距离数组（仅限范围内）
+    """
+    from pyimzml.ImzMLParser import ImzMLParser
+    import numpy as np
+    import os
+
+    # 解析imzML文件
+    p = ImzMLParser(imzml_path)
+    coords = p.coordinates
+    if not coords:
+        print(f"Warning: No coordinates found in {imzml_path}.")
+        return None
+
+    # 采样像素
+    sample_n = min(sample_pixels, len(coords))
+    all_mzs = []
+    for idx in range(sample_n):
+        mzs, _ = p.getspectrum(idx)
+        all_mzs.extend(mzs)
+    all_mzs = np.array(all_mzs)
+    if len(all_mzs) == 0:
+        print("No m/z found in sampled pixels.")
+        return None
+
+    # 确定文件m/z范围并过滤参考m/z
+    file_mz_min = np.min(all_mzs)
+    file_mz_max = np.max(all_mzs)
+    # 只考虑文件m/z范围加容差内的参考m/z
+    ref_mzs_in_range = reference_mzs[
+        (reference_mzs >= file_mz_min - mz_tolerance) & 
+        (reference_mzs <= file_mz_max + mz_tolerance)
+    ]
+
+    # 计算最小距离，仅限范围内的参考m/z
+    min_dists = []
+    for ref_mz in ref_mzs_in_range:
+        abs_dists = np.abs(all_mzs - ref_mz)
+        min_dist = abs_dists.min()
+        # 只记录容差内的距离（模拟加载逻辑）
+        if min_dist <= mz_tolerance:
+            min_dists.append(min_dist)
+        # 如果超出容差，不记录（或记录为容差上限，视需求而定）
+
+    min_dists = np.array(min_dists) if min_dists else np.array([])
+
+    # 输出统计信息
+    print(f"imzML文件 {os.path.basename(imzml_path)} 采样像素的m/z范围: [{file_mz_min:.4f}, {file_mz_max:.4f}]")
+    print(f"参考m/z范围（完整）: [{np.min(reference_mzs):.4f}, {np.max(reference_mzs):.4f}]")
+    print(f"参考m/z在文件m/z范围内的数量: {len(ref_mzs_in_range)}")
+    if len(min_dists) > 0:
+        print(f"参考m/z与imzML实际m/z的最小距离统计 (在范围内且小于容差): "
+              f"min={np.min(min_dists):.4g}, max={np.max(min_dists):.4g}, mean={np.mean(min_dists):.4g}")
+    else:
+        print("没有参考m/z在文件m/z范围内且匹配容差。")
+    return min_dists
+
+def bin_mzs(mz_array, bin_width=0.01):
+    """对m/z值进行binning处理，减少唯一值数量"""
+    return np.round(mz_array / bin_width) * bin_width
+
+def calculate_expected_patches(h, w, patch_size, step, with_padding=False):
+    """计算期望的patch数量"""
+    if with_padding:
+        patch_rows = (h + step - 1) // step
+        patch_cols = (w + step - 1) // step
+    else:
+        patch_rows = max(0, (h - patch_size) // step + 1)
+        patch_cols = max(0, (w - patch_size) // step + 1)
+    expected_patches = patch_rows * patch_cols
+    return expected_patches, patch_rows, patch_cols

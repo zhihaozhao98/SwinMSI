@@ -2,8 +2,8 @@ import os
 import torch
 
 # 路径配置
-IMZML_FOLDER = r"D:\metaspace data\all"  # 原始数据文件夹
-BASE_FOLDER = r"D:\metaspace data"  # 基础文件夹
+IMZML_FOLDER = r"D:\metaspace data\test\2倍skip\1-peak picking"  # 原始数据文件夹
+BASE_FOLDER = r"D:\metaspace data\test\2倍skip\1-peak picking"  # 基础文件夹
 
 # 下采样数据文件夹 - 使用字典便于程序动态选择
 DOWNSAMPLED_FOLDERS = {
@@ -21,54 +21,84 @@ DOWNSAMPLED_FOLDERS = {
     }
 }
 
-# LR文件后缀模板，将根据选择的下采样因子和方法动态生成
-LR_SUFFIX_TEMPLATE = "_downsampled_{factor}.imzML"  
-
 # 渐进式训练配置
 PROGRESSIVE_TRAINING = True  # 是否启用渐进式训练
-CURRENT_STAGE = 4  # 当前训练阶段: 2倍/4倍/8倍
+CURRENT_STAGE = 2  # 当前训练阶段: 2倍/4倍/8倍
 PRETRAINED_MODEL_PATH = None  # 预训练模型路径，将在main.py中动态设置
 
 # 数据处理配置
 DOWNSAMPLE_FACTOR = CURRENT_STAGE  # 自动根据训练阶段设置
-DOWNSAMPLE_METHOD = 'average'  # 可选 'average' 或 'skip'
-PATCH_SIZE_LR = 32
+DOWNSAMPLE_METHOD = 'skip'  # 可选 'average' 或 'skip'
+PATCH_SIZE_LR = 64
 PATCH_SIZE_HR = PATCH_SIZE_LR * DOWNSAMPLE_FACTOR
 STEP_FACTOR = 0.75  # 步长因子，决定每个patch的重叠程度
 STEP_LR = int(PATCH_SIZE_LR * STEP_FACTOR)
 STEP_HR = int(PATCH_SIZE_HR * STEP_FACTOR)
 MAX_PATCHES_PER_FILE = 500000
 MZ_CHANNEL_BATCH_SIZE = 10
+LR_SUFFIX_TEMPLATE = "_downsampled_{factor}_{method}.imzML"
 
 # 自动根据当前阶段生成LR后缀
+# LR_SUFFIX = LR_SUFFIX_TEMPLATE.format(factor=DOWNSAMPLE_FACTOR)
 LR_SUFFIX = LR_SUFFIX_TEMPLATE.format(factor=DOWNSAMPLE_FACTOR, method=DOWNSAMPLE_METHOD)
 
 # 引用文件路径
-REF_MZ_FILE = r"D:\metaspace data\downsampled-4-average\6-filter_spatial_coherence\6.2-filtered_mzs\peaks_above_10_sc.npy"
+REF_MZ_FILE = r"D:/metaspace data/test/2倍skip/1-peak picking/4.1-get_reference_spectrum/cmz.npy"
 
 # 数据集划分配置
 TRAIN_RATIO = 0.7
 VAL_RATIO = 0.2
 RANDOM_SEED = 42
+MZ_TOLERANCE = 0.05  # 全局容差值
 
 # 数据归一化配置
-NORM_STRATEGY = 'absolute'  # 可选: 'absolute', 'patch', 'image', 'channel', 'joint_scale', 'batch', 'mixed', 'log'
-GLOBAL_SCALE_FACTOR = 0.01  # 全局缩放因子，仅在某些归一化策略下使用
+NORM_STRATEGY = 'patch'  # 可选: 'absolute', 'patch', 'image', 'channel', 'joint_scale', 'batch', 'mixed', 'log+batch', 'log+absolute', 'patch_zscore', 'patch_minmax', 'standardize'
+GLOBAL_SCALE_FACTOR = 1  # 全局缩放因子，仅在某些归一化策略下使用
 
 # 训练配置
-BATCH_SIZE = 32
-LEARNING_RATE = 1e-5
-NUM_EPOCHS = 200
+BATCH_SIZE = 1
+LEARNING_RATE = 1e-4 
+NUM_EPOCHS = 300
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-LOSS_TYPE = 'mse'  # 可选值: 'mse', 'ssim', 'edge', 'frequency', 'comprehensive', 'mae'
+LOSS_TYPE = 'comprehensive'  # 可选值: 'mse', 'ssim', 'edge', 'frequency', 'comprehensive', 'mae'
 
 # 结果保存路径 - 根据当前阶段自动生成
 RESULTS_FOLDER = os.path.join(BASE_FOLDER, f"results_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}")
 os.makedirs(RESULTS_FOLDER, exist_ok=True)  # 确保结果文件夹存在
 
+# Patch筛选相关阈值（HR和LR分别设置）
+PATCH_HR_MIN_NONZERO_RATIO = 0.1         # HR patch内有信号点比例阈值
+PATCH_HR_MIN_INTENSITY_THRESHOLD = 0.1    # HR patch内信号最小值阈值
+PATCH_HR_MAX_INTENSITY_THRESHOLD = 0    # HR patch内信号最大值阈值
+
+PATCH_LR_MIN_NONZERO_RATIO = 0.1         # LR patch内有信号点比例阈值
+PATCH_LR_MIN_INTENSITY_THRESHOLD = 0.1    # LR patch内信号最小值阈值
+PATCH_LR_MAX_INTENSITY_THRESHOLD = 0    # LR patch内信号最大值阈值（举例，实际可自行设定）
+
+# 添加聚类方法配置
+MZ_CLUSTERING_METHOD = 'dbscan'  # 可选 'simple' 或 'dbscan'
+
 def get_current_data_folder():
-    """根据当前训练阶段和下采样方法获取数据文件夹"""
-    return DOWNSAMPLED_FOLDERS[CURRENT_STAGE][DOWNSAMPLE_METHOD]
+    """
+    根据当前训练阶段和下采样方法获取LR数据文件夹
+    """
+    lr_factor = CURRENT_STAGE
+    if lr_factor not in DOWNSAMPLED_FOLDERS:
+        raise ValueError(f"未找到下采样倍数为{lr_factor}的数据文件夹，请检查DOWNSAMPLED_FOLDERS配置。")
+    return DOWNSAMPLED_FOLDERS[lr_factor][DOWNSAMPLE_METHOD]
+
+def get_current_lr_suffix():
+    """
+    获取当前阶段对应的LR文件后缀
+    """
+    lr_factor = CURRENT_STAGE
+    return LR_SUFFIX_TEMPLATE.format(factor=lr_factor, method=DOWNSAMPLE_METHOD)
+
+def get_current_stage_suffix():
+    """
+    获取当前训练阶段的后缀，格式为_x{倍数}_{下采样方法}
+    """
+    return f"_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}"
 
 # 显示配置信息的函数
 def print_config():
@@ -84,7 +114,11 @@ def print_config():
     print(f"归一化策略: {NORM_STRATEGY}" + (f", 全局缩放因子: {GLOBAL_SCALE_FACTOR}" if GLOBAL_SCALE_FACTOR is not None else ""))
     print(f"批次大小: {BATCH_SIZE}, 学习率: {LEARNING_RATE}")
     if PROGRESSIVE_TRAINING and PRETRAINED_MODEL_PATH:
-        print(f"渐进式训练: 是, 加载预训练模型: {PRETRAINED_MODEL_PATH}")
+        prev_stage = CURRENT_STAGE // 2
+        print(f"渐进式训练: 是")
+        print(f"  └─ 预训练模型: {PRETRAINED_MODEL_PATH}")
+        print(f"  └─ 训练路径: {prev_stage}倍 → {CURRENT_STAGE}倍")
+        print(f"  └─ PixelShuffle通道: {prev_stage**2} → {CURRENT_STAGE**2} (预期不匹配)")
     else:
         print(f"渐进式训练: {'是' if PROGRESSIVE_TRAINING else '否'}")
     print(f"结果保存文件夹: {RESULTS_FOLDER}")
@@ -117,11 +151,33 @@ def update_stage_config(stage, downsample_method=None):
     PATCH_SIZE_HR = PATCH_SIZE_LR * DOWNSAMPLE_FACTOR
     STEP_HR = int(PATCH_SIZE_HR * STEP_FACTOR)
     
-    # 修改LR后缀生成方式，只使用因子不包含方法名
-    LR_SUFFIX = LR_SUFFIX_TEMPLATE.format(factor=DOWNSAMPLE_FACTOR)
+    # 修改LR后缀生成方式，使用 get_current_lr_suffix
+    LR_SUFFIX = get_current_lr_suffix()
     
     RESULTS_FOLDER = os.path.join(BASE_FOLDER, f"results_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}")
     os.makedirs(RESULTS_FOLDER, exist_ok=True)
     
     print(f"配置已更新到 {CURRENT_STAGE}倍训练阶段，下采样方法: {DOWNSAMPLE_METHOD}")
     print(f"LR文件后缀设置为: {LR_SUFFIX}")
+
+def update_patch_filter_config(
+    hr_min_nonzero_ratio=None, hr_min_intensity_threshold=None, hr_max_intensity_threshold=None,
+    lr_min_nonzero_ratio=None, lr_min_intensity_threshold=None, lr_max_intensity_threshold=None
+):
+    """动态更新HR和LR patch筛选相关阈值"""
+    global PATCH_HR_MIN_NONZERO_RATIO, PATCH_HR_MIN_INTENSITY_THRESHOLD, PATCH_HR_MAX_INTENSITY_THRESHOLD
+    global PATCH_LR_MIN_NONZERO_RATIO, PATCH_LR_MIN_INTENSITY_THRESHOLD, PATCH_LR_MAX_INTENSITY_THRESHOLD
+    if hr_min_nonzero_ratio is not None:
+        PATCH_HR_MIN_NONZERO_RATIO = hr_min_nonzero_ratio
+    if hr_min_intensity_threshold is not None:
+        PATCH_HR_MIN_INTENSITY_THRESHOLD = hr_min_intensity_threshold
+    if hr_max_intensity_threshold is not None:
+        PATCH_HR_MAX_INTENSITY_THRESHOLD = hr_max_intensity_threshold
+    if lr_min_nonzero_ratio is not None:
+        PATCH_LR_MIN_NONZERO_RATIO = lr_min_nonzero_ratio
+    if lr_min_intensity_threshold is not None:
+        PATCH_LR_MIN_INTENSITY_THRESHOLD = lr_min_intensity_threshold
+    if lr_max_intensity_threshold is not None:
+        PATCH_LR_MAX_INTENSITY_THRESHOLD = lr_max_intensity_threshold
+    print(f"已更新HR patch筛选阈值: min_nonzero_ratio={PATCH_HR_MIN_NONZERO_RATIO}, min_intensity_threshold={PATCH_HR_MIN_INTENSITY_THRESHOLD}, max_intensity_threshold={PATCH_HR_MAX_INTENSITY_THRESHOLD}")
+    print(f"已更新LR patch筛选阈值: min_nonzero_ratio={PATCH_LR_MIN_NONZERO_RATIO}, min_intensity_threshold={PATCH_LR_MIN_INTENSITY_THRESHOLD}, max_intensity_threshold={PATCH_LR_MAX_INTENSITY_THRESHOLD}")

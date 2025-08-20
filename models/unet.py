@@ -11,14 +11,28 @@ class DoubleConv(nn.Module):
         super().__init__()
         if not mid_channels:
             mid_channels = out_channels
+        
+        # 动态调整GroupNorm的组数，确保在小通道数时也能正常工作
+        def get_group_num(channels):
+            # 确保组数不超过通道数，且通道数能被组数整除
+            if channels >= 32:
+                return min(32, channels // 4)  # 使用32组或通道数的1/4
+            elif channels >= 16:
+                return min(16, channels // 2)  # 使用16组或通道数的1/2
+            elif channels >= 8:
+                return min(8, channels)        # 使用8组或所有通道
+            else:
+                return channels                # 每个通道一组
+        
         self.double_conv = nn.Sequential(
             nn.Conv2d(in_channels, mid_channels, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(num_groups=8, num_channels=mid_channels),  # 替换BatchNorm
-            nn.ReLU(inplace=True),
+            nn.GroupNorm(num_groups=get_group_num(mid_channels), num_channels=mid_channels),
+            # 使用更稳定的LeakyReLU，避免死神经元
+            nn.LeakyReLU(negative_slope=0.01, inplace=True),  # 更小的负斜率，更稳定
             nn.Dropout2d(p=dropout_p),
             nn.Conv2d(mid_channels, out_channels, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(num_groups=8, num_channels=out_channels),  # 替换BatchNorm
-            nn.ReLU(inplace=True)
+            nn.GroupNorm(num_groups=get_group_num(out_channels), num_channels=out_channels),
+            nn.LeakyReLU(negative_slope=0.01, inplace=True)
         )
 
     def forward(self, x):
@@ -39,28 +53,18 @@ class Down(nn.Module):
 class Up(nn.Module):
     def __init__(self, in_channels, out_channels, bilinear=True, dropout_p=0.3):
         super().__init__()
-        self.dropout = nn.Dropout2d(p=dropout_p)  # 添加Dropout
-        
-        if bilinear:
-            self.up = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True)
-            # Adjust mid_channels calculation in DoubleConv call for bilinear
-            self.conv = DoubleConv(in_channels, out_channels, in_channels // 2 if in_channels // 2 > 0 else out_channels, dropout_p=dropout_p) # 传递dropout参数
-        else:
-            self.up = nn.ConvTranspose2d(in_channels, in_channels // 2, kernel_size=2, stride=2)
-            self.conv = DoubleConv(in_channels, out_channels, dropout_p=dropout_p) # 传递dropout参数
+        self.dropout = nn.Dropout2d(p=dropout_p)
+        self.conv = DoubleConv(in_channels, out_channels, in_channels // 2 if bilinear else None, dropout_p=dropout_p)
+        self.bilinear = bilinear
 
     def forward(self, x1, x2):
-        x1 = self.up(x1)
-        # input is CHW
-        diffY = x2.size()[2] - x1.size()[2]
-        diffX = x2.size()[3] - x1.size()[3]
-
-        # Pad x1 to match x2 size
-        x1 = F.pad(x1, [diffX // 2, diffX - diffX // 2,
-                        diffY // 2, diffY - diffY // 2])
-
-        x = torch.cat([x2, x1], dim=1) # Concatenate along the channel dimension
-        x = self.dropout(x)  # 在特征连接后应用dropout
+        if self.bilinear:
+            x1 = F.interpolate(x1, size=x2.shape[-2:], mode='bilinear', align_corners=False)
+        else:
+            # 若用反卷积，上采样后也再对齐一次，确保尺寸完全一致
+            x1 = F.interpolate(x1, size=x2.shape[-2:], mode='bilinear', align_corners=False)
+        x = torch.cat([x2, x1], dim=1)
+        x = self.dropout(x)
         return self.conv(x)
 
 class OutConv(nn.Module):
@@ -73,7 +77,7 @@ class OutConv(nn.Module):
 
 # --- 修改U-Net模型以支持可变倍率 ---
 class UNet(nn.Module):
-    def __init__(self, n_channels_in=1, n_channels_out=1, bilinear=True, dropout_p=0.3, sr_factor=None):
+    def __init__(self, n_channels_in=1, n_channels_out=1, bilinear=True, dropout_p=0.3, norm_strategy='batch', upscale_factor=2):
         """
         初始化U-Net模型
         
@@ -82,17 +86,18 @@ class UNet(nn.Module):
             n_channels_out: 输出通道数
             bilinear: 是否使用双线性插值进行上采样
             dropout_p: dropout比例
-            sr_factor: 超分辨率因子，如果为None则使用全局配置
+            norm_strategy: 归一化策略
+            upscale_factor: 超分辨率因子
         """
         super(UNet, self).__init__()
         self.n_channels_in = n_channels_in
         self.n_channels_out = n_channels_out
         self.bilinear = bilinear
         self.dropout_p = dropout_p
-        
-        # 确定超分辨率因子
-        self.sr_factor = sr_factor if sr_factor is not None else DOWNSAMPLE_FACTOR
-        print(f"初始化UNet模型，超分辨率因子: x{self.sr_factor}")
+        self.norm_strategy = norm_strategy
+        self.upscale_factor = upscale_factor  # 存储超分辨率因子
+        self.sr_factor = upscale_factor       # 新增，兼容update_sr_factor
+        print(f"初始化UNet模型，超分辨率因子: x{self.upscale_factor}")
         
         # 添加主干Dropout
         self.dropout = nn.Dropout2d(p=dropout_p)
@@ -124,53 +129,46 @@ class UNet(nn.Module):
         # 边界增强模块
         self.edge_conv = nn.Conv2d(64, 64, kernel_size=3, padding=1)
         
-        # 创建动态上采样模块
-        self.final_upsample = self._create_final_upsample(self.sr_factor)
+        # 修改最后上采样层，使用更稳定的激活函数
+        def get_group_num(channels):
+            if channels >= 32:
+                return min(32, channels // 4)
+            elif channels >= 16:
+                return min(16, channels // 2)
+            elif channels >= 8:
+                return min(8, channels)
+            else:
+                return channels
+
+        self.final_upconv = nn.Sequential(
+            nn.Conv2d(n_channels_out, 64, kernel_size=3, padding=1),
+            nn.GroupNorm(num_groups=get_group_num(64), num_channels=64),
+            # 使用稳定的LeakyReLU
+            nn.LeakyReLU(negative_slope=0.01, inplace=True),
+            nn.Conv2d(64, 64, kernel_size=3, padding=1),
+            nn.GroupNorm(num_groups=get_group_num(64), num_channels=64),
+            nn.LeakyReLU(negative_slope=0.01, inplace=True),
+            nn.Conv2d(64, 64, kernel_size=5, padding=2),
+            nn.GroupNorm(num_groups=get_group_num(64), num_channels=64),
+            nn.LeakyReLU(negative_slope=0.01, inplace=True),
+            # 修复：输出通道数应该是 n_channels_out，而不是 n_channels_out
+            nn.Conv2d(64, n_channels_out, kernel_size=5, padding=2)
+        )
+
+        self.final_upsample = nn.Upsample(
+            scale_factor=upscale_factor, 
+            mode='bilinear', 
+            align_corners=False
+        ) if upscale_factor > 1 else nn.Identity()        
 
         # 权重初始化
         self._initialize_weights()
 
-    def _create_final_upsample(self, factor):
-        """
-        根据超分辨率因子创建合适的上采样层
-        
-        参数:
-            factor: 超分辨率因子 (2, 4, 或 8)
-            
-        返回:
-            nn.Module: 上采样模块
-        """
-        if factor == 2:
-            return nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True)
-        
-        elif factor == 4:
-            return nn.Sequential(
-                nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True),
-                nn.Conv2d(self.n_channels_out, self.n_channels_out, kernel_size=3, padding=1),
-                nn.ReLU(inplace=True),
-                nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True)
-            )
-            
-        elif factor == 5:
-            return nn.Sequential(
-                nn.Upsample(scale_factor=5, mode='bilinear', align_corners=True),
-                nn.Conv2d(self.n_channels_out, self.n_channels_out, kernel_size=3, padding=1),
-                nn.ReLU(inplace=True),
-            )
-
-        elif factor == 8:
-            return nn.Sequential(
-                nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True),
-                nn.Conv2d(self.n_channels_out, self.n_channels_out, kernel_size=3, padding=1),
-                nn.ReLU(inplace=True),
-                nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True),
-                nn.Conv2d(self.n_channels_out, self.n_channels_out, kernel_size=3, padding=1),
-                nn.ReLU(inplace=True),
-                nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True)
-            )
+        # === 新增：DLADS风格归一化选择 ===
+        if self.norm_strategy == 'standardize':
+            self.input_norm = CustomInstanceNorm()
         else:
-            print(f"警告: 不常见的超分辨率因子 {factor}，使用单一上采样层。")
-            return nn.Upsample(scale_factor=factor, mode='bilinear', align_corners=True)
+            self.input_norm = nn.Identity()
 
     def _initialize_weights(self):
         for m in self.modules():
@@ -178,11 +176,17 @@ class UNet(nn.Module):
                 init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
                 if m.bias is not None:
                     init.constant_(m.bias, 0)
-            elif isinstance(m, nn.BatchNorm2d):
-                init.constant_(m.weight, 1)
-                init.constant_(m.bias, 0)
+            elif isinstance(m, (nn.GroupNorm, nn.InstanceNorm2d)):  # 更新初始化逻辑
+                if hasattr(m, 'weight') and m.weight is not None:
+                    init.constant_(m.weight, 1)
+                if hasattr(m, 'bias') and m.bias is not None:
+                    init.constant_(m.bias, 0)
+            # 移除BatchNorm相关的初始化
 
     def forward(self, x):
+        # === 新增：归一化入口 ===
+        x = self.input_norm(x)
+        
         # 编码器部分
         x1 = self.inc(x)
         x1 = self.dropout(x1)
@@ -208,9 +212,10 @@ class UNet(nn.Module):
         # 调整所有特征到相同尺寸
         size = x1.size()[2:]
         f1 = self.msf_conv1(x1)
-        f2 = F.interpolate(self.msf_conv2(x2), size=size, mode='bilinear', align_corners=True)
-        f3 = F.interpolate(self.msf_conv3(x3), size=size, mode='bilinear', align_corners=True)
-        f4 = F.interpolate(self.msf_conv4(x4), size=size, mode='bilinear', align_corners=True)
+        # 修改：统一使用 align_corners=False
+        f2 = F.interpolate(self.msf_conv2(x2), size=size, mode='bilinear', align_corners=False)
+        f3 = F.interpolate(self.msf_conv3(x3), size=size, mode='bilinear', align_corners=False)
+        f4 = F.interpolate(self.msf_conv4(x4), size=size, mode='bilinear', align_corners=False)
         
         # 融合多尺度特征
         multi_scale_features = f1 + f2 + f3 + f4
@@ -222,28 +227,43 @@ class UNet(nn.Module):
         x = self.dropout(x)
         logits = self.outc(x)
 
-        # 最终上采样
-        output = self.final_upsample(logits)
+        # 使用新的上采样层
+        output = self.final_upconv(logits)
+        output = self.final_upsample(output)
 
         return output
-        
+
     def update_sr_factor(self, new_factor):
-        """
-        更新模型的超分辨率因子，并重建上采样层
-        
-        参数:
-            new_factor: 新的超分辨率因子
-            
-        返回:
-            bool: 是否成功更新
-        """
         try:
-            if new_factor != self.sr_factor:
-                print(f"更新模型超分辨率因子: {self.sr_factor} -> {new_factor}")
-                self.sr_factor = new_factor
-                self.final_upsample = self._create_final_upsample(new_factor)
+            if new_factor != self.upscale_factor:
+                print(f"更新模型超分辨率因子: {self.upscale_factor} -> {new_factor}")
+                self.upscale_factor = new_factor
+                
+                # 更新最终上采样层
+                self.final_upsample = nn.Upsample(
+                    scale_factor=new_factor, 
+                    mode='bilinear', 
+                    align_corners=False
+                ) if new_factor > 1 else nn.Identity()
+                
+                # 将新模块移到正确设备
+                device = next(self.parameters()).device
+                self.final_upsample.to(device)
+                
                 return True
             return False
         except Exception as e:
             print(f"更新超分辨率因子时出错: {e}")
             return False
+
+# === 新增：DLADS风格的patch归一化 ===
+class CustomInstanceNorm(nn.Module):
+    def __init__(self):
+        super().__init__()
+    def forward(self, x):
+        # x: (B, C, H, W)
+        mean = x.mean(dim=(-1, -2), keepdim=True)
+        # 兼容旧版本 torch：使用 unbiased=False
+        std = x.std(dim=(-1, -2), keepdim=True, unbiased=False)
+        std = torch.where(std > 0, std, torch.ones_like(std))  # 避免除零/NaN
+        return (x - mean) / (std + 1e-8)

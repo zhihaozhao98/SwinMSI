@@ -3,6 +3,7 @@ import os
 import argparse
 import numpy as np
 import torch
+import torch.nn.functional as F
 from tqdm import tqdm
 from skimage.util import view_as_windows
 import gc
@@ -13,14 +14,14 @@ from data_utils import load_imzml_to_cube, extract_patches_overlapping, calculat
 import sys
 from tkinter import filedialog, Tk, messagebox, simpledialog
 import importlib
-# from config import DOWNSAMPLE_FACTOR
+from config import DOWNSAMPLE_FACTOR, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, PATCH_SIZE_LR
 
 # 添加环境变量设置，解决OpenMP错误
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 # --- 配置参数 ---
-DOWNSAMPLE_FACTOR = 2
-PATCH_SIZE_LR = 32
+# DOWNSAMPLE_FACTOR = 2
+# PATCH_SIZE_LR = 32
 OVERLAP_FACTOR = 0.75  
 STEP_LR = int(PATCH_SIZE_LR * (1 - OVERLAP_FACTOR))  # 步长更大，推理时更快
 
@@ -33,7 +34,7 @@ def parse_args():
     parser.add_argument('--batch_size', type=int, default=64, help='推理批次大小')
     parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'], help='使用设备')
     parser.add_argument('--bin_width', type=float, default=0.01, help='m/z值binning宽度(Da)')
-    parser.add_argument('--max_mzs', type=int, default=1000, help='最大处理的m/z值数量')
+    parser.add_argument('--max_mzs', type=int, default=10000, help='最大处理的m/z值数量')
     parser.add_argument('--scale_factor', type=int, default=DOWNSAMPLE_FACTOR, 
                       help=f'放大倍数 (默认: {DOWNSAMPLE_FACTOR})')
     
@@ -122,25 +123,16 @@ def bin_mzs(mz_array, bin_width=0.01):
     """
     return np.round(mz_array / bin_width) * bin_width
 
-def create_edge_weight_mask(patch_size):
-    """创建更高质量的平滑过渡权重掩码"""
-    # 创建二维坐标网格
-    y, x = np.mgrid[0:patch_size, 0:patch_size]
-    
-    # 计算到中心的距离（归一化）
-    center = patch_size / 2
-    dist_x = np.abs(x - center) / center
-    dist_y = np.abs(y - center) / center
-    
-    # 使用二维Hann窗函数（余弦平方）创建平滑的权重掩码
-    # 这种窗口在整个patch区域都有良好的过渡特性，不仅限于边缘
-    x_window = np.cos(dist_x * np.pi/2) ** 2
-    y_window = np.cos(dist_y * np.pi/2) ** 2
-    
-    # 组合为2D权重掩码
-    weight_mask = x_window * y_window
-    
-    return weight_mask
+def create_edge_weight_mask(sz):
+    """创建 2D 边缘权重（hann 窗外积），用于平滑拼接边缘，返回 (sz, sz)"""
+    if sz <= 1:
+        return np.ones((sz, sz), dtype=np.float32)
+    w1d = np.hanning(sz).astype(np.float32)
+    mask = np.outer(w1d, w1d)
+    # 保证中间最大为1
+    if mask.max() > 0:
+        mask = mask / mask.max()
+    return mask
 
 def reconstruct_from_patches(patches, original_shape, patch_size, step, mode='uniform'):
     """从patches重建完整图像，修复坐标偏移问题"""
@@ -236,14 +228,158 @@ def reconstruct_from_patches(patches, original_shape, patch_size, step, mode='un
     
     return output
 
-# 只展示修改的函数部分
+def load_model(model_path, device):
+    """加载U-Net模型，并自动读取训练配置参数"""
+    # 抑制PyTorch的FutureWarning
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            model_info = torch.load(model_path, map_location=device)
+            # 检查是否包含配置信息
+            if isinstance(model_info, dict):
+                if 'state_dict' in model_info:
+                    state_dict = model_info['state_dict']
+                    # 首先尝试从 'config' 字段获取配置
+                    if 'config' in model_info:
+                        config = model_info['config']
+                    else:
+                        # 尝试从模型信息的根级别获取配置
+                        config = {k: v for k, v in model_info.items() if k != 'state_dict'}
+                else:
+                    # 假设是旧格式，直接是状态字典
+                    state_dict = model_info
+                    config = {}
+            else:
+                state_dict = model_info
+                config = {}
 
-def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device, downsample_method='skip', downsample_factor=DOWNSAMPLE_FACTOR):
-    """应用模型到整个LR图像，支持不同的下采样方法"""
+            # 从配置中获取参数，如果不存在则使用默认值
+            norm_strategy = config.get('norm_strategy', NORM_STRATEGY)
+            global_scale_factor = config.get('global_scale_factor', GLOBAL_SCALE_FACTOR)
+            sr_factor = config.get('sr_factor', DOWNSAMPLE_FACTOR)
+            patch_size_lr = config.get('patch_size_lr', PATCH_SIZE_LR)
+            patch_size_hr = config.get('patch_size_hr', PATCH_SIZE_LR * sr_factor)
+            downsample_method = config.get('downsample_method', 'skip')
+            loss_type = config.get('loss_type', 'l1')
+            
+            # 检查模型配置信息
+            model_config = config.get('model_config', {})
+            uses_groupnorm = model_config.get('uses_groupnorm', True)  # 默认使用GroupNorm
+            stable_for_small_batch = model_config.get('stable_for_small_batch', True)
+            
+            # 打印更详细的配置信息
+            print(f"检测到训练配置:")
+            print(f"  - 归一化策略: {norm_strategy}")
+            print(f"  - 全局缩放因子: {global_scale_factor}")
+            print(f"  - 超分辨率因子: {sr_factor}")
+            print(f"  - LR Patch大小: {patch_size_lr}")
+            print(f"  - HR Patch大小: {patch_size_hr}")
+            print(f"  - 下采样方法: {downsample_method}")
+            print(f"  - 使用GroupNorm: {uses_groupnorm}")
+            print(f"  - 小batch优化: {stable_for_small_batch}")
+            if 'epoch' in config:
+                print(f"  - 训练轮次: {config['epoch']}")
+            if 'val_loss' in config:
+                print(f"  - 验证损失: {config['val_loss']:.6f}")
+            if 'loss_type' in config:
+                print(f"  - 损失类型: {loss_type}")
+            if 'batch_size' in config:
+                print(f"  - 训练batch size: {config['batch_size']}")
+
+            # 创建U-Net模型 - 确保与训练时完全一致
+            from models.unet import UNet
+            model = UNet(
+                n_channels_in=1,
+                n_channels_out=1,
+                bilinear=True,
+                dropout_p=0.3,  # 推理时也保持相同的dropout_p设置
+                norm_strategy=norm_strategy,
+                upscale_factor=sr_factor
+            )
+
+            # 在推理模式下关闭dropout
+            model.eval()
+            
+            # 加载状态字典并处理可能的尺寸不匹配
+            try:
+                model.load_state_dict(state_dict, strict=True)
+                print("✓ 模型权重加载成功 (strict=True)")
+            except RuntimeError as e:
+                print(f"严格加载失败: {e}")
+                print("尝试宽松加载...")
+                missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False)
+                if missing_keys:
+                    print(f"缺失的权重键: {missing_keys}")
+                if unexpected_keys:
+                    print(f"意外的权重键: {unexpected_keys}")
+                print("✓ 模型权重加载成功 (strict=False)")
+            
+            model.to(device)
+            model.eval()
+
+            # 验证模型结构
+            total_params = sum(p.numel() for p in model.parameters())
+            trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            print(f"模型参数统计: 总计 {total_params:,}, 可训练 {trainable_params:,}")
+
+            # 返回模型和配置
+            return model, norm_strategy, global_scale_factor, sr_factor, downsample_method
+
+        except Exception as e:
+            print(f"加载模型时出错: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            return None, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, DOWNSAMPLE_FACTOR, 'skip'
+
+def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
+                         downsample_method='skip',
+                         downsample_factor=None,
+                         norm_strategy=None,
+                         global_scale_factor=None):
+    """应用模型到整个LR图像，支持不同的下采样方法
+    
+    参数:
+      - model: 训练好的超分辨率模型
+      - lr_cube: 低分辨率数据立方体 (height, width, channels)
+      - patch_size: 处理的patch大小
+      - step: 滑动窗口步长
+      - batch_size: 批量处理大小
+      - device: 计算设备
+      - downsample_method: 下采样方法
+      - downsample_factor: 超分辨率因子
+      - norm_strategy: 归一化策略
+      - global_scale_factor: 全局缩放因子
+    
+    返回:
+      - hr_cube: 高分辨率数据立方体
+    """
+    # 设置默认值
+    if downsample_factor is None:
+        downsample_factor = DOWNSAMPLE_FACTOR
+    if norm_strategy is None:
+        norm_strategy = NORM_STRATEGY
+    if global_scale_factor is None:
+        global_scale_factor = GLOBAL_SCALE_FACTOR
+        
+    # 更新模型的超分辨率因子（如果支持动态更新）
+    if hasattr(model, "update_sr_factor"):
+        current_factor = getattr(model, 'sr_factor', None)
+        if current_factor != downsample_factor:
+            print(f"更新推理模型SR因子: {current_factor} -> {downsample_factor}")
+            model.update_sr_factor(downsample_factor)
+            # 确保模型在正确设备上
+            model.to(device)
+            model.eval()  # 确保推理模式
+
     h, w, c = lr_cube.shape
-    hr_h, hr_w = h*downsample_factor, w*downsample_factor
+    hr_h, hr_w = h * downsample_factor, w * downsample_factor
     hr_cube = np.zeros((hr_h, hr_w, c), dtype=np.float32)
     
+    # 添加内存监控
+    if torch.cuda.is_available():
+        print(f"GPU内存使用: {torch.cuda.memory_allocated(device) / 1024**3:.2f} GB")
+
     # 计算整个图像的全局归一化参数
     lr_min_global = np.min(lr_cube)
     lr_max_global = np.max(lr_cube)
@@ -259,6 +395,30 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device, d
         else:
             channel_mins[i], channel_maxs[i] = 0, 1
     
+    # 首次扫描计算全局信号统计
+    print("首次扫描计算信号统计...")
+    global_lr_max = 0
+    global_lr_mean = 0
+    global_lr_std = 0
+    valid_channels = 0
+    
+    for channel_idx in range(c):
+        lr_img = lr_cube[:, :, channel_idx]
+        if not np.all(lr_img == 0):
+            global_lr_max = max(global_lr_max, np.max(lr_img))
+            global_lr_mean += np.mean(lr_img[lr_img > 0])
+            global_lr_std += np.std(lr_img[lr_img > 0])
+            valid_channels += 1
+    
+    if valid_channels > 0:
+        global_lr_mean /= valid_channels
+        global_lr_std /= valid_channels
+        
+    print(f"全局LR统计: 最大值 = {global_lr_max:.2f}, 平均值 = {global_lr_mean:.2f}, 标准差 = {global_lr_std:.2f}")
+    # 估计HR中预期的信号强度范围
+    expected_hr_max = global_lr_max * 1.5  # 假设HR可能有1.5倍的信号强度
+    print(f"预期HR最大值范围: {expected_hr_max:.2f}")
+
     # 不使用额外填充，避免位置偏移
     padding = 0
     
@@ -272,7 +432,7 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device, d
             patches = []
             patch_positions = []  # 记录每个patch对应的位置
             
-            # 修改: 使用ceil函数确保覆盖整个图像
+            # 使用ceil函数确保覆盖整个图像
             i_steps = int(np.ceil((h_img - patch_size + step) / step))
             j_steps = int(np.ceil((w_img - patch_size + step) / step))
             
@@ -296,33 +456,94 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device, d
             # 将patches转为张量
             patches_tensor = torch.stack([torch.from_numpy(p.astype(np.float32)).unsqueeze(0) for p in patches])
             
-            # 混合归一化 (结合通道级和图像级归一化的优点)
+            # --- 修复：提前定义通道与全局归一化相关变量，避免后续分支引用未初始化的局部变量 ---
             channel_min = channel_mins[channel_idx]
             channel_max = channel_maxs[channel_idx]
-            
-            # 确保有效的归一化范围
             valid_channel_range = (channel_max > channel_min + 1e-6)
             valid_global_range = (lr_max_global > lr_min_global + 1e-6)
-            
-            if valid_channel_range and valid_global_range:
-                # 应用通道级和图像级归一化，然后混合结果
-                # alpha=0.7 偏向通道级归一化以保持清晰度，但仍包含足够的图像级归一化避免伪影
-                alpha = 0.7  # 混合因子: 1.0=纯通道级，0.0=纯图像级
+            # -------------------------------------------------------------------------
+
+            # 根据不同的归一化策略进行处理
+            if norm_strategy == 'standardize':
+                # 标准化归一化
+                mean = patches_tensor.mean()
+                std = patches_tensor.std().clamp_min(1e-8)
+                patches_tensor = (patches_tensor - mean) / std
+            elif norm_strategy == 'patch':
+                # 基于patch的归一化
+                min_val, max_val = patches_tensor.min(), patches_tensor.max()
+                if max_val > min_val:
+                    patches_tensor = (patches_tensor - min_val) / (max_val - min_val + 1e-8)
+                else:
+                    patches_tensor = torch.zeros_like(patches_tensor)
+            elif norm_strategy == 'patch_zscore':
+                # 基于patch的Z-score归一化
+                mean = patches_tensor.mean()
+                std = patches_tensor.std().clamp_min(1e-8)
+                patches_tensor = (patches_tensor - mean) / std
+            elif norm_strategy == 'patch_minmax':
+                # 基于patch的min-max归一化
+                min_val, max_val = patches_tensor.min(), patches_tensor.max()
+                if max_val > min_val:
+                    patches_tensor = (patches_tensor - min_val) / (max_val - min_val + 1e-8)
+                else:
+                    patches_tensor = torch.zeros_like(patches_tensor)
+            elif norm_strategy == 'absolute':
+                # 绝对强度模式
+                if torch.isnan(patches_tensor).any() or torch.isinf(patches_tensor).any():
+                    patches_tensor = torch.nan_to_num(patches_tensor, nan=0.0, posinf=patches_tensor.max(), neginf=0.0)
+                if global_scale_factor is not None:
+                    patches_tensor = patches_tensor * global_scale_factor
+            elif norm_strategy == 'joint_scale':
+                # 联合缩放
+                min_val, max_val = patches_tensor.min(), patches_tensor.max()
+                if max_val > min_val:
+                    patches_tensor = (patches_tensor - min_val) / (max_val - min_val + 1e-8)
+                else:
+                    patches_tensor = torch.zeros_like(patches_tensor)
+            elif norm_strategy == 'log+absolute':
+                # 对数+绝对强度
+                patches_tensor = torch.log1p(patches_tensor + 1e-8)
+                if torch.isnan(patches_tensor).any() or torch.isinf(patches_tensor).any():
+                    patches_tensor = torch.nan_to_num(patches_tensor, nan=0.0, posinf=patches_tensor.max(), neginf=0.0)
+                if global_scale_factor is not None:
+                    patches_tensor = patches_tensor * global_scale_factor
+            elif norm_strategy == 'log+batch':
+                # 对数+批次归一化
+                patches_tensor = torch.log1p(patches_tensor + 1e-8)
+                min_val, max_val = patches_tensor.min(), patches_tensor.max()
+                if max_val > min_val:
+                    patches_tensor = (patches_tensor - min_val) / (max_val - min_val + 1e-8)
+                else:
+                    patches_tensor = torch.zeros_like(patches_tensor)
+            else:
+                # 默认使用混合归一化 (结合通道级和图像级归一化的优点)
+                channel_min = channel_mins[channel_idx]
+                channel_max = channel_maxs[channel_idx]
                 
-                # 通道级归一化
-                normalized_channel = (patches_tensor - channel_min) / (channel_max - channel_min + 1e-8)
+                # 确保有效的归一化范围
+                valid_channel_range = (channel_max > channel_min + 1e-6)
+                valid_global_range = (lr_max_global > lr_min_global + 1e-6)
                 
-                # 图像级归一化
-                normalized_global = (patches_tensor - lr_min_global) / (lr_max_global - lr_min_global + 1e-8)
-                
-                # 混合归一化
-                patches_tensor = alpha * normalized_channel + (1 - alpha) * normalized_global
-            elif valid_channel_range:
-                # 仅使用通道级归一化
-                patches_tensor = (patches_tensor - channel_min) / (channel_max - channel_min + 1e-8)
-            elif valid_global_range:
-                # 仅使用图像级归一化
-                patches_tensor = (patches_tensor - lr_min_global) / (lr_max_global - lr_min_global + 1e-8)
+                if valid_channel_range and valid_global_range:
+                    # 应用通道级和图像级归一化，然后混合结果
+                    # alpha=0.7 偏向通道级归一化以保持清晰度，但仍包含足够的图像级归一化避免伪影
+                    alpha = 0.7  # 混合因子: 1.0=纯通道级，0.0=纯图像级
+                    
+                    # 通道级归一化
+                    normalized_channel = (patches_tensor - channel_min) / (channel_max - channel_min + 1e-8)
+                    
+                    # 图像级归一化
+                    normalized_global = (patches_tensor - lr_min_global) / (lr_max_global - lr_min_global + 1e-8)
+                    
+                    # 混合归一化
+                    patches_tensor = alpha * normalized_channel + (1 - alpha) * normalized_global
+                elif valid_channel_range:
+                    # 仅使用通道级归一化
+                    patches_tensor = (patches_tensor - channel_min) / (channel_max - channel_min + 1e-8)
+                elif valid_global_range:
+                    # 仅使用图像级归一化
+                    patches_tensor = (patches_tensor - lr_min_global) / (lr_max_global - lr_min_global + 1e-8)
             
             # 批量推理
             sr_patches = []
@@ -332,23 +553,49 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device, d
                     outputs = model(batch)
                     sr_patches.extend(outputs.cpu().numpy().squeeze(1))
             
-            # 反归一化 - 使用通道级参数以保持较高对比度
-            if valid_channel_range:
-                sr_patches = [p * (channel_max - channel_min) + channel_min for p in sr_patches]
-            else:
-                sr_patches = [p * (lr_max_global - lr_min_global) + lr_min_global for p in sr_patches]
+            # 反归一化 - 根据不同的归一化策略进行处理
+            if norm_strategy == 'standardize':
+                # 标准化反归一化
+                sr_patches = [p * std.item() + mean.item() for p in sr_patches]
+            elif norm_strategy in ['patch', 'patch_zscore', 'patch_minmax', 'joint_scale', 'log+batch']:
+                # 基于min-max的反归一化
+                if valid_channel_range:
+                    sr_patches = [p * (channel_max - channel_min) + channel_min for p in sr_patches]
+                else:
+                    sr_patches = [p * (lr_max_global - lr_min_global) + lr_min_global for p in sr_patches]
+            elif norm_strategy == 'absolute':
+                if global_scale_factor is not None and global_scale_factor != 1.0:
+                    sr_patches = [p / global_scale_factor for p in sr_patches]
+            elif norm_strategy == 'log+absolute':
+                if global_scale_factor is not None and global_scale_factor != 1.0:
+                    sr_patches = [p / global_scale_factor for p in sr_patches]
+                sr_patches = [np.expm1(p) for p in sr_patches]
+                sr_patches = [np.clip(p, 0, 1e8) for p in sr_patches]
+                sr_patches = [np.nan_to_num(p, nan=0.0, posinf=1e8, neginf=0.0) for p in sr_patches]
             
+            # 确保非负值
             sr_patches = [np.maximum(p, 0) for p in sr_patches]
+            
+            # 处理超过原始范围的值，允许更高强度
+            if norm_strategy in ['patch', 'patch_zscore', 'patch_minmax', 'joint_scale', 'log+batch']:
+                if valid_channel_range and channel_max > channel_min:
+                    for i, p in enumerate(sr_patches):
+                        p_normalized = (p - channel_min) / (channel_max - channel_min + 1e-8)
+                        exceed_mask = p_normalized > 1.0
+                        if np.any(exceed_mask) and expected_hr_max > channel_max:
+                            exceed_ratio = p_normalized[exceed_mask] - 1.0
+                            expansion_range = expected_hr_max - channel_max
+                            p[exceed_mask] = channel_max + exceed_ratio * expansion_range
             
             # 关键修改: 根据下采样方法调整重建策略
             hr_result = np.zeros((hr_h, hr_w))
             hr_weights = np.zeros((hr_h, hr_w))
             
             for idx, (sr_patch, (i, j)) in enumerate(zip(sr_patches, patch_positions)):
-                # 计算在HR图像中的位置
+                # 计算在HR图像中的位置（使用传入的 downsample_factor）
                 hr_i = i * downsample_factor
                 hr_j = j * downsample_factor
-                hr_patch_size = patch_size * downsample_factor
+                hr_patch_size = int(patch_size * downsample_factor)
                 
                 # 创建权重掩码
                 weight_mask = create_edge_weight_mask(hr_patch_size)
@@ -404,147 +651,213 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device, d
             
             # 清理内存
             del patches, patches_tensor, sr_patches, hr_result, hr_weights
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             gc.collect()
         
+    print(f"HR数据全局最大强度: {np.max(hr_cube):.2f}")
     return hr_cube
 
-def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path=None):
-    """将超分辨率结果保存为imzML文件，修复坐标轴映射问题"""
+def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path, scale_factor=DOWNSAMPLE_FACTOR):
     h, w, c = hr_cube.shape
-    
     print(f"保存imzML文件，图像大小: {h}x{w}，通道数: {c}")
     
-    # 确保参考m/z列表为numpy数组
-    reference_mzs_array = np.array(reference_mzs, dtype=np.float64)
+    # 从原始文件中获取坐标系统信息
+    parser = ImzMLParser(original_imzml_path)
+    all_coords = np.array(parser.coordinates)
     
-    # 获取原始坐标系信息
-    x_offset = 0
-    y_offset = 0
-    if original_imzml_path:
-        try:
-            parser = ImzMLParser(original_imzml_path)
-            all_coords = np.array(parser.coordinates)
-            x_min = np.min(all_coords[:, 0])
-            y_min = np.min(all_coords[:, 1])
-            x_offset = x_min - 1
-            y_offset = y_min - 1
-            print(f"原始文件坐标偏移: x_offset={x_offset}, y_offset={y_offset}")
-        except Exception as e:
-            print(f"读取原始坐标系信息失败: {e}")
+    # 计算最小坐标（假设步长为1）
+    min_x = int(np.min(all_coords[:, 0]))
+    min_y = int(np.min(all_coords[:, 1]))
     
     with ImzMLWriter(output_path, mz_dtype=np.float64, intensity_dtype=np.float32, mode="processed") as writer:
-        for y in tqdm(range(h), desc="保存imzML (行)"):
-            for x in range(w):
-                pixel_data = hr_cube[y, x, :]
+        for y_idx in tqdm(range(h), desc="保存imzML (行)"):
+            for x_idx in range(w):
+                # 直接使用整数坐标，考虑缩放因子
+                imzml_x = min_x + x_idx
+                imzml_y = min_y + y_idx
+                
+                pixel_data = hr_cube[y_idx, x_idx, :]
                 non_zero_indices = np.where(pixel_data > 1e-4)[0]
                 
                 if len(non_zero_indices) > 0:
-                    mzs_array = reference_mzs_array[non_zero_indices].astype(np.float64)
-                    ints_array = pixel_data[non_zero_indices].astype(np.float32)
-                    
-                    # 关键修复: 确保坐标系统正确映射 - 数组[y,x]对应imzML(x,y)
-                    # x对应数组的列(width)，y对应数组的行(height)
-                    imzml_x = x + 1 + x_offset  # 数组列索引→imzML的x坐标
-                    imzml_y = y + 1 + y_offset  # 数组行索引→imzML的y坐标
-                    
-                    writer.addSpectrum(mzs_array, ints_array, (imzml_x, imzml_y, 1))
+                    mzs = reference_mzs[non_zero_indices].astype(np.float64)
+                    ints = pixel_data[non_zero_indices].astype(np.float32)
+                    writer.addSpectrum(mzs, ints, (imzml_x, imzml_y, 1))
                 else:
-                    # 空谱，添加一个极小值避免错误
                     writer.addSpectrum(
-                        np.array([reference_mzs_array[0]], dtype=np.float64),
-                        np.array([0.0001], dtype=np.float32),
-                        (x + 1 + x_offset, y + 1 + y_offset, 1)
+                        np.array([reference_mzs[0]], dtype=np.float64),
+                        np.array([1e-6], dtype=np.float32),
+                        (imzml_x, imzml_y, 1)
                     )
-
-def load_model(model_path, device):
-    """加载U-Net模型"""
-    print(f"加载模型: {model_path}")
     
+    print(f"坐标系统映射:")
+    print(f"  HR像素(0,0) -> 坐标({min_x}, {min_y})")
+    print(f"  HR像素({w-1},{h-1}) -> 坐标({min_x + w-1}, {min_y + h-1})")
+
+def _box_filter_numpy(img, k=11):
+    """用零填充做 k x k 的均值滤波。优先用 scipy，否则用 numpy 实现。"""
     try:
-        # 加载模型状态字典
-        state_dict = torch.load(model_path, map_location=device)
-        
-        # 创建U-Net模型并加载状态
-        model = UNet(n_channels_in=1, n_channels_out=1, bilinear=True)
-        model.load_state_dict(state_dict)
-        
-        # 将模型移到指定设备并设置为评估模式
-        model.to(device)
-        model.eval()
-        return model
-        
-    except Exception as e:
-        print(f"加载模型时出错: {str(e)}")
-        return None
+        from scipy.signal import convolve2d
+        kernel = np.ones((k, k), dtype=np.float64) / (k * k)
+        # mode='same' + boundary='fill', fillvalue=0 对应 zero padding
+        return convolve2d(img, kernel, mode='same', boundary='fill', fillvalue=0)
+    except Exception:
+        try:
+            from scipy.ndimage import uniform_filter
+            # uniform_filter 的 mode='constant', cval=0 类似 zero padding
+            return uniform_filter(img, size=k, mode='constant', cval=0.0)
+        except Exception:
+            # 最后退回到一个直接（较慢）但可靠的 numpy 实现（零填充 + 累积和加速）
+            pad = k // 2
+            img_p = np.pad(img, pad, mode='constant', constant_values=0.0)
+            # integral image
+            S = img_p.cumsum(axis=0).cumsum(axis=1)
+            H, W = img.shape
+            # bottom-right corners
+            br = S[k - 1: k - 1 + H, k - 1: k - 1 + W]
+            # top-right
+            tr = np.zeros_like(br)
+            if pad - 1 >= 0:
+                tr = S[0: H, k - 1: k - 1 + W]
+            # bottom-left
+            bl = np.zeros_like(br)
+            if pad - 1 >= 0:
+                bl = S[k - 1: k - 1 + H, 0: W]
+            # top-left
+            tl = np.zeros_like(br)
+            # compute using safe indexing:
+            # sum = br - top - left + topleft, but easier compute directly using indices:
+            # We'll compute via loop-safe vectorized slices:
+            A = S
+            # indices for fast computation:
+            i1 = np.arange(k - 1, k - 1 + H)[:, None]
+            j1 = np.arange(k - 1, k - 1 + W)[None, :]
+            i0 = i1 - k
+            j0 = j1 - k
+            # clamp indices (if <0 treat as 0)
+            i0_cl = np.clip(i0, -1, A.shape[0] - 1)
+            j0_cl = np.clip(j0, -1, A.shape[1] - 1)
+            # helper to read S with -1 => 0
+            def S_get(ii, jj):
+                mask = (ii >= 0) & (jj >= 0)
+                out = np.zeros_like(ii, dtype=A.dtype)
+                ii_pos = np.clip(ii, 0, A.shape[0] - 1)
+                jj_pos = np.clip(jj, 0, A.shape[1] - 1)
+                out[mask] = A[ii_pos[mask], jj_pos[mask]]
+                return out
+            sum_win = S_get(i1, j1) - S_get(i0, j1) - S_get(i1, j0) + S_get(i0, j0)
+            return sum_win / (k * k)
+
 
 def calculate_metrics(original, prediction, mask=None):
     """
     计算图像质量评估指标: PSNR, SSIM, MAE, MSE
-    
-    Args:
-        original: 原始图像
-        prediction: 预测图像
-        mask: 可选的掩码，指定要评估的区域
-        
-    Returns:
-        包含各种评估指标的字典
+    SSIM 的计算尽量与训练端的 PyTorch 实现一致（11x11 均值滤波，stride=1, padding=5）。
     """
+    # ensure numpy arrays (float64 for numeric stability)
+    original = np.asarray(original, dtype=np.float64)
+    prediction = np.asarray(prediction, dtype=np.float64)
+    if original.shape != prediction.shape:
+        raise ValueError("original 和 prediction 的形状必须相同")
+
     # 创建掩码 (如果未提供)
     if mask is None:
         mask = (original > 0) | (prediction > 0)
-    
+    mask = np.asarray(mask, dtype=bool)
+    if mask.shape != original.shape:
+        raise ValueError("mask 形状必须与图像相同")
+
     # 如果没有有效像素，返回默认值
     if not np.any(mask):
-        return {'psnr': 0, 'ssim': 0, 'mae': float('inf'), 'mse': float('inf')}
-        
-    # 提取有效区域
+        return {'psnr': 0.0, 'ssim': 0.0, 'mae': float('inf'), 'mse': float('inf')}
+
+    # 提取有效区域用于 MSE/MAE/PSNR 的计算
     orig_valid = original[mask]
     pred_valid = prediction[mask]
-    
-    # 计算MSE
+
+    # 计算MSE / MAE
     mse = np.mean((orig_valid - pred_valid) ** 2)
-    
-    # 计算MAE
     mae = np.mean(np.abs(orig_valid - pred_valid))
-    
-    # 计算PSNR
-    max_val = max(np.max(orig_valid), np.max(pred_valid))
-    if mse == 0:  # 避免除以零
+
+    # PSNR 使用有效区域的 max 进行归一化（保持你原始的做法）
+    max_val = max(np.max(orig_valid), np.max(pred_valid), 1e-12)
+    if mse == 0:
         psnr = float('inf')
     else:
         psnr = 20 * np.log10(max_val) - 10 * np.log10(mse)
-    
-    # 对于SSIM，我们使用PyTorch tensor计算
-    # 这里我们简化SSIM计算
-    ssim = 0.0
+
+    # 下面计算 SSIM，目标是匹配训练端 PyTorch 的实现
+    # 我们先把整张图按 max_val 归一化到 [0,1]（训练端的 C1,C2 假设 L=1）
+    orig_norm = original / (max_val + 1e-12)
+    pred_norm = prediction / (max_val + 1e-12)
+
+    ssim_value = None
+
+    # 优先：如果环境有 torch，则用完全相同的 PyTorch 操作（最精确）
     try:
-        from skimage.metrics import structural_similarity as ssim_func
-        # 归一化图像以便于计算SSIM
-        orig_norm = original / (max_val + 1e-8)
-        pred_norm = prediction / (max_val + 1e-8)
-        ssim = ssim_func(orig_norm, pred_norm, data_range=1.0, multichannel=False)
-    except:
-        # 如果skimage不可用，返回一个基本计算
-        # 这是一个简化版本，仅作为备选
-        c1 = (0.01 * max_val) ** 2
-        c2 = (0.03 * max_val) ** 2
-        
-        orig_mean = np.mean(orig_valid)
-        pred_mean = np.mean(pred_valid)
-        
-        orig_var = np.var(orig_valid)
-        pred_var = np.var(pred_valid)
-        
-        cov = np.mean((orig_valid - orig_mean) * (pred_valid - pred_mean))
-        
-        numerator = (2 * orig_mean * pred_mean + c1) * (2 * cov + c2)
-        denominator = (orig_mean**2 + pred_mean**2 + c1) * (orig_var + pred_var + c2)
-        
-        ssim = numerator / denominator if denominator != 0 else 0
-    
+        import torch
+        import torch.nn.functional as F
+        a = torch.from_numpy(pred_norm).unsqueeze(0).unsqueeze(0).float()  # (1,1,H,W)
+        b = torch.from_numpy(orig_norm).unsqueeze(0).unsqueeze(0).float()
+        C1 = (0.01 * 1) ** 2
+        C2 = (0.03 * 1) ** 2
+
+        mu_x = F.avg_pool2d(a, kernel_size=11, stride=1, padding=5)
+        mu_y = F.avg_pool2d(b, kernel_size=11, stride=1, padding=5)
+
+        mu_x_sq = mu_x * mu_x
+        mu_y_sq = mu_y * mu_y
+        mu_xy = mu_x * mu_y
+
+        sigma_x_sq = F.avg_pool2d(a * a, kernel_size=11, stride=1, padding=5) - mu_x_sq
+        sigma_y_sq = F.avg_pool2d(b * b, kernel_size=11, stride=1, padding=5) - mu_y_sq
+        sigma_xy = F.avg_pool2d(a * b, kernel_size=11, stride=1, padding=5) - mu_xy
+
+        ssim_map = ((2 * mu_xy + C1) * (2 * sigma_xy + C2)) / ((mu_x_sq + mu_y_sq + C1) * (sigma_x_sq + sigma_y_sq + C2))
+        # 将 ssim_map 转回 numpy 并只在 mask 区域平均
+        ssim_map_np = ssim_map.squeeze().cpu().numpy()
+        # 只在 mask 区域计算平均
+        # 注意：mask 与滤波产生的边界位置一一对应（shape 相同），故直接使用
+        ssim_value = float(np.mean(ssim_map_np[mask]))
+    except Exception:
+        # 若无 torch，则用 numpy/scipy 实现 11x11 均值滤波 (zero padding)
+        try:
+            # 计算均值与方差项
+            mu_x = _box_filter_numpy(pred_norm, k=11)
+            mu_y = _box_filter_numpy(orig_norm, k=11)
+
+            mu_x_sq = mu_x * mu_x
+            mu_y_sq = mu_y * mu_y
+            mu_xy = mu_x * mu_y
+
+            sigma_x_sq = _box_filter_numpy(pred_norm * pred_norm, k=11) - mu_x_sq
+            sigma_y_sq = _box_filter_numpy(orig_norm * orig_norm, k=11) - mu_y_sq
+            sigma_xy = _box_filter_numpy(pred_norm * orig_norm, k=11) - mu_xy
+
+            C1 = (0.01 * 1) ** 2
+            C2 = (0.03 * 1) ** 2
+
+            numerator = (2 * mu_xy + C1) * (2 * sigma_xy + C2)
+            denominator = (mu_x_sq + mu_y_sq + C1) * (sigma_x_sq + sigma_y_sq + C2)
+            # 防止除 0
+            with np.errstate(divide='ignore', invalid='ignore'):
+                ssim_map = np.where(denominator == 0, 0.0, numerator / denominator)
+
+            ssim_value = float(np.mean(ssim_map[mask]))
+        except Exception:
+            # 兜底：若上面所有办法都失败，回落到 skimage（但可能与训练的不完全一致）
+            try:
+                from skimage.metrics import structural_similarity as ssim_func
+                # skimage 要求输入形状一致，data_range=1.0 (因为我们已经归一化)
+                ssim_value = float(ssim_func(orig_norm, pred_norm, data_range=1.0, channel_axis=None))
+            except Exception:
+                # 最后保守返回 0
+                ssim_value = 0.0
+
     return {
         'psnr': psnr,
-        'ssim': ssim,
+        'ssim': ssim_value,
         'mae': mae,
         'mse': mse
     }
@@ -632,16 +945,60 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None):
 def main():
     try:
         args = parse_args()
-        downsample_factor = args.scale_factor
-
-        # 打印设备和配置信息
         device = torch.device(args.device if torch.cuda.is_available() and args.device == 'cuda' else 'cpu')
-        print(f"Using device: {device}")
+
+        print(f"使用设备: {device}")
+        
+        # 检查CUDA可用性和设备兼容性
+        if args.device == 'cuda' and torch.cuda.is_available():
+            print(f"CUDA设备信息: {torch.cuda.get_device_name(device)}")
+            print(f"CUDA内存: {torch.cuda.get_device_properties(device).total_memory / 1024**3:.1f} GB")
+        elif args.device == 'cuda' and not torch.cuda.is_available():
+            print("警告: 请求使用CUDA但CUDA不可用，改用CPU")
+            device = torch.device('cpu')
+
+        # 只加载模型一次，避免重复输出
+        print(f"\n正在加载模型: {args.model}")
+        model, norm_strategy, global_scale_factor, sr_factor, downsample_method = load_model(args.model, device)
+        if model is None:
+            error_msg = ("U-Net模型加载失败。\n\n"
+                         "可能的原因:\n"
+                         "1. 模型文件与UNet架构不兼容\n"
+                         "2. 模型是使用不同版本的PyTorch保存的\n"
+                         "3. 模型文件可能已损坏\n"
+                         "4. 模型使用了不同的激活函数或normalization\n\n"
+                         "请确保选择使用最新train_superres_unet.py训练的UNet模型文件。")
+            print(error_msg)
+            
+            # 如果在GUI模式下，显示错误对话框
+            if len(sys.argv) == 1:
+                root = Tk()
+                root.withdraw()
+                messagebox.showerror("模型加载错误", error_msg)
+                root.destroy()
+            
+            return
+        
+        # 使用模型返回的sr_factor覆盖命令行参数
+        downsample_factor = sr_factor
+
+        # 打印配置信息，确保只输出一次
         PATCH_SIZE_HR = PATCH_SIZE_LR * downsample_factor
         STEP_HR = STEP_LR * downsample_factor
-        print(f"配置: PATCH_SIZE_LR={PATCH_SIZE_LR}, PATCH_SIZE_HR={PATCH_SIZE_HR}, STEP_LR={STEP_LR}, STEP_HR={STEP_HR}, 放大倍数={downsample_factor}")
-        
-        # 修改加载参考m/z的逻辑：
+        print(f"\n===== 最终配置 =====")
+        print(f"  - 设备: {device}")
+        print(f"  - 模型结构: 使用GroupNorm + LeakyReLU/SiLU激活函数")
+        print(f"  - LR Patch大小: {PATCH_SIZE_LR}")
+        print(f"  - HR Patch大小: {PATCH_SIZE_HR}")
+        print(f"  - LR步长: {STEP_LR}")
+        print(f"  - HR步长: {STEP_HR}")
+        print(f"  - 放大倍数: {downsample_factor}")
+        print(f"  - 归一化策略: {norm_strategy}")
+        print(f"  - 全局缩放因子: {global_scale_factor}")
+        print(f"  - 下采样方法: {downsample_method}")
+        print(f"=====================\n")
+
+        # 修改加载参考m/z的逻辑，统一聚类方式
         if not args.ref_mz:
             print("未提供 ref_mz 文件，将从输入 imzML 中提取所有 m/z")
             parserIMZ = ImzMLParser(args.input)
@@ -652,7 +1009,7 @@ def main():
             print(f"正在从 {total_spectra} 个光谱中提取m/z值...")
             
             # 首先采样部分光谱以估计m/z值数量
-            max_spectra_to_sample = min(total_spectra, 1000)  # 最多采样1000个光谱
+            max_spectra_to_sample = min(total_spectra, 10000)  # 最多采样1000个光谱
             sample_indices = np.linspace(0, total_spectra-1, max_spectra_to_sample, dtype=int)
             
             print(f"采样 {max_spectra_to_sample} 个光谱以估计m/z值数量...")
@@ -664,7 +1021,7 @@ def main():
             # 估计唯一m/z值的数量
             unique_sample_mzs = np.unique(sample_mzs)
             estimated_total_unique_mzs = len(unique_sample_mzs) * (total_spectra / max_spectra_to_sample)
-            estimated_memory_gb = estimated_total_unique_mzs * 4 / (1024**3)  # 估计单个通道内存需求(GB)
+            estimated_memory_gb = estimated_total_unique_mzs * 4 / (1024**3) # 估计单个通道内存需求(GB)
             
             print(f"估计唯一m/z值数量: {estimated_total_unique_mzs:.0f}")
             print(f"处理全部m/z值估计需要内存: {estimated_memory_gb:.2f} GB")
@@ -766,36 +1123,64 @@ def main():
             reference_mzs = np.load(args.ref_mz)
             reference_mzs = np.unique(reference_mzs)
             print(f"从参考文件中加载了 {len(reference_mzs)} 个唯一 m/z 值")
-        
-        # 加载U-Net模型
-        model = load_model(args.model, device)
-        if model is None:
-            error_msg = ("U-Net模型加载失败。\n\n"
-                         "可能的原因:\n"
-                         "1. 模型文件与UNet架构不兼容\n"
-                         "2. 模型是使用不同版本的PyTorch保存的\n"
-                         "3. 模型文件可能已损坏\n\n"
-                         "请确保选择使用train_superres_unet.py训练的UNet模型文件。")
-            print(error_msg)
-            
-            # 如果在GUI模式下，显示错误对话框
-            if len(sys.argv) == 1:
-                root = Tk()
-                root.withdraw()
-                messagebox.showerror("模型加载错误", error_msg)
-                root.destroy()
-            
-            return
-        
-        print(f"模型加载完成，使用设备: {device}")
+
+        # ====== 统一m/z通道聚类处理 ======
+        # 使用与 data_utils\imzml_processing.py 相同的 DBSCAN 聚类方法
+        from sklearn.cluster import DBSCAN
+        mz_tolerance = 0.05  # 可根据实际情况调整
+        ref_mzs_sorted = np.sort(reference_mzs)
+        clustering = DBSCAN(eps=mz_tolerance, min_samples=1).fit(ref_mzs_sorted.reshape(-1, 1))
+        unique_labels = np.unique(clustering.labels_)
+        clustered_ref_mzs = []
+        for label in unique_labels:
+            if label != -1:
+                cluster_points = ref_mzs_sorted[clustering.labels_ == label]
+                clustered_ref_mzs.append(np.mean(cluster_points))
+        reference_mzs = np.array(clustered_ref_mzs)
+        print(f"统一聚类后参考m/z数量: {len(reference_mzs)} (容差: {mz_tolerance})")
 
         # 加载输入LR图像
-        lr_cube, height, width = load_imzml_to_cube(args.input, reference_mzs)
+        print(f"\n正在加载输入文件: {args.input}")
+        # 抑制pyimzml的警告输出
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            lr_cube, height, width = load_imzml_to_cube(args.input, reference_mzs)
+        
         if lr_cube is None:
             print("加载输入图像失败!")
             return
         
-        print(f"输入LR图像大小: {height}x{width}, 预计输出HR图像大小: {height*DOWNSAMPLE_FACTOR}x{width*DOWNSAMPLE_FACTOR}")
+        print(f"输入LR图像大小: {height}x{width}, 预计输出HR图像大小: {height*downsample_factor}x{width*downsample_factor}")
+        
+        # === 新增：显示坐标信息用于诊断 ===
+        try:
+            parser = ImzMLParser(args.input)
+            coords = np.array(parser.coordinates)
+            unique_x = np.unique(coords[:, 0])
+            unique_y = np.unique(coords[:, 1])
+            print(f"LR文件坐标系统信息:")
+            print(f"  - X坐标: 范围={unique_x[0]}~{unique_x[-1]}, 数量={len(unique_x)}")
+            print(f"  - Y坐标: 范围={unique_y[0]}~{unique_y[-1]}, 数量={len(unique_y)}")
+            if len(unique_x) > 1:
+                x_diffs = np.diff(np.sort(unique_x))
+                common_x_diff = np.bincount(x_diffs).argmax()
+                print(f"  - X间距: 最常见={common_x_diff}")
+            if len(unique_y) > 1:
+                y_diffs = np.diff(np.sort(unique_y))
+                common_y_diff = np.bincount(y_diffs).argmax()
+                print(f"  - Y间距: 最常见={common_y_diff}")
+        except Exception as e:
+            print(f"无法分析LR文件坐标系统: {e}")
+            
+        # === 新增：添加信号强度统计信息用于诊断 ===
+        non_zero_lr = lr_cube[lr_cube > 0]
+        if len(non_zero_lr) > 0:
+            print(f"LR数据统计信息:")
+            print(f"  - 最小值(非零): {np.min(non_zero_lr):.2f}")
+            print(f"  - 最大值: {np.max(lr_cube):.2f}")
+            print(f"  - 平均值(非零): {np.mean(non_zero_lr):.2f}")
+            print(f"  - 95%分位点: {np.percentile(non_zero_lr, 95):.2f}")
         
         # 确保尺寸符合要求 (可以被DOWNSAMPLE_FACTOR整除)
         if height % DOWNSAMPLE_FACTOR != 0 or width % DOWNSAMPLE_FACTOR != 0:
@@ -820,10 +1205,30 @@ def main():
             
             print(f"调整后的LR图像大小: {height}x{width}, 输出HR图像大小: {height*DOWNSAMPLE_FACTOR}x{width*DOWNSAMPLE_FACTOR}")
         
-        # 应用模型进行超分辨率处理
+        # 应用模型进行超分辨率处理，确保归一化参数与训练一致
         print("应用模型生成超分辨率图像中...")
-        hr_cube = apply_model_to_image(model, lr_cube, PATCH_SIZE_LR, STEP_LR, args.batch_size, device, downsample_factor=downsample_factor)
+        hr_cube = apply_model_to_image(
+            model, lr_cube, PATCH_SIZE_LR, STEP_LR, args.batch_size, device,
+            downsample_factor=downsample_factor,
+            norm_strategy=norm_strategy,
+            global_scale_factor=global_scale_factor
+        )
         
+        # === 新增：HR数据分析 ===
+        non_zero_hr = hr_cube[hr_cube > 0]
+        if len(non_zero_hr) > 0:
+            print(f"\nHR数据统计信息:")
+            print(f"  - 最小值(非零): {np.min(non_zero_hr):.2f}")
+            print(f"  - 最大值: {np.max(hr_cube):.2f}")
+            print(f"  - 平均值(非零): {np.mean(non_zero_hr):.2f}")
+            print(f"  - 95%分位点: {np.percentile(non_zero_hr, 95):.2f}")
+            
+            # 计算和显示强度变化比例
+            lr_max = np.max(lr_cube)
+            hr_max = np.max(hr_cube)
+            ratio = hr_max / lr_max if lr_max > 0 else 0
+            print(f"LR->HR最大强度比例: {ratio:.4f}×")
+
         # 添加基本检查，确保HR数据有效
         if hr_cube is None or hr_cube.size == 0:
             raise ValueError("生成的高分辨率数据无效")

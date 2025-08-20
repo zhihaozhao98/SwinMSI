@@ -1,7 +1,11 @@
 import numpy as np
 import gc
 from skimage.util import view_as_windows
-from config import MZ_CHANNEL_BATCH_SIZE
+from config import (
+    MZ_CHANNEL_BATCH_SIZE,
+    PATCH_HR_MIN_NONZERO_RATIO, PATCH_HR_MIN_INTENSITY_THRESHOLD, PATCH_HR_MAX_INTENSITY_THRESHOLD,
+    PATCH_LR_MIN_NONZERO_RATIO, PATCH_LR_MIN_INTENSITY_THRESHOLD, PATCH_LR_MAX_INTENSITY_THRESHOLD
+)
 import math
 from tqdm import tqdm
 
@@ -122,6 +126,11 @@ def extract_paired_patches(hr_cube, lr_cube, hr_patch_size, lr_patch_size,
     failed_lr_checks = 0
     boundary_issues = 0
     
+    # 新增：用于随机打印patch统计的索引
+    import random
+    print_indices = set(random.sample(range(hr_rows * hr_cols), min(5, hr_rows * hr_cols))) if hr_rows * hr_cols > 0 else set()
+    print_count = 0
+
     # 对每个通道批次提取patch对
     for batch_idx in tqdm(range(total_batches), desc=f"提取HR-LR patch对", leave=False):
         # 计算当前批次的通道范围
@@ -147,7 +156,7 @@ def extract_paired_patches(hr_cube, lr_cube, hr_patch_size, lr_patch_size,
             valid_channels += 1
             
             # 对于每个HR位置，提取对应的HR和LR patch
-            for hr_y, hr_x in hr_positions:
+            for idx_hr_pos, (hr_y, hr_x) in enumerate(hr_positions):
                 # 提取HR patch
                 hr_patch = hr_data[hr_y:hr_y+hr_patch_size, hr_x:hr_x+hr_patch_size].copy()
                 
@@ -160,14 +169,27 @@ def extract_paired_patches(hr_cube, lr_cube, hr_patch_size, lr_patch_size,
                     # 提取LR patch
                     lr_patch = lr_data[lr_y:lr_y+lr_patch_size, lr_x:lr_x+lr_patch_size].copy()
                     
-                    # 使用宽松的阈值检查patch有效性
-                    hr_valid = patch_has_sufficient_data(hr_patch, min_nonzero_ratio=0.00005, 
-                                                        min_intensity_threshold=1e-8)
-                    lr_valid = patch_has_sufficient_data(lr_patch, min_nonzero_ratio=0.00005, 
-                                                        min_intensity_threshold=1e-8)
+                    # 使用阈值检查patch有效性
+                    hr_valid = patch_has_sufficient_data(
+                        hr_patch,
+                        PATCH_HR_MIN_NONZERO_RATIO,
+                        PATCH_HR_MIN_INTENSITY_THRESHOLD,
+                        PATCH_HR_MAX_INTENSITY_THRESHOLD
+                    )
+                    lr_valid = patch_has_sufficient_data(
+                        lr_patch,
+                        PATCH_LR_MIN_NONZERO_RATIO,
+                        PATCH_LR_MIN_INTENSITY_THRESHOLD,
+                        PATCH_LR_MAX_INTENSITY_THRESHOLD
+                    )
                     
                     # 仅添加两者都含有有效数据的patch对
                     if hr_valid and lr_valid:
+                        # 只对前5个随机patch对打印信息
+                        if print_count < 5 and idx_hr_pos in print_indices:
+                            print(f"HR patch max: {hr_patch.max():.4g}, min: {hr_patch.min():.4g}")
+                            print(f"LR patch max: {lr_patch.max():.4g}, min: {lr_patch.min():.4g}")
+                            print_count += 1
                         hr_patches.append(hr_patch)
                         lr_patches.append(lr_patch)
                         positions.append((hr_y, hr_x, start_ch + ch_idx, lr_y, lr_x))
@@ -211,7 +233,7 @@ def extract_paired_patches(hr_cube, lr_cube, hr_patch_size, lr_patch_size,
     print(f"成功提取了 {len(hr_patches)} 对HR-LR patches")
     return np.array(hr_patches) if hr_patches else [], np.array(lr_patches) if lr_patches else [], positions
 
-def extract_patches_overlapping(cube, patch_size, step, batch_size=10):
+def extract_patches_overlapping(cube, patch_size, step, batch_size=10, is_hr=True):
     """
     从数据立方体提取重叠的patch，使用内存优化的批处理方法
     """
@@ -254,7 +276,22 @@ def extract_patches_overlapping(cube, patch_size, step, batch_size=10):
                     patch = channel_data[y:y+patch_size, x:x+patch_size].copy()
                     
                     # 仅添加含有有效数据的patch
-                    if np.max(patch) > 1e-7:
+                    # 使用统一的patch筛选函数
+                    if is_hr:
+                        valid = patch_has_sufficient_data(
+                            patch,
+                            PATCH_HR_MIN_NONZERO_RATIO,
+                            PATCH_HR_MIN_INTENSITY_THRESHOLD,
+                            PATCH_HR_MAX_INTENSITY_THRESHOLD
+                        )
+                    else:
+                        valid = patch_has_sufficient_data(
+                            patch,
+                            PATCH_LR_MIN_NONZERO_RATIO,
+                            PATCH_LR_MIN_INTENSITY_THRESHOLD,
+                            PATCH_LR_MAX_INTENSITY_THRESHOLD
+                        )
+                    if valid:
                         patches.append(patch)
                         positions.append((y, x, start_ch + channel_idx))
         
@@ -351,26 +388,17 @@ def reconstruct_from_patches_avg(patches, original_shape, patch_size, step):
 
     return output
 
-def patch_has_sufficient_data(patch, min_nonzero_ratio=0.0001, min_intensity_threshold=1e-7):
+def patch_has_sufficient_data(patch, min_nonzero_ratio, min_intensity_threshold, max_intensity_threshold):
     """
-    判断一个patch是否包含足够的有效数据
+    判断一个patch是否包含足够的有效数据（参数由调用方指定）
+    只要有min_nonzero_ratio比例的像素大于min_intensity_threshold即可
     """
-    # 检查patch是否为None或空数组
     if patch is None or patch.size == 0:
         return False
-        
-    # 检查是否有NaN或Inf值
     if np.isnan(patch).any() or np.isinf(patch).any():
         return False
-        
-    # 计算非零像素比例
     nonzero_ratio = np.sum(patch > min_intensity_threshold) / patch.size
-    
-    # 检查最大值是否大于阈值，避免只有噪声的patch
-    max_value = np.max(patch)
-    
-    # 返回是否有足够的非零像素和足够的信号强度
-    return nonzero_ratio >= min_nonzero_ratio and max_value > min_intensity_threshold
+    return nonzero_ratio >= min_nonzero_ratio
 
 def calculate_expected_patches(h, w, patch_size, step, with_padding=False):
     """

@@ -13,7 +13,7 @@ def parse_args():
                         help='每个阶段的训练轮数')
     parser.add_argument('--batch_size', type=int, default=32,
                         help='批次大小')
-    parser.add_argument('--lr', type=float, default=1e-5,
+    parser.add_argument('--lr', type=float, default=1e-4,
                         help='初始学习率')
     parser.add_argument('--stages', type=str, default='2,4,8',
                         help='要训练的阶段，用逗号分隔，例如: 2,4,8')

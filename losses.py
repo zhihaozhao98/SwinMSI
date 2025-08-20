@@ -185,14 +185,106 @@ def compute_loss(pred, target, loss_type='mse'):
     
     elif loss_type == 'comprehensive':
         # 综合多种损失函数
+        mae = mae_loss(pred, target)
         mse_loss = F.mse_loss(pred, target)
         ssim_loss = pytorch_ssim_loss(pred, target)
         edge_loss = edge_aware_loss(pred, target, edge_weight=5.0)
         freq_loss = frequency_loss(pred, target)
         
         # 平衡各种损失的权重
-        return 0.5 * mse_loss + 0.2 * ssim_loss + 0.2 * edge_loss + 0.1 * freq_loss
+        return 0.5 * mae + 0 * mse_loss + 0.5 * ssim_loss + 0.0 * edge_loss + 0.0 * freq_loss
+
+    else:
+        # 默认为MSE
+        return F.mse_loss(pred, target)
+
+# --- 添加基于掩码的损失函数 ---
+def masked_loss(pred, target, loss_type='mse', threshold=0.01):
+    """
+    只对有信号(大于阈值)的区域计算损失
     
+    Args:
+        pred: 预测值张量
+        target: 目标值张量
+        loss_type: 损失类型 ('mse', 'mae', 等)
+        threshold: 判定为有信号的阈值
+        
+    Returns:
+        仅在有信号区域计算的损失值
+    """
+    # 创建掩码，标记有信号的区域（目标值大于阈值）
+    mask = (target > threshold).float()
+    
+    # 如果掩码中没有有效像素，返回零损失
+    if mask.sum() == 0:
+        return torch.tensor(0.0, device=pred.device)
+    
+    # 根据损失类型选择不同的计算方式
+    if loss_type == 'mse':
+        # 逐元素MSE损失
+        pixel_loss = F.mse_loss(pred, target, reduction='none')
+        # 应用掩码并求平均
+        return (pixel_loss * mask).sum() / (mask.sum() + 1e-8)
+        
+    elif loss_type == 'mae':
+        # 逐元素MAE损失
+        pixel_loss = torch.abs(pred - target)
+        # 应用掩码并求平均
+        return (pixel_loss * mask).sum() / (mask.sum() + 1e-8)
+    
+    elif loss_type == 'ssim':
+        # SSIM损失较复杂，这里简化处理
+        # 提取有信号区域进行计算
+        return pytorch_ssim_loss(pred * mask, target * mask)
+    
+    else:
+        # 默认为MSE
+        pixel_loss = F.mse_loss(pred, target, reduction='none')
+        return (pixel_loss * mask).sum() / (mask.sum() + 1e-8)
+
+# 修改compute_loss函数以支持掩码机制
+def compute_loss(pred, target, loss_type='mse', use_mask=False, mask_threshold=0.01):
+    """
+    综合损失函数，支持仅对有信号区域计算损失
+    
+    Args:
+        pred: 预测值张量
+        target: 目标值张量
+        loss_type: 损失类型
+        use_mask: 是否使用掩码仅计算有信号区域
+        mask_threshold: 掩码阈值
+    """
+    # 如果启用掩码，使用masked_loss函数
+    if use_mask:
+        return masked_loss(pred, target, loss_type, mask_threshold)
+    
+    # 否则使用现有逻辑
+    if loss_type == 'mse':
+        return F.mse_loss(pred, target)
+        
+    elif loss_type == 'mae':
+        return mae_loss(pred, target)
+    
+    elif loss_type == 'ssim':
+        return pytorch_ssim_loss(pred, target)
+    
+    elif loss_type == 'edge':
+        return edge_aware_loss(pred, target)
+    
+    elif loss_type == 'frequency':
+        return frequency_loss(pred, target)
+    
+    elif loss_type == 'comprehensive':
+        # 综合多种损失函数
+        mae = mae_loss(pred, target)
+        mse_loss = F.mse_loss(pred, target)
+        ssim_loss = pytorch_ssim_loss(pred, target)
+        edge_loss = edge_aware_loss(pred, target, edge_weight=5.0)
+        freq_loss = frequency_loss(pred, target)
+        
+        # 平衡各种损失的权重
+        return 0.5 * mae + 0 * mse_loss + 0.5 * ssim_loss + 0.0 * edge_loss + 0.0 * freq_loss
+
     else:
         # 默认为MSE
         return F.mse_loss(pred, target)
