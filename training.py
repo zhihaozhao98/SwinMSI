@@ -6,9 +6,10 @@ import matplotlib.pyplot as plt
 from tqdm import tqdm
 import os
 from losses import compute_loss, edge_aware_loss
-from config import RESULTS_FOLDER, LOSS_TYPE
+from config import RESULTS_FOLDER, LOSS_TYPE, PATIENCE
 import torch.nn.functional as F
 import torch.optim as optim
+from torch.amp import autocast, GradScaler
 
 import inspect
 
@@ -56,9 +57,9 @@ def _rebuild_optimizer_and_scheduler(old_optimizer, model, scheduler_args):
 
     return new_optimizer, new_scheduler
 
-def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, device, 
-               test_dataloader=None, loss_type=None, norm_strategy='patch', 
-               global_scale_factor=None, use_mask=False, mask_threshold=0.01):
+def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, device, test_dataloader=None, 
+                loss_type='L1', norm_strategy=None, global_scale_factor=None, use_mask=False, 
+                mask_threshold=0.01, no_perceptual=False, light_perceptual=False, use_amp=False, scaler=None, debug=False):
     """使用改进的训练策略训练模型"""
     # 如果没有指定损失类型，使用全局配置
     if loss_type is None:
@@ -79,6 +80,19 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
         print("✓ GroupNorm在小batch场景下比BatchNorm更稳定")
     elif batch_size < 4:
         print(f"✓ 当前使用小batch size ({batch_size})，GroupNorm配置适合此场景")
+    
+    # 如果启用AMP但未提供scaler，创建一个
+    if use_amp and scaler is None and device == 'cuda':
+        scaler = GradScaler(device='cuda')
+        print("✓ 已创建GradScaler用于混合精度训练")
+    
+    # 打印加速设置信息
+    if use_amp:
+        print("✓ 使用自动混合精度训练(AMP)，预计可提升训练速度")
+    if no_perceptual:
+        print("✓ 已禁用感知损失计算，预计可大幅提升训练速度")
+    elif light_perceptual:
+        print("✓ 使用轻量级感知损失，预计可提升训练速度")
     
     # 添加模型输出尺寸验证
     print("验证模型输出尺寸...")
@@ -109,21 +123,21 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
     
     train_losses = []
     val_losses = []
-    test_losses = []
+    test_epoch_losses = []  # 新增：每epoch的测试集平均损失
     best_val_loss = float('inf')
     
     # 早停相关变量
-    patience = 20
+
     patience_counter = 0
     best_epoch = 0
-    
+    patience = PATIENCE
     # 学习率调度器参数（统一保存，以便重建 scheduler）
-    scheduler_args = dict(mode='min', patience=8, factor=0.7, verbose=True, min_lr=1e-7)
+    scheduler_args = dict(mode='min', patience=8, factor=0.7, min_lr=1e-7)  # 移除 verbose
 
     # 初始 scheduler（使用传入的 optimizer）
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, 'min', patience=scheduler_args['patience'], factor=scheduler_args['factor'],
-        verbose=scheduler_args['verbose'], min_lr=scheduler_args['min_lr']
+        min_lr=scheduler_args['min_lr']  # 移除 verbose
     )
 
     total_train_steps = len(train_dataloader)
@@ -138,84 +152,56 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
     current_sr_factor = getattr(model, 'sr_factor', None)
     print(f"模型初始SR因子: {current_sr_factor}")
 
-    # === 修复：移除不正确的SR因子更新逻辑 ===
-    # 不应该在训练开始时自动更新SR因子，这会导致模型结构改变
-    # 如果需要更新SR因子，应该在训练前明确指定
-    
     # 添加梯度裁剪和NaN检测
     max_grad_norm = 1.0  # 梯度裁剪阈值
     nan_count = 0
     max_nan_tolerance = 3  # 最大允许的连续NaN次数
 
-    for epoch in range(num_epochs):
+    # 添加一个初始化的batch变量，防止在某些条件下未定义
+    init_batch = None
+    # 尝试从训练加载器获取一个样本用于可视化
+    try:
+        # 获取第一个batch用于可视化（如果有）
+        if len(train_dataloader) > 0:
+            for init_batch in train_dataloader:
+                break
+    except Exception as e:
+        print(f"获取初始化batch时出错: {e}")
+    
+    # 训练循环
+    for epoch in range(1, num_epochs + 1):
         epoch_start_time = time.time()
 
+        # =================== Train ===================
         model.train()
         running_train_loss = 0.0
-        valid_batches = 0
+        valid_batches = 0  # 确保每个epoch开始时重置
 
         # 训练循环
-        progress_bar_train = tqdm(train_dataloader, desc=f"Epoch {epoch+1}/{num_epochs} [Train]", leave=False)
+        progress_bar_train = tqdm(train_dataloader, desc=f"Epoch {epoch}/{num_epochs} [Train]", leave=False)
         for batch_idx, batch in enumerate(progress_bar_train):
+            # 数据加载与预处理
             if isinstance(batch, dict):
-                lr_patches = batch['lr']
-                hr_patches = batch['hr']
-                meta = batch.get('meta', None)
+                lr_patches = batch.get('lr'); hr_patches = batch.get('hr')
             else:
                 lr_patches, hr_patches = batch[:2]
-                meta = None
-            
-            # 数据预处理
-            if norm_strategy == 'standardize' and meta is not None:
-                if isinstance(meta, list):
-                    lr_list, hr_list = [], []
-                    batch_len = len(meta)
-                    n = min(batch_len, lr_patches.shape[0])
-                    for i in range(n):
-                        m = meta[i]
-                        if isinstance(m, dict) and 'mean' in m and 'std' in m:
-                            mean = m['mean']
-                            std = m['std']
-                            lr_list.append((lr_patches[i] - mean) / (std + 1e-8))
-                            hr_list.append((hr_patches[i] - mean) / (std + 1e-8))
-                        else:
-                            lr_list.append(lr_patches[i])
-                            hr_list.append(hr_patches[i])
-                    lr_patches = torch.stack(lr_list)
-                    hr_patches = torch.stack(hr_list)
-                elif isinstance(meta, dict) and 'mean' in meta and 'std' in meta:
-                    mean = meta['mean']
-                    std = meta['std']
-                    lr_patches = (lr_patches - mean) / (std + 1e-8)
-                    hr_patches = (hr_patches - mean) / (std + 1e-8)
-            
-            lr_patches = lr_patches.to(device)
-            hr_patches = hr_patches.to(device)
+            lr_patches = lr_patches.to(device); hr_patches = hr_patches.to(device)
 
-            # === 数据有效性检查 ===
-            if torch.isnan(lr_patches).any() or torch.isnan(hr_patches).any():
-                print(f"警告: 输入数据包含NaN，跳过batch {batch_idx}")
-                continue
-            
-            if torch.isinf(lr_patches).any() or torch.isinf(hr_patches).any():
-                print(f"警告: 输入数据包含Inf，跳过batch {batch_idx}")
-                continue
-
-            optimizer.zero_grad()
-            
-            # 前向传播
+            optimizer.zero_grad(set_to_none=True)
             try:
                 outputs = model(lr_patches)
                 
-                # === 检查模型输出 ===
-                if torch.isnan(outputs).any() or torch.isinf(outputs).any():
-                    print(f"警告: 模型输出包含NaN或Inf，跳过batch {batch_idx}")
-                    continue
+                # 关键修复：对齐空间尺寸（裁剪到最小尺寸）
+                if outputs.shape[2:] != hr_patches.shape[2:]:
+                    min_h = min(outputs.shape[2], hr_patches.shape[2])
+                    min_w = min(outputs.shape[3], hr_patches.shape[3])
+                    outputs = outputs[..., :min_h, :min_w]
+                    hr_patches = hr_patches[..., :min_h, :min_w]
                 
-                # === 不再需要手动调整尺寸 ===
-                outputs_for_loss = outputs
-                loss = compute_loss(outputs_for_loss, hr_patches, loss_type=loss_type, 
-                                   use_mask=use_mask, mask_threshold=mask_threshold)
+                # 计算损失
+                loss = compute_loss(outputs, hr_patches, loss_type=loss_type, 
+                                  use_mask=use_mask, mask_threshold=mask_threshold,
+                                  no_perceptual=no_perceptual, light_perceptual=light_perceptual)
                 
                 # === 损失有效性检查 ===
                 if torch.isnan(loss) or torch.isinf(loss):
@@ -242,7 +228,14 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
                             break
                 
                 if grad_nan:
-                    print(f"梯度包含NaN，跳过参数更新")
+                    print("梯度包含NaN，跳过参数更新")
+                    if debug:
+                        print("调试: NaN梯度详情")
+                        for name, param in model.named_parameters():
+                            if param.grad is not None and (torch.isnan(param.grad).any() or torch.isinf(param.grad).any()):
+                                nan_count = torch.isnan(param.grad).sum().item()
+                                inf_count = torch.isinf(param.grad).sum().item()
+                                print(f"  {name}: NaN={nan_count}, Inf={inf_count}")
                     continue
                 
                 # 梯度裁剪
@@ -262,16 +255,17 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
         if valid_batches > 0:
             avg_train_loss = running_train_loss / valid_batches
         else:
-            print(f"警告: Epoch {epoch+1} 没有有效的训练batch")
-            avg_train_loss = float('inf')
+            print(f"警告: Epoch {epoch} 没有有效的训练batch")
+            # 设置一个大的但有限的损失值，而不是inf
+            avg_train_loss = 1e6
         
         train_losses.append(avg_train_loss)
 
-        # 验证循环
+        # =================== Val ===================
         model.eval()
         running_val_loss = 0.0
         valid_val_batches = 0
-        progress_bar_val = tqdm(val_dataloader, desc=f"Epoch {epoch+1}/{num_epochs} [Val]", leave=False)
+        progress_bar_val = tqdm(val_dataloader, desc=f"Epoch {epoch}/{num_epochs} [Val]", leave=False)
         
         with torch.no_grad():
             for batch_idx, batch in enumerate(progress_bar_val):
@@ -313,15 +307,29 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
                 if torch.isnan(lr_patches).any() or torch.isnan(hr_patches).any():
                     continue
 
+                if torch.isinf(lr_patches).any() or torch.isinf(hr_patches).any():
+                    continue
+
                 try:
-                    outputs = model(lr_patches)
-                    
-                    if torch.isnan(outputs).any() or torch.isinf(outputs).any():
-                        continue
-                    
-                    # === 不再需要手动调整尺寸 ===
-                    loss = compute_loss(outputs, hr_patches, loss_type=loss_type,
-                                      use_mask=use_mask, mask_threshold=mask_threshold)
+                    # 验证时也可以使用混合精度，但不需要梯度
+                    if use_amp and device == 'cuda':
+                        with autocast(device_type='cuda'):
+                            outputs = model(lr_patches)
+                            if torch.isnan(outputs).any() or torch.isinf(outputs).any():
+                                continue
+                            loss = compute_loss(outputs, hr_patches, loss_type=loss_type,
+                                               use_mask=use_mask, mask_threshold=mask_threshold,
+                                               no_perceptual=no_perceptual, light_perceptual=light_perceptual)
+                    else:
+                        outputs = model(lr_patches)
+                        
+                        if torch.isnan(outputs).any() or torch.isinf(outputs).any():
+                            continue
+                        
+                        # === 不再需要手动调整尺寸 ===
+                        loss = compute_loss(outputs, hr_patches, loss_type=loss_type,
+                                          use_mask=use_mask, mask_threshold=mask_threshold,
+                                          no_perceptual=no_perceptual, light_perceptual=light_perceptual)
                     
                     if not (torch.isnan(loss) or torch.isinf(loss)):
                         running_val_loss += loss.item()
@@ -336,7 +344,7 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
         if valid_val_batches > 0:
             avg_val_loss = running_val_loss / valid_val_batches
         else:
-            print(f"警告: Epoch {epoch+1} 没有有效的验证batch")
+            print(f"警告: Epoch {epoch} 没有有效的验证batch")
             avg_val_loss = float('inf')
         
         val_losses.append(avg_val_loss)
@@ -348,36 +356,47 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
             except Exception as e:
                 print(f"[警告] scheduler.step 调用失败: {e}")
 
-        # 测试集评估
+        # =================== Optional Test（每epoch一次平均） ===================
+        avg_test_loss = None
         if test_dataloader is not None:
             test_loss_total = 0.0
+            valid_test_batches = 0
             model.eval()
             with torch.no_grad():
                 for batch in test_dataloader:
-                    if isinstance(batch, dict):
-                        lr_patches = batch['lr']
-                        hr_patches = batch['hr']
-                    else:
-                        lr_patches, hr_patches = batch[:2]
-                    lr_patches = lr_patches.to(device)
-                    hr_patches = hr_patches.to(device)
-                    outputs = model(lr_patches)
-                    
-                    # === 简化尺寸处理 ===
-                    # 现在模型应该总是输出正确尺寸，所以可以直接使用
-                    loss = compute_loss(outputs, hr_patches, loss_type=loss_type,
-                                      use_mask=use_mask, mask_threshold=mask_threshold)
-                    test_loss_total += loss.item()
-            avg_test_loss = test_loss_total / max(1, len(test_dataloader))
-            test_losses.append(avg_test_loss)
+                    try:
+                        if isinstance(batch, dict):
+                            lr_patches = batch.get('lr'); hr_patches = batch.get('hr')
+                        else:
+                            lr_patches, hr_patches = batch[:2]
+                        lr_patches = lr_patches.to(device); hr_patches = hr_patches.to(device)
+                        outputs = model(lr_patches)
+                        # 尺寸对齐（保险起见）
+                        if outputs.shape[2:] != hr_patches.shape[2:]:
+                            min_h = min(outputs.shape[2], hr_patches.shape[2])
+                            min_w = min(outputs.shape[3], hr_patches.shape[3])
+                            outputs = outputs[..., :min_h, :min_w]
+                            hr_patches = hr_patches[..., :min_h, :min_w]
+                        loss = compute_loss(outputs, hr_patches, loss_type=loss_type)
+                        if not (torch.isnan(loss) or torch.isinf(loss)):
+                            test_loss_total += loss.item()
+                            valid_test_batches += 1
+                    except RuntimeError as e:
+                        print(f"测试阶段出错: {e}")
+                        continue
+            if valid_test_batches > 0:
+                avg_test_loss = test_loss_total / valid_test_batches
+                test_epoch_losses.append(avg_test_loss)
+            else:
+                test_epoch_losses.append(float('nan'))
 
+        # 打印本轮汇总（包含Test Loss）
         epoch_end_time = time.time()
         epoch_duration = epoch_end_time - epoch_start_time
-
-        print(f"Epoch [{epoch+1}/{num_epochs}] - "
-              f"Train Loss: {avg_train_loss:.6f}, "
-              f"Val Loss: {avg_val_loss:.6f}, "
-              f"Time: {epoch_duration:.2f}s")
+        if avg_test_loss is not None:
+            print(f"Epoch [{epoch}/{num_epochs}] - Train Loss: {avg_train_loss:.6f}, Val Loss: {avg_val_loss:.6f}, Test Loss: {avg_test_loss:.6f}, Time: {epoch_duration:.2f}s")
+        else:
+            print(f"Epoch [{epoch}/{num_epochs}] - Train Loss: {avg_train_loss:.6f}, Val Loss: {avg_val_loss:.6f}, Time: {epoch_duration:.2f}s")
 
         # 保存模型检查点
         if avg_val_loss < best_val_loss:
@@ -386,16 +405,15 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
             patience_counter = 0
             best_model_path = os.path.join(RESULTS_FOLDER, "unet_superres_best_model.pth")
             
-            # 保存模型时包含归一化策略和batch size信息
             model_info = {
                 'state_dict': model.state_dict(),
                 'norm_strategy': norm_strategy,
                 'global_scale_factor': global_scale_factor,
                 'epoch': epoch + 1,
                 'val_loss': best_val_loss,
-                'batch_size': batch_size,  # 记录训练时的batch size
+                'batch_size': batch_size,
                 'model_config': {
-                    'uses_groupnorm': True,  # 标记使用GroupNorm
+                    'uses_groupnorm': True,
                     'stable_for_small_batch': True
                 }
             }
@@ -411,74 +429,96 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
                 print(f"最佳模型来自第 {best_epoch+1} 轮，验证损失: {best_val_loss:.6f}")
                 break
 
+        if len(val_losses) > 0:
+            val_epoch_loss = sum(val_losses) / len(val_losses)
+            try:
+                best_val = best_val_loss  # 若变量存在则打印
+            except NameError:
+                best_val = None
+            msg = f"本轮验证损失: {val_epoch_loss:.6f}"
+            if isinstance(best_val, (int, float)):
+                msg += f" | 当前最佳: {best_val:.6f}"
+            print(msg)
+
     training_end_time = time.time()
     total_training_time = training_end_time - training_start_time
     print(f"--- Training Finished ---")
     print(f"Total Training Time: {total_training_time:.2f}s")
 
-    return train_losses, val_losses, test_losses
+    return train_losses, val_losses, test_epoch_losses
 
 # --- 修改后的损失曲线绘制函数 ---
-def plot_loss_curves(train_losses, val_losses, test_losses=None, save_path=None):
+def plot_loss_curves(train_losses, val_losses, test_losses, save_path=None):
     """Plots the training, validation, and optionally test loss curves."""
     print("开始绘制损失曲线...")
     try:
-        epochs = range(1, len(train_losses) + 1)
         plt.figure(figsize=(10, 6))
-        plt.plot(epochs, train_losses, label='Train', marker='o', markersize=3)
-        plt.plot(epochs, val_losses, label='Val', marker='o', markersize=3)
-        if test_losses:
-            plt.plot(epochs, test_losses, label='Test', marker='o', markersize=3)
-        plt.title('Training, Validation and Test Loss')
-        plt.xlabel('Epochs')
+        # 为每条曲线用独立的epoch横坐标
+        if train_losses is not None and len(train_losses) > 0:
+            epochs_train = list(range(1, len(train_losses) + 1))
+            plt.plot(epochs_train, train_losses, label='Train', marker='o', markersize=2)
+        if val_losses is not None and len(val_losses) > 0:
+            epochs_val = list(range(1, len(val_losses) + 1))
+            plt.plot(epochs_val, val_losses, label='Val', marker='o', markersize=2)
+        if test_losses is not None and len(test_losses) > 0:
+            epochs_test = list(range(1, len(test_losses) + 1))
+            plt.plot(epochs_test, test_losses, label='Test', marker='o', markersize=2)
+        plt.xlabel('Epoch')
         plt.ylabel('Loss')
+        plt.title('Training/Validation/Test Loss Curves')
         plt.legend()
-        plt.grid(True)
+        plt.grid(True, linestyle='--', alpha=0.4)
         
         if save_path:
-            # 首先确保目录存在
             save_dir = os.path.dirname(save_path)
             if save_dir and not os.path.exists(save_dir):
                 os.makedirs(save_dir, exist_ok=True)
                 print(f"创建目录: {save_dir}")
-                
-            # 保存图像
             try:
-                plt.savefig(save_path, dpi=300)
+                plt.savefig(save_path, dpi=200, bbox_inches='tight')
                 print(f"损失曲线已保存到: {save_path}")
             except Exception as e:
                 print(f"保存损失曲线图像时出错: {e}")
-                print(f"尝试使用不同路径...")
                 alt_path = os.path.join(os.path.expanduser("~"), "loss_curve.png")
                 try:
-                    plt.savefig(alt_path, dpi=300)
+                    plt.savefig(alt_path, dpi=200, bbox_inches='tight')
                     print(f"损失曲线已保存到备用路径: {alt_path}")
                 except Exception as e2:
                     print(f"备用路径保存也失败: {e2}")
-            
-            # 保存CSV数据
+            # 保存CSV：按最大长度逐行写入
             try:
                 csv_path = save_path.replace('.png', '.csv')
+                max_len = max(len(train_losses or []), len(val_losses or []), len(test_losses or []))
                 with open(csv_path, 'w') as f:
-                    f.write("epoch,train_loss,val_loss" + (",test_loss" if test_losses else "") + "\n")
-                    for i, (train_loss, val_loss) in enumerate(zip(train_losses, val_losses)):
-                        line = f"{i+1},{train_loss},{val_loss}"
-                        if test_losses and i < len(test_losses):
-                            line += f",{test_losses[i]}"
-                        f.write(line + "\n")
+                    has_test = test_losses is not None and len(test_losses) > 0
+                    header = "epoch,train_loss,val_loss" + (",test_loss" if has_test else "")
+                    f.write(header + "\n")
+                    for i in range(max_len):
+                        tr = f"{train_losses[i]:.6f}" if i < len(train_losses or []) else ""
+                        va = f"{val_losses[i]:.6f}" if i < len(val_losses or []) else ""
+                        if has_test:
+                            te = (f",{test_losses[i]:.6f}" if i < len(test_losses or []) else ",")
+                        else:
+                            te = ""
+                        f.write(f"{i+1},{tr},{va}{te}\n")
                 print(f"损失数据已保存到: {csv_path}")
             except Exception as e:
                 print(f"保存CSV数据时出错: {e}")
-                print(f"尝试使用不同路径...")
                 alt_csv_path = os.path.join(os.path.expanduser("~"), "loss_data.csv")
                 try:
+                    max_len = max(len(train_losses or []), len(val_losses or []), len(test_losses or []))
                     with open(alt_csv_path, 'w') as f:
-                        f.write("epoch,train_loss,val_loss" + (",test_loss" if test_losses else "") + "\n")
-                        for i, (train_loss, val_loss) in enumerate(zip(train_losses, val_losses)):
-                            line = f"{i+1},{train_loss},{val_loss}"
-                            if test_losses and i < len(test_losses):
-                                line += f",{test_losses[i]}"
-                            f.write(line + "\n")
+                        has_test = test_losses is not None and len(test_losses) > 0
+                        header = "epoch,train_loss,val_loss" + (",test_loss" if has_test else "")
+                        f.write(header + "\n")
+                        for i in range(max_len):
+                            tr = f"{train_losses[i]:.6f}" if i < len(train_losses or []) else ""
+                            va = f"{val_losses[i]:.6f}" if i < len(val_losses or []) else ""
+                            if has_test:
+                                te = (f",{test_losses[i]:.6f}" if i < len(test_losses or []) else ",")
+                            else:
+                                te = ""
+                            f.write(f"{i+1},{tr},{va}{te}\n")
                     print(f"损失数据已保存到备用路径: {alt_csv_path}")
                 except Exception as e2:
                     print(f"备用路径保存CSV也失败: {e2}")

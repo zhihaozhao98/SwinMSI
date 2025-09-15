@@ -2,24 +2,22 @@
 
 # 从 unet.py 导入模型组件
 from .unet import (
-    DoubleConv,
-    Down,
-    Up,
+    UNet, 
+    UNet_4x_Progressive,
+    DoubleConv, 
+    Down, 
+    Up, 
     OutConv,
-    UNet
-)
-
-# 从 attention.py 导入注意力模块
-from .attention import (
-    NonLocalBlock,
-    GlobalContextModule
+    CustomInstanceNorm
 )
 
 # 指定包的公共API
 __all__ = [
-    # UNet 模型组件
-    'DoubleConv', 'Down', 'Up', 'OutConv', 'UNet',
-    
-    # 注意力机制模块
-    'NonLocalBlock', 'GlobalContextModule'
+    'UNet',
+    'UNet_4x_Progressive', 
+    'DoubleConv',
+    'Down',
+    'Up', 
+    'OutConv',
+    'CustomInstanceNorm'
 ]

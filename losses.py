@@ -1,5 +1,6 @@
 import torch
 import torch.nn.functional as F
+from torchvision.models import vgg19, VGG19_Weights
 
 # --- 添加MAE损失函数 ---
 def mae_loss(pred, target):
@@ -155,49 +156,6 @@ def calculate_ssim(pred, target):
     ssim_map = ((2 * mu_xy + C1) * (2 * sigma_xy + C2)) / ((mu_x_sq + mu_y_sq + C1) * (sigma_x_sq + sigma_y_sq + C2))
     return ssim_map.mean().item()
 
-# --- 扩展计算损失函数 ---
-def compute_loss(pred, target, loss_type='mse'):
-    """
-    综合损失函数，平衡局部细节和全局一致性
-    
-    loss_type选项:
-    - 'mse': 传统MSE损失
-    - 'mae': 平均绝对误差损失
-    - 'ssim': 结构相似性损失
-    - 'edge': 边界感知损失
-    - 'frequency': 频域损失
-    - 'comprehensive': 综合多种损失
-    """
-    if loss_type == 'mse':
-        return F.mse_loss(pred, target)
-        
-    elif loss_type == 'mae':
-        return mae_loss(pred, target)
-    
-    elif loss_type == 'ssim':
-        return pytorch_ssim_loss(pred, target)
-    
-    elif loss_type == 'edge':
-        return edge_aware_loss(pred, target)
-    
-    elif loss_type == 'frequency':
-        return frequency_loss(pred, target)
-    
-    elif loss_type == 'comprehensive':
-        # 综合多种损失函数
-        mae = mae_loss(pred, target)
-        mse_loss = F.mse_loss(pred, target)
-        ssim_loss = pytorch_ssim_loss(pred, target)
-        edge_loss = edge_aware_loss(pred, target, edge_weight=5.0)
-        freq_loss = frequency_loss(pred, target)
-        
-        # 平衡各种损失的权重
-        return 0.5 * mae + 0 * mse_loss + 0.5 * ssim_loss + 0.0 * edge_loss + 0.0 * freq_loss
-
-    else:
-        # 默认为MSE
-        return F.mse_loss(pred, target)
-
 # --- 添加基于掩码的损失函数 ---
 def masked_loss(pred, target, loss_type='mse', threshold=0.01):
     """
@@ -233,8 +191,6 @@ def masked_loss(pred, target, loss_type='mse', threshold=0.01):
         return (pixel_loss * mask).sum() / (mask.sum() + 1e-8)
     
     elif loss_type == 'ssim':
-        # SSIM损失较复杂，这里简化处理
-        # 提取有信号区域进行计算
         return pytorch_ssim_loss(pred * mask, target * mask)
     
     else:
@@ -242,8 +198,70 @@ def masked_loss(pred, target, loss_type='mse', threshold=0.01):
         pixel_loss = F.mse_loss(pred, target, reduction='none')
         return (pixel_loss * mask).sum() / (mask.sum() + 1e-8)
 
-# 修改compute_loss函数以支持掩码机制
-def compute_loss(pred, target, loss_type='mse', use_mask=False, mask_threshold=0.01):
+def perceptual_loss(pred, target, light_mode=False):
+    """
+    计算感知损失（基于VGG19特征），支持单通道输入
+    
+    Args:
+        pred: 预测值张量
+        target: 目标值张量
+        light_mode: 是否使用轻量版感知损失(仅使用前几层)
+    """
+    # 复制单通道到3通道，适配VGG19
+    if pred.size(1) == 1:
+        pred = pred.repeat(1, 3, 1, 1)
+        target = target.repeat(1, 3, 1, 1)
+    
+    # 使用内存缓存避免每次重新加载VGG
+    if not hasattr(perceptual_loss, 'vgg_cache'):
+        # 使用新的 weights 参数初始化VGG19
+        vgg = vgg19(weights=VGG19_Weights.IMAGENET1K_V1).features
+        # 如果使用轻量版本，只保留前9层
+        if light_mode:
+            vgg = vgg[:10]  # 只保留到第9层(索引为3和8的关键层保留)
+        perceptual_loss.vgg_cache = vgg.eval().to(pred.device)
+    
+    vgg = perceptual_loss.vgg_cache
+    
+    # 轻量模式和完整模式使用不同的层
+    layers = {'3': 0.3, '8': 0.7} if not light_mode else {'3': 1.0}
+    
+    loss = 0.0
+    x_pred = pred
+    x_target = target
+    
+    for name, module in vgg.named_children():
+        x_pred = module(x_pred)
+        x_target = module(x_target)
+        if name in layers:
+            loss += layers[name] * F.mse_loss(x_pred, x_target)
+            # 如果轻量模式且已经处理完第3层，可以提前结束
+            if light_mode and name == '3':
+                break
+                
+    return loss
+
+def total_variation_loss(img):
+    """TV loss 鼓励锐利边缘"""
+    h_tv = torch.mean(torch.abs(img[:, :, 1:, :] - img[:, :, :-1, :]))
+    w_tv = torch.mean(torch.abs(img[:, :, :, 1:] - img[:, :, :, :-1]))
+    return h_tv + w_tv
+
+def histogram_loss(pred, target, bins=256):
+    """直方图损失，确保强度分布匹配"""
+    pred_hist = torch.histc(pred, bins=bins, min=0, max=target.max())
+    target_hist = torch.histc(target, bins=bins, min=0, max=target.max())
+    pred_hist = pred_hist / (pred_hist.sum() + 1e-8)
+    target_hist = target_hist / (target_hist.sum() + 1e-8)
+    return F.mse_loss(pred_hist, target_hist)
+
+def total_variation_loss(img, weight=1.0):
+    """Computes the Total Variation Loss."""
+    tv_h = torch.pow(img[:, :, 1:, :] - img[:, :, :-1, :], 2).sum()
+    tv_w = torch.pow(img[:, :, :, 1:] - img[:, :, :, :-1], 2).sum()
+    return weight * (tv_h + tv_w)
+
+def compute_loss(pred, target, loss_type='mse', use_mask=False, mask_threshold=0.01, no_perceptual=False, light_perceptual=False):
     """
     综合损失函数，支持仅对有信号区域计算损失
     
@@ -253,6 +271,8 @@ def compute_loss(pred, target, loss_type='mse', use_mask=False, mask_threshold=0
         loss_type: 损失类型
         use_mask: 是否使用掩码仅计算有信号区域
         mask_threshold: 掩码阈值
+        no_perceptual: 是否禁用感知损失
+        light_perceptual: 是否使用轻量版感知损失
     """
     # 如果启用掩码，使用masked_loss函数
     if use_mask:
@@ -274,16 +294,57 @@ def compute_loss(pred, target, loss_type='mse', use_mask=False, mask_threshold=0
     elif loss_type == 'frequency':
         return frequency_loss(pred, target)
     
-    elif loss_type == 'comprehensive':
-        # 综合多种损失函数
+    # 添加更轻量级的综合损失
+    elif loss_type == 'light_comprehensive':
+        
         mae = mae_loss(pred, target)
         mse_loss = F.mse_loss(pred, target)
         ssim_loss = pytorch_ssim_loss(pred, target)
         edge_loss = edge_aware_loss(pred, target, edge_weight=5.0)
         freq_loss = frequency_loss(pred, target)
+        tv_loss = total_variation_loss(pred)
         
-        # 平衡各种损失的权重
-        return 0.5 * mae + 0 * mse_loss + 0.5 * ssim_loss + 0.0 * edge_loss + 0.0 * freq_loss
+        # 组合损失
+        loss = 0.4 * mae + 0.2 * mse_loss + 0.3 * ssim_loss + 0.05 * edge_loss + 0.05 * freq_loss + 1e-5 * tv_loss
+        
+        return loss
+        
+    elif loss_type == 'comprehensive':
+        # 添加数值稳定性处理
+        pred_safe = torch.clamp(pred, min=0.0, max=1e6)
+        target_safe = torch.clamp(target, min=0.0, max=1e6)
+        
+        # 计算各损失组件
+        mae = mae_loss(pred_safe, target_safe)
+        mse_loss = F.mse_loss(pred_safe, target_safe)
+        ssim_loss = pytorch_ssim_loss(pred_safe, target_safe)
+        edge_loss = edge_aware_loss(pred_safe, target_safe, edge_weight=5.0)
+        freq_loss = frequency_loss(pred_safe, target_safe)
+        
+        epsilon = 1e-8
+        log_mae = torch.mean(torch.abs(
+            torch.log1p(pred_safe + epsilon) - torch.log1p(target_safe + epsilon)
+        ))
+        
+        # 配置损失权重
+        perceptual_weight = 0.1
+        
+        # 基础损失组合
+        loss = 0.3 * mae + 0.2 * mse_loss + 0.35 * ssim_loss + 0.03 * edge_loss + 0.02 * freq_loss + 0.05 * log_mae
+        
+        # 按需添加感知损失
+        if not no_perceptual:
+            loss += perceptual_weight * perceptual_loss(pred_safe, target_safe, light_mode=light_perceptual)
+        
+        # 添加损失值检查
+        if torch.isnan(loss) or torch.isinf(loss):
+            print(f"检测到NaN/Inf - mae:{mae.item():.4f}, mse:{mse_loss.item():.4f}, "
+                  f"ssim:{ssim_loss.item():.4f}, edge:{edge_loss.item():.4f}, "
+                  f"freq:{freq_loss.item():.4f}, log_mae:{log_mae.item():.4f}")
+            # 回退到安全损失
+            loss = mae_loss(pred_safe, target_safe)
+        
+        return loss
 
     else:
         # 默认为MSE

@@ -279,13 +279,18 @@ class MSIPatchDatasetOverlapping(Dataset):
             h, w = arr.shape
             pad_h = (-h) % 64
             pad_w = (-w) % 64
-            return np.pad(arr, ((0, pad_h), (0, pad_w)), mode='constant'), (pad_h, pad_w)
+            if pad_h == 0 and pad_w == 0:
+                return arr, (0, 0)
+            # pad ((top, bottom),(left,right)) -> 我们只在 bottom/right 填充以保持坐标不变
+            return np.pad(arr, ((0, pad_h), (0, pad_w)), mode='constant', constant_values=0), (pad_h, pad_w)
 
         def pad_to_128(arr):
             h, w = arr.shape
             pad_h = (-h) % 128
             pad_w = (-w) % 128
-            return np.pad(arr, ((0, pad_h), (0, pad_w)), mode='constant'), (pad_h, pad_w)
+            if pad_h == 0 and pad_w == 0:
+                return arr, (0, 0)
+            return np.pad(arr, ((0, pad_h), (0, pad_w)), mode='constant', constant_values=0), (pad_h, pad_w)
 
         for hr_path, lr_path in tqdm(self.file_pairs, desc="Loading Files"):
             # 加载HR和LR cube
@@ -488,6 +493,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                 hr_tensor = hr_patch.to(torch.float32)
         else:
             raise TypeError(f"hr_patch type not supported: {type(hr_patch)}")
+        
         # 数据增强
         is_train = idx in self.train_indices
         if is_train:
@@ -502,256 +508,256 @@ class MSIPatchDatasetOverlapping(Dataset):
                 noise_level = random.uniform(0.0005, 0.005)  # 较小的噪声水平
                 noise = torch.randn_like(lr_tensor) * noise_level
                 lr_tensor = lr_tensor + noise
-        # 标准化归一化
+        
+        # 应用归一化策略
         if self.norm_strategy == 'standardize':
             mean = lr_tensor.mean()
             std = lr_tensor.std().clamp_min(1e-8)
             lr_tensor = (lr_tensor - mean) / std
             hr_tensor = (hr_tensor - mean) / std
             meta = {'mean': mean.item(), 'std': std.item()}
-        else:
-            # === 根据不同的归一化策略应用归一化 ===
-            if self.norm_strategy == 'patch':
-                # 使用 LR 的 min/max 统一缩放 LR 与 HR，保证训练标签与输入尺度一致
-                min_val_lr, max_val_lr = lr_tensor.min(), lr_tensor.max()
-                if max_val_lr > min_val_lr:
-                    lr_tensor = (lr_tensor - min_val_lr) / (max_val_lr - min_val_lr + 1e-8)
-                    # 对 HR 使用相同的 min/max（而不是 HR 自己的）
-                    hr_tensor = (hr_tensor - min_val_lr) / (max_val_lr - min_val_lr + 1e-8)
-                else:
-                    lr_tensor = torch.zeros_like(lr_tensor)
-                    hr_tensor = torch.zeros_like(hr_tensor)
-
-            elif self.norm_strategy == 'patch_zscore':
-                # lr_tensor/hr_tensor 都是 (C, h, w)
-                # 先 pad 到 16 的倍数（可选，看你是否需要跟 computeRDPPs 一致）
-                padded = F.pad(lr_tensor, (
-                    0, (-(-lr_tensor.shape[-1]//16)*16) - lr_tensor.shape[-1],
-                    0, (-(-lr_tensor.shape[-2]//16)*16) - lr_tensor.shape[-2]
-                ), mode='constant')
-                mean = padded.mean(dim=(-1, -2), keepdim=True)
-                std  = padded.std(dim=(-1, -2), correction=0, keepdim=True).clamp_min(1e-8)
-                lr_tensor = (lr_tensor - mean) / std
-                hr_tensor = (hr_tensor - mean) / std
-
-            elif self.norm_strategy == 'patch_minmax':
-                # 同样 pad（可选），然后：
-                padded = F.pad(lr_tensor, (
-                    0, (-(-lr_tensor.shape[-1]//16)*16) - lr_tensor.shape[-1],
-                    0, (-(-lr_tensor.shape[-2]//16)*16) - lr_tensor.shape[-2]
-                ), mode='constant')
-                mn = padded.amin(dim=(-1, -2), keepdim=True)
-                mx = padded.amax(dim=(-1, -2), keepdim=True)
-                diff = (mx - mn).clamp_min(1e-8)
-                lr_tensor = (lr_tensor - mn) / diff
-                hr_tensor = (hr_tensor - mn) / diff
-
-            elif self.norm_strategy == 'image':
-                # 图像级归一化（每个imzML文件）
-                if idx < len(self.patch_source_info):
-                    # 修正这里的解包方式，兼容2元组和5元组
-                    hr_path = self.patch_source_info[idx][0]
-                    lr_path = self.patch_source_info[idx][1]
-                    
-                    # 应用HR图像归一化
-                    if hr_path in self.image_norm_params:
-                        hr_min, hr_max = self.image_norm_params[hr_path]
-                        if hr_max > hr_min:
-                            hr_tensor = (hr_tensor - hr_min) / (hr_max - hr_min + 1e-8)
-                        else:
-                            hr_tensor = torch.zeros_like(hr_tensor)
-                            
-                    # 应用LR图像归一化
-                    if lr_path in self.image_norm_params:
-                        lr_min, lr_max = self.image_norm_params[lr_path]
-                        if lr_max > lr_min:
-                            lr_tensor = (lr_tensor - lr_min) / (lr_max - lr_min + 1e-8)
-                        else:
-                            lr_tensor = torch.zeros_like(lr_tensor)
-                else:
-                    # 回退到独立patch归一化
-                    print(f"警告: 索引 {idx} 没有对应的源文件信息，回退到patch归一化。")
-                    min_val_lr, max_val_lr = lr_tensor.min(), lr_tensor.max()
-                    lr_tensor = (lr_tensor - min_val_lr) / (max_val_lr - min_val_lr + 1e-8) if max_val_lr > min_val_lr else torch.zeros_like(lr_tensor)
-                    
-                    min_val_hr, max_val_hr = hr_tensor.min(), hr_tensor.max()
-                    hr_tensor = (hr_tensor - min_val_hr) / (max_val_hr - min_val_hr + 1e-8) if max_val_hr > min_val_hr else torch.zeros_like(hr_tensor)
-            
-            elif self.norm_strategy == 'absolute':
-                # 绝对强度保留模式
-                if idx < len(self.patch_source_info):
-                    src_meta = self.patch_source_info[idx]
-                    hr_path = src_meta[0]
-                    lr_path = src_meta[1]
-                    
-                    # 仅处理异常值，保留绝对强度
-                    if torch.isnan(lr_tensor).any() or torch.isinf(lr_tensor).any():
-                        lr_tensor = torch.nan_to_num(lr_tensor, nan=0.0, 
-                                                    posinf=torch.max(lr_tensor[~torch.isinf(lr_tensor)]), 
-                                                    neginf=0.0)
-                    if torch.isnan(hr_tensor).any() or torch.isinf(hr_tensor).any():
-                        hr_tensor = torch.nan_to_num(hr_tensor, nan=0.0, 
-                                                    posinf=torch.max(hr_tensor[~torch.isinf(hr_tensor)]), 
-                                                    neginf=0.0)
-                    
-                    # 对LR和HR都乘全局缩放因子，确保数值范围一致
-                    if self.global_scale_factor is not None:
-                        lr_tensor = lr_tensor * self.global_scale_factor
-                        hr_tensor = hr_tensor * self.global_scale_factor
-
-            elif self.norm_strategy == 'joint_scale':
-                # 对HR和LR使用相同的归一化参数，保留它们之间的相对比例
-                if idx < len(self.patch_source_info):
-                    # 只取元组前两个元素，避免 unpack 错误
-                    src_meta = self.patch_source_info[idx]
-                    hr_path = src_meta[0]
-                    lr_path = src_meta[1]
-                    
-                    # 计算联合的最大最小值
-                    joint_min = min(torch.min(lr_tensor).item(), torch.min(hr_tensor).item())
-                    joint_max = max(torch.max(lr_tensor).item(), torch.max(hr_tensor).item())
-                    
-                    # 应用相同的归一化参数
-                    if joint_max > joint_min:
-                        lr_tensor = (lr_tensor - joint_min) / (joint_max - joint_min + 1e-8)
-                        hr_tensor = (hr_tensor - joint_min) / (joint_max - joint_min + 1e-8)
+        
+        elif self.norm_strategy == 'patch':
+            # 使用 LR 的 min/max 统一缩放 LR 与 HR，保证训练标签与输入尺度一致
+            min_val_lr, max_val_lr = lr_tensor.min(), lr_tensor.max()
+            if max_val_lr > min_val_lr:
+                lr_tensor = (lr_tensor - min_val_lr) / (max_val_lr - min_val_lr + 1e-8)
+                # 对 HR 使用相同的 min/max（而不是 HR 自己的）
+                hr_tensor = (hr_tensor - min_val_lr) / (max_val_lr - min_val_lr + 1e-8)
+            else:
+                lr_tensor = torch.zeros_like(lr_tensor)
+                hr_tensor = torch.zeros_like(hr_tensor)
+        
+        elif self.norm_strategy == 'patch_zscore':
+            # lr_tensor/hr_tensor 都是 (C, h, w)
+            # 先 pad 到 16 的倍数（可选，看你是否需要跟 computeRDPPs 一致）
+            padded = F.pad(lr_tensor, (
+                0, (-(-lr_tensor.shape[-1]//16)*16) - lr_tensor.shape[-1],
+                0, (-(-lr_tensor.shape[-2]//16)*16) - lr_tensor.shape[-2]
+            ), mode='reflect')
+            mean = padded.mean(dim=(-1, -2), keepdim=True)
+            std  = padded.std(dim=(-1, -2), correction=0, keepdim=True).clamp_min(1e-8)
+            lr_tensor = (lr_tensor - mean) / std
+            hr_tensor = (hr_tensor - mean) / std
+        
+        elif self.norm_strategy == 'patch_minmax':
+            # 同样 pad（可选），然后：
+            padded = F.pad(lr_tensor, (
+                0, (-(-lr_tensor.shape[-1]//16)*16) - lr_tensor.shape[-1],
+                0, (-(-lr_tensor.shape[-2]//16)*16) - lr_tensor.shape[-2]
+            ), mode='reflect')
+            mn = padded.amin(dim=(-1, -2), keepdim=True)
+            mx = padded.amax(dim=(-1, -2), keepdim=True)
+            diff = (mx - mn).clamp_min(1e-8)
+            lr_tensor = (lr_tensor - mn) / diff
+            hr_tensor = (hr_tensor - mn) / diff
+        
+        elif self.norm_strategy == 'image':
+            # 图像级归一化（每个imzML文件）
+            if idx < len(self.patch_source_info):
+                # 修正这里的解包方式，兼容2元组和5元组
+                hr_path = self.patch_source_info[idx][0]
+                lr_path = self.patch_source_info[idx][1]
+                
+                # 应用HR图像归一化
+                if hr_path in self.image_norm_params:
+                    hr_min, hr_max = self.image_norm_params[hr_path]
+                    if hr_max > hr_min:
+                        hr_tensor = (hr_tensor - hr_min) / (hr_max - hr_min + 1e-8)
+                    else:
+                        hr_tensor = torch.zeros_like(hr_tensor)
+                        
+                # 应用LR图像归一化
+                if lr_path in self.image_norm_params:
+                    lr_min, lr_max = self.image_norm_params[lr_path]
+                    if lr_max > lr_min:
+                        lr_tensor = (lr_tensor - lr_min) / (lr_max - lr_min + 1e-8)
                     else:
                         lr_tensor = torch.zeros_like(lr_tensor)
-                        hr_tensor = torch.zeros_like(hr_tensor)
-
-            elif self.norm_strategy == 'channel':
-                # m/z通道级归一化不是很适用，因为我们已经是单通道patch
-                # 这里我们仍然使用图像级归一化，但实际应用中需要根据具体情况调整
-                if idx < len(self.patch_source_info):
-                    src_meta = self.patch_source_info[idx]
-                    hr_path = src_meta[0]
-                    lr_path = src_meta[1]
-                    
-                    if hr_path in self.image_norm_params:
-                        hr_min, hr_max = self.image_norm_params[hr_path]
-                        if hr_max > hr_min:
-                            hr_tensor = (hr_tensor - hr_min) / (hr_max - hr_min + 1e-8)
-                        else:
-                            hr_tensor = torch.zeros_like(hr_tensor)
-                        
-                    if lr_path in self.image_norm_params:
-                        lr_min, lr_max = self.image_norm_params[lr_path]
-                        if lr_max > lr_min:
-                            lr_tensor = (lr_tensor - lr_min) / (lr_max - lr_min + 1e-8)
-                        else:
-                            lr_tensor = torch.zeros_like(lr_tensor)
-            
-            elif self.norm_strategy == 'mixed':
-                # 混合归一化 (结合通道级和图像级归一化)
-                if idx < len(self.patch_source_info):
-                    hr_path = self.patch_source_info[idx][0]
-                    lr_path = self.patch_source_info[idx][1]
-                    
-                    if hr_path in self.image_norm_params and hr_path in self.channel_norm_params:
-                        # HR图像混合归一化
-                        hr_img_min, hr_img_max = self.image_norm_params[hr_path]
-                        
-                        # 获取通道级归一化参数
-                        # 由于patch是单通道的，我们使用通道0的参数
-                        # 或者从patch_source_info中获取对应的通道索引(如果存储了)
-                        channel_idx = 0  # 默认使用通道0
-                        if len(self.patch_source_info[idx]) > 2:
-                            # 如果patch_source_info中存储了通道索引，则使用它
-                            channel_idx = self.patch_source_info[idx][2]
-                            
-                        # 从通道级参数字典中获取min和max
-                        hr_channel_params = self.channel_norm_params[hr_path]
-                        hr_min, hr_max = hr_channel_params[channel_idx]
-                        
-                        # 通道级归一化
-                        hr_normalized_channel = (hr_tensor - hr_min) / (hr_max - hr_min + 1e-8)
-                        
-                        # 图像级归一化
-                        hr_normalized_global = (hr_tensor - hr_img_min) / (hr_img_max - hr_img_min + 1e-8)
-                        
-                        # 混合α=0.85 (更偏向通道级)
-                        alpha = 0.85
-                        hr_tensor = alpha * hr_normalized_channel + (1 - alpha) * hr_normalized_global
-
-                # 添加LR图像混合归一化
-                if lr_path in self.image_norm_params and lr_path in self.channel_norm_params:
-                    # LR图像混合归一化
-                    lr_img_min, lr_img_max = self.image_norm_params[lr_path]
-                    
-                    # 获取LR通道级归一化参数
-                    lr_channel_params = self.channel_norm_params[lr_path]
-                    lr_min, lr_max = lr_channel_params[channel_idx]
-                    
-                    # 通道级归一化
-                    lr_normalized_channel = (lr_tensor - lr_min) / (lr_max - lr_min + 1e-8)
-                    
-                    # 图像级归一化
-                    lr_normalized_global = (lr_tensor - lr_img_min) / (lr_img_max - lr_img_min + 1e-8)
-                    
-                    # 混合归一化，使用相同的alpha值保持一致性
-                    lr_tensor = alpha * lr_normalized_channel + (1 - alpha) * lr_normalized_global
-
-            elif self.norm_strategy == 'batch':
-                # 批次级归一化将在DataLoader的collate_fn中应用
-                # 这里我们只返回未归一化的数据
-                # 注意：我们仍需检查tensor是否包含有效数据，避免NaN
-                if torch.isnan(lr_tensor).any() or torch.isinf(lr_tensor).any():
-                    print(f"警告: 检测到LR tensor中有NaN或Inf值，进行替换")
-                    lr_tensor = torch.nan_to_num(lr_tensor, nan=0.0, posinf=1.0, neginf=0.0)
-                    
-                if torch.isnan(hr_tensor).any() or torch.isinf(hr_tensor).any():
-                    print(f"警告: 检测到HR tensor中有NaN或Inf值，进行替换")
-                    hr_tensor = torch.nan_to_num(hr_tensor, nan=0.0, posinf=1.0, neginf=0.0)
-            
-            elif self.norm_strategy == 'log+absolute':
-                # === log+absolute 归一化 ===
-                # 1. 对所有值做 log(1 + x) 压缩动态范围
-                epsilon = 1e-8
-                lr_tensor = torch.log1p(lr_tensor + epsilon)
-                hr_tensor = torch.log1p(hr_tensor + epsilon)
-
-                # 2. absolute：只处理 NaN/Inf，不做 min-max 缩放
-                if torch.isnan(lr_tensor).any() or torch.isinf(lr_tensor).any():
-                    lr_tensor = torch.nan_to_num(
-                        lr_tensor,
-                        nan=0.0,
-                        posinf=torch.max(lr_tensor[~torch.isinf(lr_tensor)]),
-                        neginf=0.0
-                    )
-                if torch.isnan(hr_tensor).any() or torch.isinf(hr_tensor).any():
-                    hr_tensor = torch.nan_to_num(
-                        hr_tensor,
-                        nan=0.0,
-                        posinf=torch.max(hr_tensor[~torch.isinf(hr_tensor)]),
-                        neginf=0.0
-                    )
-
-                # 3. optional: 全局缩放因子（如果定义为 1.0 可略）
-                if self.global_scale_factor is not None:
-                    lr_tensor = lr_tensor * self.global_scale_factor
-                    hr_tensor = hr_tensor * self.global_scale_factor
-            
-            elif self.norm_strategy == 'log+batch':
-                # 仅应用对数变换，批次级归一化将在DataLoader的collate_fn中进行
-                epsilon = 1e-8  # 防止取对数时出现问题
-                lr_tensor = torch.log1p(lr_tensor + epsilon)  # log(1+x)
-                hr_tensor = torch.log1p(hr_tensor + epsilon)  # log(1+x)
-                
-                # 检查和处理无效值
-                if torch.isnan(lr_tensor).any() or torch.isinf(lr_tensor).any():
-                    lr_tensor = torch.nan_to_num(lr_tensor, nan=0.0, posinf=lr_tensor.max(), neginf=0.0)
-                    
-                if torch.isnan(hr_tensor).any() or torch.isinf(hr_tensor).any():
-                    hr_tensor = torch.nan_to_num(hr_tensor, nan=0.0, posinf=hr_tensor.max(), neginf=0.0)
-            
             else:
-                # 未知归一化策略，回退到独立patch归一化
-                print(f"警告: 未知的归一化策略 '{self.norm_strategy}'，回退到patch归一化")
+                # 回退到独立patch归一化
+                print(f"警告: 索引 {idx} 没有对应的源文件信息，回退到patch归一化。")
                 min_val_lr, max_val_lr = lr_tensor.min(), lr_tensor.max()
                 lr_tensor = (lr_tensor - min_val_lr) / (max_val_lr - min_val_lr + 1e-8) if max_val_lr > min_val_lr else torch.zeros_like(lr_tensor)
                 
                 min_val_hr, max_val_hr = hr_tensor.min(), hr_tensor.max()
                 hr_tensor = (hr_tensor - min_val_hr) / (max_val_hr - min_val_hr + 1e-8) if max_val_hr > min_val_hr else torch.zeros_like(hr_tensor)
+        
+        elif self.norm_strategy == 'absolute':
+            # 绝对强度保留模式
+            if idx < len(self.patch_source_info):
+                src_meta = self.patch_source_info[idx]
+                hr_path = src_meta[0]
+                lr_path = src_meta[1]
+                
+                # 仅处理异常值，保留绝对强度
+                if torch.isnan(lr_tensor).any() or torch.isinf(lr_tensor).any():
+                    lr_tensor = torch.nan_to_num(lr_tensor, nan=0.0, 
+                                                posinf=torch.max(lr_tensor[~torch.isinf(lr_tensor)]), 
+                                                neginf=0.0)
+                if torch.isnan(hr_tensor).any() or torch.isinf(hr_tensor).any():
+                    hr_tensor = torch.nan_to_num(hr_tensor, nan=0.0, 
+                                                posinf=torch.max(hr_tensor[~torch.isinf(hr_tensor)]), 
+                                                neginf=0.0)
+                
+                # 对LR和HR都乘全局缩放因子，确保数值范围一致
+                if self.global_scale_factor is not None:
+                    lr_tensor = lr_tensor * self.global_scale_factor
+                    hr_tensor = hr_tensor * self.global_scale_factor
+        
+        elif self.norm_strategy == 'joint_scale':
+            # 对HR和LR使用相同的归一化参数，保留它们之间的相对比例
+            if idx < len(self.patch_source_info):
+                # 只取元组前两个元素，避免 unpack 错误
+                src_meta = self.patch_source_info[idx]
+                hr_path = src_meta[0]
+                lr_path = src_meta[1]
+                
+                # 计算联合的最大最小值
+                joint_min = min(torch.min(lr_tensor).item(), torch.min(hr_tensor).item())
+                joint_max = max(torch.max(lr_tensor).item(), torch.max(hr_tensor).item())
+                
+                # 应用相同的归一化参数
+                if joint_max > joint_min:
+                    lr_tensor = (lr_tensor - joint_min) / (joint_max - joint_min + 1e-8)
+                    hr_tensor = (hr_tensor - joint_min) / (joint_max - joint_min + 1e-8)
+                else:
+                    lr_tensor = torch.zeros_like(lr_tensor)
+                    hr_tensor = torch.zeros_like(hr_tensor)
+        
+        elif self.norm_strategy == 'channel':
+            # m/z通道级归一化不是很适用，因为我们已经是单通道patch
+            # 这里我们仍然使用图像级归一化，但实际应用中需要根据具体情况调整
+            if idx < len(self.patch_source_info):
+                src_meta = self.patch_source_info[idx]
+                hr_path = src_meta[0]
+                lr_path = src_meta[1]
+                
+                if hr_path in self.image_norm_params:
+                    hr_min, hr_max = self.image_norm_params[hr_path]
+                    if hr_max > hr_min:
+                        hr_tensor = (hr_tensor - hr_min) / (hr_max - hr_min + 1e-8)
+                    else:
+                        hr_tensor = torch.zeros_like(hr_tensor)
+                    
+                if lr_path in self.image_norm_params:
+                    lr_min, lr_max = self.image_norm_params[lr_path]
+                    if lr_max > lr_min:
+                        lr_tensor = (lr_tensor - lr_min) / (lr_max - lr_min + 1e-8)
+                    else:
+                        lr_tensor = torch.zeros_like(lr_tensor)
+        
+        elif self.norm_strategy == 'mixed':
+            # 混合归一化 (结合通道级和图像级归一化)
+            if idx < len(self.patch_source_info):
+                hr_path = self.patch_source_info[idx][0]
+                lr_path = self.patch_source_info[idx][1]
+                
+                if hr_path in self.image_norm_params and hr_path in self.channel_norm_params:
+                    # HR图像混合归一化
+                    hr_img_min, hr_img_max = self.image_norm_params[hr_path]
+                    
+                    # 获取通道级归一化参数
+                    # 由于patch是单通道的，我们使用通道0的参数
+                    # 或者从patch_source_info中获取对应的通道索引(如果存储了)
+                    channel_idx = 0  # 默认使用通道0
+                    if len(self.patch_source_info[idx]) > 2:
+                        # 如果patch_source_info中存储了通道索引，则使用它
+                        channel_idx = self.patch_source_info[idx][2]
+                        
+                    # 从通道级参数字典中获取min和max
+                    hr_channel_params = self.channel_norm_params[hr_path]
+                    hr_min, hr_max = hr_channel_params[channel_idx]
+                    
+                    # 通道级归一化
+                    hr_normalized_channel = (hr_tensor - hr_min) / (hr_max - hr_min + 1e-8)
+                    
+                    # 图像级归一化
+                    hr_normalized_global = (hr_tensor - hr_img_min) / (hr_img_max - hr_img_min + 1e-8)
+                    
+                    # 混合α=0.85 (更偏向通道级)
+                    alpha = 0.85
+                    hr_tensor = alpha * hr_normalized_channel + (1 - alpha) * hr_normalized_global
+
+            # 添加LR图像混合归一化
+            if lr_path in self.image_norm_params and lr_path in self.channel_norm_params:
+                # LR图像混合归一化
+                lr_img_min, lr_img_max = self.image_norm_params[lr_path]
+                
+                # 获取LR通道级归一化参数
+                lr_channel_params = self.channel_norm_params[lr_path]
+                lr_min, lr_max = lr_channel_params[channel_idx]
+                
+                # 通道级归一化
+                lr_normalized_channel = (lr_tensor - lr_min) / (lr_max - lr_min + 1e-8)
+                
+                # 图像级归一化
+                lr_normalized_global = (lr_tensor - lr_img_min) / (lr_img_max - lr_img_min + 1e-8)
+                
+                # 混合归一化，使用相同的alpha值保持一致性
+                lr_tensor = alpha * lr_normalized_channel + (1 - alpha) * lr_normalized_global
+        
+        elif self.norm_strategy == 'batch':
+            # 批次级归一化将在DataLoader的collate_fn中应用
+            # 这里我们只返回未归一化的数据
+            # 注意：我们仍需检查tensor是否包含有效数据，避免NaN
+            if torch.isnan(lr_tensor).any() or torch.isinf(lr_tensor).any():
+                print(f"警告: 检测到LR tensor中有NaN或Inf值，进行替换")
+                lr_tensor = torch.nan_to_num(lr_tensor, nan=0.0, posinf=1.0, neginf=0.0)
+                
+            if torch.isnan(hr_tensor).any() or torch.isinf(hr_tensor).any():
+                print(f"警告: 检测到HR tensor中有NaN或Inf值，进行替换")
+                hr_tensor = torch.nan_to_num(hr_tensor, nan=0.0, posinf=1.0, neginf=0.0)
+        
+        elif self.norm_strategy == 'log+absolute':
+            # === log+absolute 归一化 ===
+            # 1. 对所有值做 log(1 + x) 压缩动态范围
+            epsilon = 1e-8
+            lr_tensor = torch.log1p(lr_tensor + epsilon)
+            hr_tensor = torch.log1p(hr_tensor + epsilon)
+
+            # 2. absolute：只处理 NaN/Inf，不做 min-max 缩放
+            if torch.isnan(lr_tensor).any() or torch.isinf(lr_tensor).any():
+                lr_tensor = torch.nan_to_num(
+                    lr_tensor,
+                    nan=0.0,
+                    posinf=torch.max(lr_tensor[~torch.isinf(lr_tensor)]),
+                    neginf=0.0
+                )
+            if torch.isnan(hr_tensor).any() or torch.isinf(hr_tensor).any():
+                hr_tensor = torch.nan_to_num(
+                    hr_tensor,
+                    nan=0.0,
+                    posinf=torch.max(hr_tensor[~torch.isinf(hr_tensor)]),
+                    neginf=0.0
+                )
+
+            # 3. optional: 全局缩放因子（如果定义为 1.0 可略）
+            if self.global_scale_factor is not None:
+                lr_tensor = lr_tensor * self.global_scale_factor
+                hr_tensor = hr_tensor * self.global_scale_factor
+        
+        elif self.norm_strategy == 'log+batch':
+            # 仅应用对数变换，批次级归一化将在DataLoader的collate_fn中进行
+            epsilon = 1e-8  # 防止取对数时出现问题
+            lr_tensor = torch.log1p(lr_tensor + epsilon)  # log(1+x)
+            hr_tensor = torch.log1p(hr_tensor + epsilon)  # log(1+x)
+            
+            # 检查和处理无效值
+            if torch.isnan(lr_tensor).any() or torch.isinf(lr_tensor).any():
+                lr_tensor = torch.nan_to_num(lr_tensor, nan=0.0, posinf=lr_tensor.max(), neginf=0.0)
+                
+            if torch.isnan(hr_tensor).any() or torch.isinf(hr_tensor).any():
+                hr_tensor = torch.nan_to_num(hr_tensor, nan=0.0, posinf=hr_tensor.max(), neginf=0.0)
+        
+        else:
+            # 未知归一化策略，回退到独立patch归一化
+            print(f"警告: 未知的归一化策略 '{self.norm_strategy}'，回退到patch归一化")
+            min_val_lr, max_val_lr = lr_tensor.min(), lr_tensor.max()
+            lr_tensor = (lr_tensor - min_val_lr) / (max_val_lr - min_val_lr + 1e-8) if max_val_lr > min_val_lr else torch.zeros_like(lr_tensor)
+            
+            min_val_hr, max_val_hr = hr_tensor.min(), hr_tensor.max()
+            hr_tensor = (hr_tensor - min_val_hr) / (max_val_hr - min_val_hr + 1e-8) if max_val_hr > min_val_hr else torch.zeros_like(hr_tensor)
         
         # 返回时附带meta信息，兼容老用法
         meta = None
@@ -895,7 +901,6 @@ def batch_norm_collate(batch):
     返回:
         归一化后的批次数据 (lr_batch, hr_batch, meta_batch)
     """
-    # 支持 batch 为 (lr, hr, meta) 或 (lr, hr)
     lr_tensors, hr_tensors, meta_list = [], [], []
     for b in batch:
         lr_tensors.append(b[0])
@@ -917,6 +922,10 @@ def batch_norm_collate(batch):
     hr_max = hr_batch.max()
     if hr_max > hr_min:
         hr_batch = (hr_batch - hr_min) / (hr_max - hr_min + 1e-8)
+
+    # 清理临时变量
+    import gc
+    gc.collect()
 
     return lr_batch, hr_batch, meta_list  # 始终返回三元组
 
@@ -953,5 +962,9 @@ def log_batch_norm_collate(batch):
     hr_max = hr_batch.max()
     if hr_max > hr_min:
         hr_batch = (hr_batch - hr_min) / (hr_max - hr_min + 1e-8)
+
+    # 清理临时变量
+    import gc
+    gc.collect()
 
     return lr_batch, hr_batch, meta_list  # 始终返回三元组

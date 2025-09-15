@@ -2,8 +2,8 @@ import os
 import torch
 
 # 路径配置
-IMZML_FOLDER = r"D:\metaspace data\test\2倍skip\1-peak picking"  # 原始数据文件夹
-BASE_FOLDER = r"D:\metaspace data\test\2倍skip\1-peak picking"  # 基础文件夹
+IMZML_FOLDER = r"D:\metaspace data\test\4倍skip\1-peak picking"  # 原始数据文件夹
+BASE_FOLDER = r"D:\metaspace data\test\4倍skip\1-peak picking"  # 基础文件夹
 
 # 下采样数据文件夹 - 使用字典便于程序动态选择
 DOWNSAMPLED_FOLDERS = {
@@ -23,7 +23,7 @@ DOWNSAMPLED_FOLDERS = {
 
 # 渐进式训练配置
 PROGRESSIVE_TRAINING = True  # 是否启用渐进式训练
-CURRENT_STAGE = 2  # 当前训练阶段: 2倍/4倍/8倍
+CURRENT_STAGE = 4  # 当前训练阶段: 2倍/4倍/8倍
 PRETRAINED_MODEL_PATH = None  # 预训练模型路径，将在main.py中动态设置
 
 # 数据处理配置
@@ -43,7 +43,7 @@ LR_SUFFIX_TEMPLATE = "_downsampled_{factor}_{method}.imzML"
 LR_SUFFIX = LR_SUFFIX_TEMPLATE.format(factor=DOWNSAMPLE_FACTOR, method=DOWNSAMPLE_METHOD)
 
 # 引用文件路径
-REF_MZ_FILE = r"D:/metaspace data/test/2倍skip/1-peak picking/4.1-get_reference_spectrum/cmz.npy"
+REF_MZ_FILE = r"D:/metaspace data/test/4倍skip/1-peak picking/4.1-get_reference_spectrum/cmz.npy"
 
 # 数据集划分配置
 TRAIN_RATIO = 0.7
@@ -58,9 +58,14 @@ GLOBAL_SCALE_FACTOR = 1  # 全局缩放因子，仅在某些归一化策略下�
 # 训练配置
 BATCH_SIZE = 1
 LEARNING_RATE = 1e-4 
-NUM_EPOCHS = 300
+NUM_EPOCHS = 100
+PATIENCE = 20
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-LOSS_TYPE = 'comprehensive'  # 可选值: 'mse', 'ssim', 'edge', 'frequency', 'comprehensive', 'mae'
+LOSS_TYPE = 'light_comprehensive'  # 可选值: 'mse', 'ssim', 'edge', 'frequency', 'comprehensive', 'mae', 'light_comprehensive'
+
+# 4x超分专用配置
+USE_PROGRESSIVE_MODEL = True  # 是否使用专为4x设计的渐进式UNet
+MODEL_TYPE = 'UNet_4x_Progressive'  # 模型类型
 
 # 结果保存路径 - 根据当前阶段自动生成
 RESULTS_FOLDER = os.path.join(BASE_FOLDER, f"results_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}")
@@ -104,6 +109,7 @@ def get_current_stage_suffix():
 def print_config():
     print(f"\n===== 训练配置 =====")
     print(f"训练阶段: {CURRENT_STAGE}倍超分辨率")
+    print(f"模型类型: {MODEL_TYPE if USE_PROGRESSIVE_MODEL else 'UNet'}")
     print(f"下采样方法: {DOWNSAMPLE_METHOD}")
     print(f"数据文件夹: {get_current_data_folder()}")
     print(f"LR文件后缀: {LR_SUFFIX}")
@@ -113,14 +119,20 @@ def print_config():
     print(f"数据集划分: 训练集={TRAIN_RATIO*100:.0f}%, 验证集={VAL_RATIO*100:.0f}%, 测试集={(1-TRAIN_RATIO-VAL_RATIO)*100:.0f}%")
     print(f"归一化策略: {NORM_STRATEGY}" + (f", 全局缩放因子: {GLOBAL_SCALE_FACTOR}" if GLOBAL_SCALE_FACTOR is not None else ""))
     print(f"批次大小: {BATCH_SIZE}, 学习率: {LEARNING_RATE}")
-    if PROGRESSIVE_TRAINING and PRETRAINED_MODEL_PATH:
+    
+    if USE_PROGRESSIVE_MODEL:
+        print(f"使用渐进式4x模型: 是")
+        print(f"  └─ 模型架构: UNet主体(1x→2x) + 渐进式上采样(2x→4x)")
+        print(f"  └─ 特殊优化: 无Dropout, PixelShuffle, 残差融合")
+    elif PROGRESSIVE_TRAINING and PRETRAINED_MODEL_PATH:
         prev_stage = CURRENT_STAGE // 2
         print(f"渐进式训练: 是")
         print(f"  └─ 预训练模型: {PRETRAINED_MODEL_PATH}")
         print(f"  └─ 训练路径: {prev_stage}倍 → {CURRENT_STAGE}倍")
-        print(f"  └─ PixelShuffle通道: {prev_stage**2} → {CURRENT_STAGE**2} (预期不匹配)")
     else:
-        print(f"渐进式训练: {'是' if PROGRESSIVE_TRAINING else '否'}")
+        print(f"渐进式训练: 否 (从头开始训练)")
+    
+    print(f"损失函数: {LOSS_TYPE}")
     print(f"结果保存文件夹: {RESULTS_FOLDER}")
     print("=====================\n")
 

@@ -15,19 +15,22 @@ from datetime import datetime
 from config import *
 from data_utils.imzml_processing import pair_files
 from data_utils.dataset import MSIPatchDatasetOverlapping, batch_norm_collate, log_batch_norm_collate
-from models.unet import UNet
+from models.unet import UNet, UNet_4x_Progressive
 from losses import compute_loss
 from training import train_model, plot_loss_curves
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 from torch import nn, optim
 
+# 添加混合精度训练支持，更新导入路径
+from torch.amp import autocast, GradScaler
+
 def parse_args():
     """解析命令行参数"""
     parser = argparse.ArgumentParser(description="渐进式超分辨率重建训练")
-    parser.add_argument('--stage', type=int, choices=[2, 4, 8], default=2,
+    parser.add_argument('--stage', type=int, choices=[2, 4, 8], default=CURRENT_STAGE,
                         help='训练阶段 (2倍, 4倍 或 8倍)')
-    parser.add_argument('--method', type=str, choices=['average', 'skip'], default='skip',
+    parser.add_argument('--method', type=str, choices=['average', 'skip'], default=DOWNSAMPLE_METHOD,
                         help='下采样方法 (average 或 skip)')
     parser.add_argument('--progressive', action='store_true', 
                         help='启用渐进式训练 (加载上一阶段模型)')
@@ -40,13 +43,30 @@ def parse_args():
     parser.add_argument('--lr', type=float, default=None,
                         help='学习率 (如不指定则使用配置文件中的默认值)')
     parser.add_argument('--norm_strategy', type=str, default=None,
-                        choices=['absolute', 'patch', 'image', 'channel', 'joint_scale', 'batch', 'mixed', 'log+batch', 'log+absolute', 'patch_zscore', 'patch_minmax', 'standardize'],
+                        choices=['absolute', 'patch', 'image', 'channel', 'joint_scale', 'batch', 'mixed', 'log+batch', 'log+absolute', 'patch_zsc'
+                        'ore', 'patch_minmax', 'standardize'],
                         help='归一化策略')
     # 新增掩码相关参数
     parser.add_argument('--use_mask', type=bool, default=False,
                         help='是否使用掩码只计算有信号区域的损失')
     parser.add_argument('--mask_threshold', type=float, default=0.01,
                         help='判定为有信号的阈值')
+    
+    # 新增加速训练相关参数
+    parser.add_argument('--loss_type', type=str, default=None, 
+                        choices=['mse', 'mae', 'comprehensive', 'light_comprehensive', 'ssim', 'edge', 'frequency'],
+                        help='损失函数类型 (light_comprehensive为不包含感知损失的轻量版)')
+    parser.add_argument('--no_perceptual', action='store_true',
+                        help='禁用感知损失以加速训练')
+    parser.add_argument('--light_perceptual', action='store_true',
+                        help='使用轻量级感知损失 (仅使用VGG浅层特征)')
+    parser.add_argument('--amp', action='store_true',
+                        help='使用自动混合精度(AMP)训练以提升速度')
+    
+    # 新增调试模式参数
+    parser.add_argument('--debug', action='store_true',
+                        help='启用调试模式，输出更多训练信息')
+    
     return parser.parse_args()
 
 def save_training_parameters(save_path=None):
@@ -238,12 +258,27 @@ def load_model_with_mismatch_handler(model, pretrained_path, device):
     
     return model, len(filtered_weights), len(mismatched_layers)
 
+def create_model():
+    """根据配置创建合适的模型"""
+    if USE_PROGRESSIVE_MODEL and MODEL_TYPE == 'UNet_4x_Progressive':
+        print("创建UNet_4x_Progressive模型用于4x超分辨率")
+        model = UNet_4x_Progressive(n_channels_in=1, n_channels_out=1)
+    else:
+        print("创建标准UNet模型")
+        model = UNet(n_channels_in=1, n_channels_out=1, upscale_factor=4)
+    
+    return model
+
 if __name__ == '__main__':
     # 解析命令行参数
     args = parse_args()
     
-    # 更新全局配置
-    update_stage_config(args.stage, args.method)
+    # 更新全局配置 - 只有当命令行参数不是默认值时才更新
+    if args.stage != CURRENT_STAGE or args.method != DOWNSAMPLE_METHOD:
+        update_stage_config(args.stage, args.method)
+    else:
+        # 确保使用config.py中的设置
+        print(f"使用配置文件中的设置: {CURRENT_STAGE}倍, {DOWNSAMPLE_METHOD}")
     
     # 设置渐进式训练标志
     PROGRESSIVE_TRAINING = args.progressive
@@ -270,6 +305,30 @@ if __name__ == '__main__':
     MASK_THRESHOLD = args.mask_threshold
     print(f"掩码设置 - 使用掩码: {USE_MASK}, 阈值: {MASK_THRESHOLD}")
     
+    # 新增损失函数配置处理
+    if args.loss_type is not None:
+        LOSS_TYPE = args.loss_type
+        print(f"使用命令行指定的损失函数: {LOSS_TYPE}")
+    
+    # 感知损失配置
+    NO_PERCEPTUAL = args.no_perceptual
+    LIGHT_PERCEPTUAL = args.light_perceptual
+    if NO_PERCEPTUAL:
+        print("已禁用感知损失，训练速度将提升")
+    if LIGHT_PERCEPTUAL and not NO_PERCEPTUAL:
+        print("使用轻量级感知损失，减少计算量")
+    
+    # 是否使用混合精度训练
+    USE_AMP = args.amp
+    if USE_AMP:
+        print("启用自动混合精度训练(AMP)，可提高训练速度")
+        if torch.cuda.is_available():
+            # 更新GradScaler创建方式
+            scaler = GradScaler(device='cuda')
+        else:
+            print("警告: CUDA不可用，无法使用AMP，已自动禁用")
+            USE_AMP = False
+
     # 如果启用渐进式训练，确定预训练模型路径
     if PROGRESSIVE_TRAINING:
         if args.model_path:
@@ -619,7 +678,7 @@ if __name__ == '__main__':
         # ========== end patch pair save per file ==========
 
         # 创建DataLoader
-        num_workers = 0
+        num_workers = 4
         # 根据归一化策略决定是否使用自定义的collate_fn
         if norm_strategy == 'batch':
             collate_fn = batch_norm_collate
@@ -629,21 +688,22 @@ if __name__ == '__main__':
             collate_fn = None  # 使用默认的collate_fn
         
         train_dataloader = DataLoader(
-            train_dataset, batch_size=BATCH_SIZE, shuffle=True, 
-            num_workers=num_workers, pin_memory=True if DEVICE=='cuda' else False,
-            collate_fn=collate_fn
+            train_dataset, batch_size=BATCH_SIZE, shuffle=True,
+            num_workers=num_workers, pin_memory=True if DEVICE == 'cuda' else False,
+            collate_fn=collate_fn,
+            prefetch_factor=2  # 限制每个 worker 预取数据量，默认 2
         )
-        
         val_dataloader = DataLoader(
-            val_dataset, batch_size=BATCH_SIZE, shuffle=False, 
-            num_workers=num_workers, pin_memory=True if DEVICE=='cuda' else False,
-            collate_fn=collate_fn
+            val_dataset, batch_size=BATCH_SIZE, shuffle=False,
+            num_workers=num_workers, pin_memory=True if DEVICE == 'cuda' else False,
+            collate_fn=collate_fn,
+            prefetch_factor=2
         )
-        
         test_dataloader = DataLoader(
-            test_dataset, batch_size=BATCH_SIZE, shuffle=False, 
-            num_workers=num_workers, pin_memory=True if DEVICE=='cuda' else False,
-            collate_fn=collate_fn
+            test_dataset, batch_size=BATCH_SIZE, shuffle=False,
+            num_workers=num_workers, pin_memory=True if DEVICE == 'cuda' else False,
+            collate_fn=collate_fn,
+            prefetch_factor=2
         )
     
         print(f"创建了数据加载器:")
@@ -739,20 +799,14 @@ if __name__ == '__main__':
         exit(1)
 
     # --- 初始化模型 ---
-    model = UNet(
-        n_channels_in=1,
-        n_channels_out=1,
-        bilinear=True,
-        dropout_p=0.3,
-        norm_strategy=NORM_STRATEGY,
-        upscale_factor=CURRENT_STAGE  # 关键：传递当前超分辨率因子
-    ).to(DEVICE)
+    model = create_model()
+    model.to(DEVICE)
     
-    # 检查模型参数量
-    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"初始化UNet模型，超分辨率因子: x{CURRENT_STAGE}")
-    print(f"模型实际SR因子: {model.upscale_factor}")  # 新增：打印模型实际使用的SR因子
-    print(f"模型参数量: {num_params:,}")
+    # 打印模型信息
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"模型总参数量: {total_params:,}")
+    print(f"可训练参数量: {trainable_params:,}")
 
     # --- 如果是渐进式训练，加载预训练模型 ---
     if PROGRESSIVE_TRAINING and PRETRAINED_MODEL_PATH:
@@ -773,6 +827,7 @@ if __name__ == '__main__':
 
     # --- 训练模型 ---
     try:
+        # 将混合精度训练参数传递给train_model
         train_losses, val_losses, test_losses = train_model(
             model,
             train_dataloader,
@@ -785,7 +840,12 @@ if __name__ == '__main__':
             norm_strategy=norm_strategy,  # 这里确保传递归一化策略
             global_scale_factor=full_dataset.global_scale_factor,  # 这里确保传递全局缩放因子
             use_mask=USE_MASK,  # 添加掩码参数
-            mask_threshold=MASK_THRESHOLD  # 添加掩码阈值参数
+            mask_threshold=MASK_THRESHOLD,  # 添加掩码阈值参数
+            no_perceptual=NO_PERCEPTUAL,  # 是否禁用感知损失
+            light_perceptual=LIGHT_PERCEPTUAL,  # 是否使用轻量级感知损失
+            use_amp=USE_AMP,  # 是否使用混合精度训练
+            scaler=scaler if USE_AMP else None,  # 梯度缩放器
+            debug=args.debug  # 添加调试模式参数
         )
     except Exception as e:
         print(f"\n训练过程中发生错误: {e}")
@@ -957,28 +1017,8 @@ if __name__ == '__main__':
         matplotlib.rcParams['axes.unicode_minus'] = False
     except Exception as e:
         print(f"设置matplotlib中文字体失败: {e}")
-    def visualize_lr_hr_pairs(dataset, patch_source_info, reference_mzs, num_pairs=5):
-        print("\n=== 随机可视化LR/HR patch对，检查一一对应关系 ===")
-        for i in range(num_pairs):
-            sample = dataset[i]
-            lr = sample['lr'].squeeze().cpu().numpy()
-            hr = sample['hr'].squeeze().cpu().numpy()
-            meta = sample['meta'] if 'meta' in sample else None
-            plt.figure(figsize=(10, 5))
-            plt.subplot(1, 2, 1)
-            plt.imshow(lr, cmap='gray')
-            plt.title(f"LR Patch {i}")
-            plt.subplot(1, 2, 2)
-            plt.imshow(hr, cmap='gray')
-            plt.title(f"HR Patch {i}")
-            plt.suptitle(f"Meta: {meta}")
-            plt.show()
-            # 打印均值/方差，辅助检查归一化
-            print(f"LR mean: {lr.mean():.4f}, std: {lr.std():.4f} | HR mean: {hr.mean():.4f}, std: {hr.std():.4f}")
-            if meta and isinstance(meta, (tuple, list)) and len(meta) > 2:
-                mz_idx = meta[2]
-                mz_val = reference_mzs[mz_idx] if isinstance(mz_idx, int) and mz_idx < len(reference_mzs) else "unknown"
-                print(f"HR file: {os.path.basename(meta[0])}, LR file: {os.path.basename(meta[1])}, m/z idx: {mz_idx}, m/z: {mz_val}")
 
-    # 可视化训练集前5对patch
-    # visualize_lr_hr_pairs(train_dataset, full_dataset.patch_source_info, reference_mzs, num_pairs=5)
+    # 如果启用调试模式，降低学习率以提高稳定性
+    if args.debug:
+        LEARNING_RATE = min(LEARNING_RATE, 1e-5)  # 调试模式下使用更低的学习率
+        print(f"调试模式: 调整学习率为 {LEARNING_RATE}")

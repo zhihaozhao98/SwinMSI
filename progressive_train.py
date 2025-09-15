@@ -27,6 +27,11 @@ def main():
     """主函数，执行渐进式训练流程"""
     args = parse_args()
     
+    # 切换到项目目录
+    project_dir = r"G:\python\GitHub\models\ZZh-CSU-MSI-Super-Resolution-Reconstruction"
+    os.chdir(project_dir)
+    print(f"切换到项目目录: {project_dir}")
+    
     # 解析需要训练的阶段
     try:
         stages = [int(s) for s in args.stages.split(',')]
