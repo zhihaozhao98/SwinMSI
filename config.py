@@ -58,7 +58,7 @@ GLOBAL_SCALE_FACTOR = 1  # 全局缩放因子，仅在某些归一化策略下�
 # 训练配置
 BATCH_SIZE = 1
 LEARNING_RATE = 1e-4 
-NUM_EPOCHS = 100
+NUM_EPOCHS = 200
 PATIENCE = 20
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 LOSS_TYPE = 'light_comprehensive'  # 可选值: 'mse', 'ssim', 'edge', 'frequency', 'comprehensive', 'mae', 'light_comprehensive'

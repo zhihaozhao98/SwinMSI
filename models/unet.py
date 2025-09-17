@@ -106,6 +106,7 @@ class UNet(nn.Module):
             self.residual_upsample = nn.Sequential(nn.Conv2d(n_channels_in, n_channels_out, kernel_size=1), nn.LeakyReLU(0.01, inplace=True))
         self.res_gamma = nn.Parameter(torch.tensor(0.1))
         self._initialize_weights()
+        
     def _initialize_weights(self):
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
@@ -114,6 +115,7 @@ class UNet(nn.Module):
             elif isinstance(m, (nn.GroupNorm, nn.InstanceNorm2d)):
                 if hasattr(m, 'weight') and m.weight is not None: init.constant_(m.weight, 1.0)
                 if hasattr(m, 'bias') and m.bias is not None: init.constant_(m.bias, 0.0)
+
     def forward(self, x):
         input_x = x
         # 输入按16倍数右下pad（4次下采样）
@@ -133,6 +135,7 @@ class UNet(nn.Module):
             residual = F.interpolate(residual, size=output.shape[2:], mode='bilinear', align_corners=False)
         res_gamma_clamped = torch.clamp(self.res_gamma, 0.0, 0.2)
         return output + res_gamma_clamped * residual
+    
     def update_sr_factor(self, new_factor):
         if new_factor != self.upscale_factor:
             print(f"更新UNet超分辨率因子: {self.upscale_factor} -> {new_factor}")

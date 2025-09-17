@@ -1,5 +1,10 @@
-# 修改导入语句，从第10行左右开始
+# 添加环境变量设置，解决OpenMP错误
 import os
+os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
+# 额外设置以确保兼容性
+os.environ['OMP_NUM_THREADS'] = '1'  # 限制OpenMP线程数
+os.environ['MKL_THREADING_LAYER'] = 'SEQUENTIAL'  # 使用顺序线程层
+
 import argparse
 import numpy as np
 import torch
@@ -18,9 +23,8 @@ from config import DOWNSAMPLE_FACTOR, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, PATCH_
 import scipy.ndimage as ndi
 from skimage.exposure import match_histograms
 from skimage.filters import unsharp_mask  # 添加正确的unsharp_mask导入
-
-# 添加环境变量设置，解决OpenMP错误
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+from skimage.restoration import denoise_nl_means, estimate_sigma
+import matplotlib.pyplot as plt  # 新增导入，用于绘制小提琴图
 
 # --- 配置参数 ---
 # DOWNSAMPLE_FACTOR = 2
@@ -39,6 +43,7 @@ def calculate_expected_patches(h, w, patch_size, step, with_padding=False):
     total = max(0, rows * cols)
     return total, rows, cols
 
+# --- 其他函数和主程序 ---
 def parse_args():
     parser = argparse.ArgumentParser(description='应用训练好的U-Net模型进行超分辨率处理')
     parser.add_argument('--input', type=str, required=False, help='输入低分辨率imzML文件路径')
@@ -427,95 +432,136 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
         if np.max(channel_image) > 1e-6:
             h_img, w_img = channel_image.shape
             
-            # 转为张量 (1,1,H,W)
-            input_tensor = torch.from_numpy(channel_image.astype(np.float32)).unsqueeze(0).unsqueeze(0)
+            # --- 混合推理策略：根据信号强度选择处理方法 ---
+            # 修正阈值：基于95%分位点设定一个更合理的值
+            # 之前的数据95%分位点约为9258，我们可以设置一个略低于此的值
+            # 或者一个绝对值，比如1000，确保只有真正稀疏的通道被插值
+            SIGNAL_THRESHOLD = 1000.0  # <--- 修正点1: 大幅降低阈值
             
-            min_val, max_val = torch.min(input_tensor), torch.max(input_tensor)
-            mean_val = torch.mean(input_tensor)
-            std_val = torch.std(input_tensor).clamp_min(1e-8)
+            print(f"使用混合推理策略，信号阈值: {SIGNAL_THRESHOLD}")
+            print("高信号通道使用神经网络+去噪，低信号通道使用双三次插值")
 
-            # 根据不同的归一化策略进行处理
-            if norm_strategy == 'standardize':
-                # 标准化归一化
-                input_tensor = (input_tensor - mean_val) / std_val
-            elif norm_strategy == 'patch':
-                # 基于patch的归一化
-                if max_val > min_val:
-                    input_tensor = (input_tensor - min_val) / (max_val - min_val + 1e-8)
-                else:
-                    input_tensor = torch.zeros_like(input_tensor)
-            elif norm_strategy == 'patch_zscore':
-                # 基于patch的Z-score归一化
-                input_tensor = (input_tensor - mean_val) / std_val
-            elif norm_strategy == 'patch_minmax':
-                # 基于patch的min-max归一化
-                if max_val > min_val:
-                    input_tensor = (input_tensor - min_val) / (max_val - min_val + 1e-8)
-                else:
-                    input_tensor = torch.zeros_like(input_tensor)
-            elif norm_strategy == 'absolute':
-                # 绝对强度模式
-                if torch.isnan(input_tensor).any() or torch.isinf(input_tensor).any():
-                    input_tensor = torch.nan_to_num(input_tensor, nan=0.0, posinf=input_tensor.max(), neginf=0.0)
-                if global_scale_factor is not None:
-                    input_tensor = input_tensor * global_scale_factor
-            elif norm_strategy == 'joint_scale':
-                # 联合缩放
-                if max_val > min_val:
-                    input_tensor = (input_tensor - min_val) / (max_val - min_val + 1e-8)
-                else:
-                    input_tensor = torch.zeros_like(input_tensor)
-            elif norm_strategy == 'log+absolute':
-                # 对数+绝对强度
-                input_tensor = torch.log1p(input_tensor + 1e-8)
-                if torch.isnan(input_tensor).any() or torch.isinf(input_tensor).any():
-                    input_tensor = torch.nan_to_num(input_tensor, nan=0.0, posinf=input_tensor.max(), neginf=0.0)
-                if global_scale_factor is not None:
-                    input_tensor = input_tensor * global_scale_factor
-            elif norm_strategy == 'log+batch':
-                # 对数+批次归一化
-                input_tensor = torch.log1p(input_tensor + 1e-8)
-                log_min_val, log_max_val = torch.min(input_tensor), torch.max(input_tensor)
-                if log_max_val > log_min_val:
-                    input_tensor = (input_tensor - log_min_val) / (log_max_val - log_min_val + 1e-8)
-                else:
-                    input_tensor = torch.zeros_like(input_tensor)
+            # 获取当前通道的最大强度
+            current_max_val = np.max(channel_image)
             
-            # 推理：直接输入整张 pad 后的图像
-            with torch.no_grad():
-                input_tensor = input_tensor.to(device)
-                output = model(input_tensor)
-                sr_image = output.cpu().numpy().squeeze()
-            
-            # 反归一化 - 根据不同的归一化策略进行处理
-            if norm_strategy == 'standardize':
-                sr_image = sr_image * std_val.item() + mean_val.item()
-            elif norm_strategy in ['patch', 'patch_zscore', 'patch_minmax', 'joint_scale']:
-                if max_val > min_val:
-                    sr_image = sr_image * (max_val.item() - min_val.item()) + min_val.item()
-            elif norm_strategy == 'absolute':
-                if global_scale_factor is not None and global_scale_factor != 1.0:
-                    sr_image = sr_image / global_scale_factor
-            elif norm_strategy == 'log+absolute':
-                if global_scale_factor is not None and global_scale_factor != 1.0:
-                    sr_image = sr_image / global_scale_factor
-                sr_image = np.expm1(sr_image)
-                sr_image = np.clip(sr_image, 0, 1e8)
-                sr_image = np.nan_to_num(sr_image, nan=0.0, posinf=1e8, neginf=0.0)
-            elif norm_strategy == 'log+batch':
-                if log_max_val > log_min_val:
-                    sr_image = sr_image * (log_max_val.item() - log_min_val.item()) + log_min_val.item()
-                sr_image = np.expm1(sr_image)
-                sr_image = np.clip(sr_image, 0, 1e8)
-                sr_image = np.nan_to_num(sr_image, nan=0.0, posinf=1e8, neginf=0.0)
+            # --- 根据信号强度选择处理策略 ---
+            if current_max_val > SIGNAL_THRESHOLD:
+                # --- 策略A：高信号通道，使用神经网络 ---
+                # print(f"通道 {channel_idx}: 高信号 ({current_max_val:.1f}) -> 使用神经网络")
+                
+                # 转为张量 (1,1,H,W)
+                input_tensor = torch.from_numpy(channel_image.astype(np.float32)).unsqueeze(0).unsqueeze(0)
+                
+                min_val, max_val = torch.min(input_tensor), torch.max(input_tensor)
+                mean_val = torch.mean(input_tensor)
+                std_val = torch.std(input_tensor).clamp_min(1e-8)
+
+                # 根据不同的归一化策略进行处理
+                if norm_strategy == 'standardize':
+                    # 标准化归一化
+                    input_tensor = (input_tensor - mean_val) / std_val
+                elif norm_strategy == 'patch':
+                    # 基于patch的归一化
+                    if max_val > min_val:
+                        input_tensor = (input_tensor - min_val) / (max_val - min_val + 1e-8)
+                    else:
+                        input_tensor = torch.zeros_like(input_tensor)
+                elif norm_strategy == 'patch_zscore':
+                    # 基于patch的Z-score归一化
+                    input_tensor = (input_tensor - mean_val) / std_val
+                elif norm_strategy == 'patch_minmax':
+                    # 基于patch的min-max归一化
+                    if max_val > min_val:
+                        input_tensor = (input_tensor - min_val) / (max_val - min_val + 1e-8)
+                    else:
+                        input_tensor = torch.zeros_like(input_tensor)
+                elif norm_strategy == 'absolute':
+                    # 绝对强度模式
+                    if torch.isnan(input_tensor).any() or torch.isinf(input_tensor).any():
+                        input_tensor = torch.nan_to_num(input_tensor, nan=0.0, posinf=input_tensor.max(), neginf=0.0)
+                    if global_scale_factor is not None:
+                        input_tensor = input_tensor * global_scale_factor
+                elif norm_strategy == 'joint_scale':
+                    # 联合缩放
+                    if max_val > min_val:
+                        input_tensor = (input_tensor - min_val) / (max_val - min_val + 1e-8)
+                    else:
+                        input_tensor = torch.zeros_like(input_tensor)
+                elif norm_strategy == 'log+absolute':
+                    # 对数+绝对强度
+                    input_tensor = torch.log1p(input_tensor + 1e-8)
+                    if torch.isnan(input_tensor).any() or torch.isinf(input_tensor).any():
+                        input_tensor = torch.nan_to_num(input_tensor, nan=0.0, posinf=input_tensor.max(), neginf=0.0)
+                    if global_scale_factor is not None:
+                        input_tensor = input_tensor * global_scale_factor
+                elif norm_strategy == 'log+batch':
+                    # 对数+批次归一化
+                    input_tensor = torch.log1p(input_tensor + 1e-8)
+                    log_min_val, log_max_val = torch.min(input_tensor), torch.max(input_tensor)
+                    if log_max_val > log_min_val:
+                        input_tensor = (input_tensor - log_min_val) / (log_max_val - log_min_val + 1e-8)
+                    else:
+                        input_tensor = torch.zeros_like(input_tensor)
+                
+                # 推理：直接输入整张 pad 后的图像
+                with torch.no_grad():
+                    input_tensor = input_tensor.to(device)
+                    output = model(input_tensor)
+                    sr_image = output.cpu().numpy().squeeze()
+                
+                # --- 反归一化 --- (集中所有策略的反归一化逻辑)
+                if norm_strategy == 'standardize':
+                    sr_image = sr_image * std_val.item() + mean_val.item()
+                elif norm_strategy in ['patch', 'patch_zscore', 'patch_minmax', 'joint_scale']:
+                    if max_val > min_val:
+                        sr_image = sr_image * (max_val.item() - min_val.item()) + min_val.item()
+                elif norm_strategy == 'absolute':
+                    if global_scale_factor is not None and global_scale_factor != 1.0:
+                        sr_image = sr_image / global_scale_factor
+                elif norm_strategy == 'log+absolute':
+                    if global_scale_factor is not None and global_scale_factor != 1.0:
+                        sr_image = sr_image / global_scale_factor
+                    sr_image = np.expm1(sr_image)
+                    sr_image = np.clip(sr_image, 0, 1e8)
+                    sr_image = np.nan_to_num(sr_image, nan=0.0, posinf=1e8, neginf=0.0)
+                elif norm_strategy == 'log+batch':
+                    if log_max_val > log_min_val:
+                        sr_image = sr_image * (log_max_val.item() - log_min_val.item()) + log_min_val.item()
+                    sr_image = np.expm1(sr_image)
+                    sr_image = np.clip(sr_image, 0, 1e8)
+                    sr_image = np.nan_to_num(sr_image, nan=0.0, posinf=1e8, neginf=0.0)
+                
+                sr_image = np.maximum(sr_image, 0)
+                
+                # <--- 修正点2: 去噪步骤只在策略A内部执行
+                if np.any(sr_image):
+                    sigma_est = np.mean(estimate_sigma(sr_image, channel_axis=None))
+                    sr_image = denoise_nl_means(
+                        sr_image.astype(np.float32), 
+                        h=1.0 * sigma_est,
+                        fast_mode=True, patch_size=5, patch_distance=6
+                    )
+                
+            else:
+                # --- 策略B：低信号通道，使用双三次插值 ---
+                # print(f"通道 {channel_idx}: 低信号 ({current_max_val:.1f}) -> 使用双三次插值")
+                
+                # 计算目标HR尺寸
+                target_shape = (h_img * downsample_factor, w_img * downsample_factor)
+                
+                # 使用双三次插值
+                sr_image = resize(
+                    channel_image, 
+                    target_shape, 
+                    order=3,  # order=3 表示 bicubic
+                    preserve_range=True,  # 保持原始强度范围
+                    anti_aliasing=True
+                )
             
             sr_image = np.maximum(sr_image, 0)
-            
-            # 直接赋值到 hr_cube
             hr_cube[:, :, channel_idx] = sr_image
             
             # 清理内存
-            del input_tensor, output, sr_image
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             gc.collect()
@@ -821,6 +867,72 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None):
         'valid_channels': valid_channels,
         'total_channels': c
     }
+
+def plot_channel_metrics(channel_metrics, output_path):
+    """
+    绘制每个通道的评估指标小提琴图，并保存为PNG文件。
+    
+    Args:
+        channel_metrics: 包含每个通道指标的列表
+        output_path: 输出文件路径，用于生成图表文件名
+    """
+    import numpy as np
+    
+    # 提取指标数据
+    psnr_values = [m['psnr'] for m in channel_metrics if m['psnr'] > 0]
+    ssim_values = [m['ssim'] for m in channel_metrics if m['ssim'] is not None and m['ssim'] > 0]
+    mae_values = [m['mae'] for m in channel_metrics if m['mae'] < float('inf')]
+    mse_values = [m['mse'] for m in channel_metrics if m['mse'] < float('inf')]
+    
+    # 检查是否有有效数据
+    if not psnr_values and not ssim_values and not mae_values and not mse_values:
+        print("没有有效的通道指标数据，无法绘制图表。")
+        return
+    
+    # 创建子图
+    fig, axes = plt.subplots(2, 2, figsize=(12, 10))
+    fig.suptitle('Channel Metrics Distribution', fontsize=16)
+    
+    # PSNR小提琴图
+    if psnr_values:
+        axes[0, 0].violinplot(psnr_values, showmeans=True, showmedians=True)
+        axes[0, 0].set_title('PSNR (dB)')
+        axes[0, 0].set_ylabel('PSNR')
+        axes[0, 0].grid(True, alpha=0.3)
+    
+    # SSIM小提琴图
+    if ssim_values:
+        axes[0, 1].violinplot(ssim_values, showmeans=True, showmedians=True)
+        axes[0, 1].set_title('SSIM')
+        axes[0, 1].set_ylabel('SSIM')
+        axes[0, 1].grid(True, alpha=0.3)
+    
+    # MAE小提琴图
+    if mae_values:
+        axes[1, 0].violinplot(mae_values, showmeans=True, showmedians=True)
+        axes[1, 0].set_title('MAE')
+        axes[1, 0].set_ylabel('MAE')
+        axes[1, 0].grid(True, alpha=0.3)
+    
+    # MSE小提琴图
+    if mse_values:
+        axes[1, 1].violinplot(mse_values, showmeans=True, showmedians=True)
+        axes[1, 1].set_title('MSE')
+        axes[1, 1].set_ylabel('MSE')
+        axes[1, 1].grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    
+    # 保存图表
+    plot_path = output_path.replace('.imzML', '_channel_metrics.png')
+    plt.savefig(plot_path, dpi=300, bbox_inches='tight')
+    plt.close()
+    
+    print(f"通道指标小提琴图已保存到: {plot_path}")
+    print(f"  - PSNR通道数: {len(psnr_values)}")
+    print(f"  - SSIM通道数: {len(ssim_values)}")
+    print(f"  - MAE通道数: {len(mae_values)}")
+    print(f"  - MSE通道数: {len(mse_values)}")
 
 def main():
     try:
@@ -1186,6 +1298,16 @@ def main():
                         f.write(f"有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}\n")
                     
                     print(f"评估结果已保存到: {eval_output_path}")
+                    
+                    # 添加绘制图表的选项
+                    plot_option = messagebox.askyesno("绘制图表", 
+                                                    "是否要绘制各通道的评估指标小提琴图？\n\n这将生成一个PNG文件，显示每个通道的PSNR、SSIM、MAE和MSE分布。")
+                    
+                    if plot_option:
+                        print("正在生成通道指标小提琴图...")
+                        plot_channel_metrics(eval_results['channel_metrics'], args.output)
+                        print("图表生成完成。")
+
 
     except SystemExit as e:
         # 检查是否是用户主动退出（如在文件选择中取消）

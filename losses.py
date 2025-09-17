@@ -255,12 +255,6 @@ def histogram_loss(pred, target, bins=256):
     target_hist = target_hist / (target_hist.sum() + 1e-8)
     return F.mse_loss(pred_hist, target_hist)
 
-def total_variation_loss(img, weight=1.0):
-    """Computes the Total Variation Loss."""
-    tv_h = torch.pow(img[:, :, 1:, :] - img[:, :, :-1, :], 2).sum()
-    tv_w = torch.pow(img[:, :, :, 1:] - img[:, :, :, :-1], 2).sum()
-    return weight * (tv_h + tv_w)
-
 def compute_loss(pred, target, loss_type='mse', use_mask=False, mask_threshold=0.01, no_perceptual=False, light_perceptual=False):
     """
     综合损失函数，支持仅对有信号区域计算损失
@@ -302,10 +296,9 @@ def compute_loss(pred, target, loss_type='mse', use_mask=False, mask_threshold=0
         ssim_loss = pytorch_ssim_loss(pred, target)
         edge_loss = edge_aware_loss(pred, target, edge_weight=5.0)
         freq_loss = frequency_loss(pred, target)
-        tv_loss = total_variation_loss(pred)
         
         # 组合损失
-        loss = 0.4 * mae + 0.2 * mse_loss + 0.3 * ssim_loss + 0.05 * edge_loss + 0.05 * freq_loss + 1e-5 * tv_loss
+        loss = 0.6 * mae + 0.0 * mse_loss + 0.4 * ssim_loss + 0.0 * edge_loss + 0.0 * freq_loss
         
         return loss
         
