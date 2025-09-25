@@ -75,10 +75,11 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
         batch_size = sample_batch[0].shape[0]
     
     print(f"检测到batch size: {batch_size}")
-    if batch_size == 1:
+    uses_groupnorm = any(isinstance(m, torch.nn.GroupNorm) for m in model.modules())
+    if batch_size == 1 and uses_groupnorm:
         print("✓ 当前使用batch_size=1，模型已配置GroupNorm以确保训练稳定性")
         print("✓ GroupNorm在小batch场景下比BatchNorm更稳定")
-    elif batch_size < 4:
+    elif batch_size < 4 and uses_groupnorm:
         print(f"✓ 当前使用小batch size ({batch_size})，GroupNorm配置适合此场景")
     
     # 如果启用AMP但未提供scaler，创建一个

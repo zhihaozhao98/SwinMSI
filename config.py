@@ -52,16 +52,23 @@ RANDOM_SEED = 42
 MZ_TOLERANCE = 0.05  # 全局容差值
 
 # 数据归一化配置
-NORM_STRATEGY = 'patch'  # 可选: 'absolute', 'patch', 'image', 'channel', 'joint_scale', 'batch', 'mixed', 'log+batch', 'log+absolute', 'patch_zscore', 'patch_minmax', 'standardize'
-GLOBAL_SCALE_FACTOR = 1  # 全局缩放因子，仅在某些归一化策略下使用
+NORM_STRATEGY = 'patch'
+GLOBAL_SCALE_FACTOR = 1
+
+# 卷积bias配置：有归一化层时一般关，无归一化层时一般开
+CONV_BIAS_WITH_NORM = False   # 如 Conv -> GroupNorm/GN/BN -> ...
+CONV_BIAS_NO_NORM   = False    # 如 最后输出头、无归一化的小卷积等
 
 # 训练配置
 BATCH_SIZE = 1
 LEARNING_RATE = 1e-4 
-NUM_EPOCHS = 200
-PATIENCE = 20
+NUM_EPOCHS = 300
+PATIENCE = 30
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 LOSS_TYPE = 'light_comprehensive'  # 可选值: 'mse', 'ssim', 'edge', 'frequency', 'comprehensive', 'mae', 'light_comprehensive'
+
+# Dropout配置
+DROPOUT_RATE = 0.0  # 模型dropout率，0.0表示无dropout
 
 # 4x超分专用配置
 USE_PROGRESSIVE_MODEL = True  # 是否使用专为4x设计的渐进式UNet
@@ -73,11 +80,11 @@ os.makedirs(RESULTS_FOLDER, exist_ok=True)  # 确保结果文件夹存在
 
 # Patch筛选相关阈值（HR和LR分别设置）
 PATCH_HR_MIN_NONZERO_RATIO = 0.1         # HR patch内有信号点比例阈值
-PATCH_HR_MIN_INTENSITY_THRESHOLD = 0.1    # HR patch内信号最小值阈值
+PATCH_HR_MIN_INTENSITY_THRESHOLD = 0.0    # HR patch内信号最小值阈值
 PATCH_HR_MAX_INTENSITY_THRESHOLD = 0    # HR patch内信号最大值阈值
 
 PATCH_LR_MIN_NONZERO_RATIO = 0.1         # LR patch内有信号点比例阈值
-PATCH_LR_MIN_INTENSITY_THRESHOLD = 0.1    # LR patch内信号最小值阈值
+PATCH_LR_MIN_INTENSITY_THRESHOLD = 0.0    # LR patch内信号最小值阈值
 PATCH_LR_MAX_INTENSITY_THRESHOLD = 0    # LR patch内信号最大值阈值（举例，实际可自行设定）
 
 # 添加聚类方法配置

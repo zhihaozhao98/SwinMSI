@@ -258,6 +258,78 @@ def load_model(model_path, device):
     """加载U-Net模型，并自动读取训练配置参数（自适配UNet/UNet_4x_Progressive，带回退）。"""
     import warnings
     import torch.nn as nn
+
+    # 新增：对齐与过滤权重键，解决历史检查点层索引不一致与形状不匹配问题
+    def _align_and_filter_state_dict(model, sd):
+        """
+        返回与当前模型兼容的 state_dict:
+          - 跳过 BN 统计（running_*、num_batches_tracked）
+          - 修正 DoubleConv 第二组层的索引错位(.5 -> .4；.4.weight -> .3.weight)
+          - 修正 upsample_block_2x_final 的部分层索引(4->3, 7->6)
+          - 仅保留与当前模型形状一致的键
+        """
+        msd = model.state_dict()
+        new_sd = {}
+        moved = []
+        dropped = []
+
+        for k, v in sd.items():
+            # 跳过 BN 统计
+            if any(s in k for s in ('running_mean', 'running_var', 'num_batches_tracked')):
+                dropped.append(k)
+                continue
+
+            # 1) 形状直接匹配则保留
+            if k in msd and msd[k].shape == v.shape:
+                new_sd[k] = v
+                continue
+
+            # 2) DoubleConv 兼容：.double_conv.5.* -> .double_conv.4.*
+            k2 = None
+            if '.double_conv.5.' in k:
+                k2 = k.replace('.double_conv.5.', '.double_conv.4.')
+                if k2 in msd and msd[k2].shape == v.shape:
+                    new_sd[k2] = v
+                    moved.append((k, k2))
+                    continue
+                else:
+                    k2 = None  # 回退继续尝试其他规则
+
+            # 3) DoubleConv 兼容：将旧检查点把第二个Conv权重放在 .4.weight 的情况映射到 .3.weight
+            if k.endswith('.double_conv.4.weight'):
+                k2 = k.replace('.double_conv.4.weight', '.double_conv.3.weight')
+                if k2 in msd and msd[k2].shape == v.shape:
+                    new_sd[k2] = v
+                    moved.append((k, k2))
+                    continue
+                else:
+                    k2 = None
+
+            # 4) upsample_block_2x_final 索引回退（4->3, 7->6）
+            if 'upsample_block_2x_final.' in k:
+                parts = k.split('.')
+                if len(parts) > 2 and parts[2].isdigit():
+                    idx = int(parts[2])
+                    if idx in (4, 7):
+                        parts[2] = str(idx - 1)
+                        k2 = '.'.join(parts)
+                        if k2 in msd and msd[k2].shape == v.shape:
+                            new_sd[k2] = v
+                            moved.append((k, k2))
+                            continue
+                        else:
+                            k2 = None
+
+            # 5) 其他不匹配键丢弃
+            dropped.append(k)
+
+        print(f"权重对齐: 保留 {len(new_sd)}/{len(sd)} 个键，重映射 {len(moved)}，丢弃 {len(dropped)}（含不匹配与BN统计）")
+        if moved:
+            print("  映射示例（最多10条）:")
+            for a, b in moved[:10]:
+                print(f"    {a} -> {b}")
+        return new_sd
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         try:
@@ -280,6 +352,14 @@ def load_model(model_path, device):
             uses_groupnorm = model_config.get('uses_groupnorm', True)
             stable_for_small_batch = model_config.get('stable_for_small_batch', True)
 
+            # 新增：读取/推断 dropout_rate，并用于构建模型，避免层索引错位
+            sd_keys = list(state_dict.keys()) if isinstance(state_dict, dict) else []
+            dropout_rate = model_config.get('dropout_rate', config.get('dropout_rate', 0.0))
+            if ('dropout_rate' not in model_config) and ('dropout_rate' not in config):
+                # 简单启发式：出现 .double_conv.5. 往往意味着训练时启用了dropout（层索引被后移）
+                if any('.double_conv.5.' in k for k in sd_keys):
+                    dropout_rate = 0.1  # 合理缺省
+
             print(f"检测到训练配置:")
             print(f"  - 归一化策略: {norm_strategy}")
             print(f"  - 全局缩放因子: {global_scale_factor}")
@@ -293,8 +373,8 @@ def load_model(model_path, device):
             if 'val_loss' in config: print(f"  - 验证损失: {config['val_loss']:.6f}")
             if 'loss_type' in config: print(f"  - 损失类型: {loss_type}")
             if 'batch_size' in config: print(f"  - 训练batch size: {config['batch_size']}")
+            print(f"  - Dropout率: {dropout_rate}")
 
-            sd_keys = list(state_dict.keys()) if isinstance(state_dict, dict) else []
             count_progressive = sum(k.startswith('upsample_block_2x_final') for k in sd_keys)
             count_final_up = sum(k.startswith('final_upconv') for k in sd_keys)
             prefer_progressive = count_progressive > count_final_up
@@ -302,10 +382,10 @@ def load_model(model_path, device):
             def build_model(progressive: bool):
                 if progressive:
                     print("选择模型: UNet_4x_Progressive")
-                    m = UNet_4x_Progressive(n_channels_in=1, n_channels_out=1)
+                    m = UNet_4x_Progressive(n_channels_in=1, n_channels_out=1, dropout_rate=dropout_rate)
                 else:
                     print("选择模型: UNet")
-                    m = UNet(n_channels_in=1, n_channels_out=1, upscale_factor=sr_factor)
+                    m = UNet(n_channels_in=1, n_channels_out=1, upscale_factor=sr_factor, dropout_rate=dropout_rate)
                 # 如权重中无注意力相关键，则禁用对应模块，避免缺失键
                 if not any(k.startswith('non_local.') for k in sd_keys) and hasattr(m, 'non_local'):
                     m.non_local = nn.Identity()
@@ -316,7 +396,7 @@ def load_model(model_path, device):
             model = build_model(prefer_progressive)
             model.to(device); model.eval()
 
-            # 先尝试严格加载
+            # 先尝试严格加载（若dropout匹配，通常可直接成功）
             try:
                 model.load_state_dict(state_dict, strict=True)
                 print("✓ 模型权重加载成功 (strict=True)")
@@ -337,17 +417,20 @@ def load_model(model_path, device):
                         model.load_state_dict(state_dict, strict=True)
                         print("✓ 切换后权重加载成功 (strict=True)")
                     except RuntimeError as e2:
-                        print(f"切换后严格加载仍失败: {e2}，改用strict=False宽松加载")
-                        inc = model.load_state_dict(state_dict, strict=False)
-                        print(f"缺失的权重键: {inc.missing_keys}")
-                        print(f"意外的权重键: {inc.unexpected_keys}")
-                        print("✓ 模型权重加载成功 (strict=False)")
+                        print(f"切换后严格加载仍失败: {e2}，尝试执行兼容性对齐并以 strict=False 加载")
+                        # 关键修复：对齐并过滤权重键，避免 strict=False 下尺寸不匹配报错
+                        filtered_sd = _align_and_filter_state_dict(model, state_dict)
+                        inc = model.load_state_dict(filtered_sd, strict=False)
+                        print(f"✓ 模型权重兼容性加载成功 (strict=False)")
+                        print(f"  - 缺失权重键: {len(inc.missing_keys)}")
+                        print(f"  - 意外权重键: {len(inc.unexpected_keys)}")
                 else:
-                    print("尝试宽松加载...")
-                    inc = model.load_state_dict(state_dict, strict=False)
-                    print(f"缺失的权重键: {inc.missing_keys}")
-                    print(f"意外的权重键: {inc.unexpected_keys}")
-                    print("✓ 模型权重加载成功 (strict=False)")
+                    print("尝试执行兼容性对齐并以 strict=False 加载...")
+                    filtered_sd = _align_and_filter_state_dict(model, state_dict)
+                    inc = model.load_state_dict(filtered_sd, strict=False)
+                    print(f"✓ 模型权重兼容性加载成功 (strict=False)")
+                    print(f"  - 缺失权重键: {len(inc.missing_keys)}")
+                    print(f"  - 意外权重键: {len(inc.unexpected_keys)}")
 
             model.to(device); model.eval()
 
@@ -356,12 +439,26 @@ def load_model(model_path, device):
             print(f"模型参数统计: 总计 {total_params:,}, 可训练 {trainable_params:,}")
 
             return model, norm_strategy, global_scale_factor, (4 if isinstance(model, UNet_4x_Progressive) else sr_factor), downsample_method
-
         except Exception as e:
             print(f"加载模型时出错: {str(e)}")
             import traceback
             traceback.print_exc()
             return None, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, DOWNSAMPLE_FACTOR, 'skip'
+
+# 新增：验证Dropout在推理阶段是否被禁用（eval模式下应禁用）
+def verify_dropout_status(model):
+    import torch.nn as nn
+    total, active_train = 0, 0
+    names_train = []
+    for name, m in model.named_modules():
+        if isinstance(m, (nn.Dropout, nn.Dropout2d, nn.AlphaDropout)):
+            total += 1
+            if m.training:
+                active_train += 1
+                names_train.append(name)
+    print(f"Dropout模块统计: 共 {total} 个；模型模式: {'train' if model.training else 'eval'}；处于训练态的Dropout: {active_train}")
+    if active_train > 0:
+        print(f"  训练态Dropout层示例: {names_train[:5]}{' ...' if len(names_train) > 5 else ''}")
 
 def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                          downsample_method='skip',
@@ -765,16 +862,37 @@ def calculate_metrics(original, prediction, mask=None):
         'mse': mse
     }
 
-def evaluate_hr_cube(hr_cube, original_hr_cube=None):
+def calculate_image_entropy(image, bins=256):
     """
-    评估HR图像立方体质量，如果提供了原始HR，则与之比较。
+    计算图像的熵值，作为结构复杂性的度量
     
     Args:
-        hr_cube: 生成的高分辨率图像立方
-        original_hr_cube: 可选的原始高分辨率图像立方体(真值)
+        image: 2D图像数组
+        bins: 直方图的箱数
         
     Returns:
-        包含评估结果的字典
+        熵值 (标量)
+    """
+    # 将图像归一化到[0,1]区间
+    image = np.asarray(image)
+    if np.max(image) - np.min(image) > 0:
+        norm_image = (image - np.min(image)) / (np.max(image) - np.min(image))
+    else:
+        return 0.0  # 无变化的图像熵为0
+    
+    # 计算图像直方图
+    hist, _ = np.histogram(norm_image, bins=bins, range=(0, 1), density=True)
+    
+    # 计算熵
+    hist = hist[hist > 0]  # 只考虑非零概率
+    entropy = -np.sum(hist * np.log2(hist))
+    
+    return entropy
+
+def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True):
+    """
+    评估HR图像立方体质量，如果提供了原始HR，则与之比较。
+    calc_high_quality: 是否计算高质量通道相关内容
     """
     # 如果未提供原始HR进行比较，仅返回基本统计信息
     if original_hr_cube is None:
@@ -805,111 +923,311 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None):
         hr_cube = hr_cube[:min_h, :min_w, :min_c]
         original_hr_cube = original_hr_cube[:min_h, :min_w, :min_c]
     
-    # 计算每个通道的评估指标
+    h, w, c = hr_cube.shape  # 更新尺寸（可能已裁剪）
+    
     channel_metrics = []
+    high_quality_metrics = []
+    hr_entropies = []
+    hr_entropy_threshold = None
+    high_quality_hr_indices = set()
+    high_quality_valid = 0
+    high_quality_avg = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
+
+    if calc_high_quality:
+        print("计算通道熵值以筛选高质量通道...")
+        for i in tqdm(range(c), desc="计算通道熵"):
+            entropy = calculate_image_entropy(original_hr_cube[:, :, i])
+            hr_entropies.append(entropy)
+        hr_entropy_threshold = np.percentile(hr_entropies, 50)
+        high_quality_hr_indices = {i for i, e in enumerate(hr_entropies) if e > hr_entropy_threshold}
+        print(f"熵阈值: {hr_entropy_threshold:.4f}, 高质量通道数: {len(high_quality_hr_indices)}/{c}")
+
     for i in tqdm(range(c), desc="评估通道"):
         hr_channel = hr_cube[:, :, i]
         orig_channel = original_hr_cube[:, :, i]
-        
-        # 创建掩码 (非零像素)
         mask = (hr_channel > 0) | (orig_channel > 0)
-        
         if np.any(mask):
             metrics = calculate_metrics(orig_channel, hr_channel, mask)
+            if calc_high_quality:
+                is_high_quality = i in high_quality_hr_indices
+                metrics['is_high_quality'] = is_high_quality
+                metrics['entropy'] = hr_entropies[i]
+                if is_high_quality:
+                    high_quality_metrics.append(metrics)
             channel_metrics.append(metrics)
         else:
-            # 跳过空通道
-            channel_metrics.append({
-                'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0
-            })
-    
-    # 计算平均指标（仅考虑有效通道）
+            metrics = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
+            if calc_high_quality:
+                metrics['is_high_quality'] = False
+                metrics['entropy'] = 0
+            channel_metrics.append(metrics)
+
+    # 计算所有通道的平均指标
     valid_channels = 0
     avg_metrics = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
-    
     for metrics in channel_metrics:
-        if metrics['psnr'] > 0:  # 有效通道
+        if metrics['psnr'] > 0:
             for key in avg_metrics:
                 avg_metrics[key] += metrics[key]
             valid_channels += 1
-    
     if valid_channels > 0:
         for key in avg_metrics:
             avg_metrics[key] /= valid_channels
-    
-    return {
-        'type': 'full_comparison',
-        'average_metrics': avg_metrics,
-        'channel_metrics': channel_metrics,
-        'valid_channels': valid_channels,
-        'total_channels': c
-    }
 
-def plot_channel_metrics(channel_metrics, output_path):
+    if calc_high_quality:
+        for metrics in high_quality_metrics:
+            if metrics['psnr'] > 0:
+                for key in high_quality_avg:
+                    high_quality_avg[key] += metrics[key]
+                high_quality_valid += 1
+        if high_quality_valid > 0:
+            for key in high_quality_avg:
+                high_quality_avg[key] /= high_quality_valid
+
+        return {
+            'type': 'full_comparison',
+            'average_metrics': avg_metrics,
+            'high_quality_metrics': high_quality_avg,
+            'channel_metrics': channel_metrics,
+            'valid_channels': valid_channels,
+            'total_channels': c,
+            'high_quality_channels': high_quality_valid,
+            'entropy_threshold': hr_entropy_threshold,
+            'hr_entropies': hr_entropies
+        }
+    else:
+        return {
+            'type': 'full_comparison',
+            'average_metrics': avg_metrics,
+            'channel_metrics': channel_metrics,
+            'valid_channels': valid_channels,
+            'total_channels': c
+        }
+
+def plot_channel_metrics(channel_metrics, output_path, show_high_quality=True):
     """
     绘制每个通道的评估指标小提琴图，并保存为PNG文件。
-    
-    Args:
-        channel_metrics: 包含每个通道指标的列表
-        output_path: 输出文件路径，用于生成图表文件名
+    show_high_quality: 是否区分高质量通道和普通通道
     """
     import numpy as np
-    
-    # 提取指标数据
-    psnr_values = [m['psnr'] for m in channel_metrics if m['psnr'] > 0]
-    ssim_values = [m['ssim'] for m in channel_metrics if m['ssim'] is not None and m['ssim'] > 0]
-    mae_values = [m['mae'] for m in channel_metrics if m['mae'] < float('inf')]
-    mse_values = [m['mse'] for m in channel_metrics if m['mse'] < float('inf')]
-    
-    # 检查是否有有效数据
-    if not psnr_values and not ssim_values and not mae_values and not mse_values:
-        print("没有有效的通道指标数据，无法绘制图表。")
-        return
-    
-    # 创建子图
-    fig, axes = plt.subplots(2, 2, figsize=(12, 10))
-    fig.suptitle('Channel Metrics Distribution', fontsize=16)
-    
-    # PSNR小提琴图
-    if psnr_values:
-        axes[0, 0].violinplot(psnr_values, showmeans=True, showmedians=True)
-        axes[0, 0].set_title('PSNR (dB)')
-        axes[0, 0].set_ylabel('PSNR')
-        axes[0, 0].grid(True, alpha=0.3)
-    
-    # SSIM小提琴图
-    if ssim_values:
-        axes[0, 1].violinplot(ssim_values, showmeans=True, showmedians=True)
-        axes[0, 1].set_title('SSIM')
-        axes[0, 1].set_ylabel('SSIM')
-        axes[0, 1].grid(True, alpha=0.3)
-    
-    # MAE小提琴图
-    if mae_values:
-        axes[1, 0].violinplot(mae_values, showmeans=True, showmedians=True)
-        axes[1, 0].set_title('MAE')
-        axes[1, 0].set_ylabel('MAE')
-        axes[1, 0].grid(True, alpha=0.3)
-    
-    # MSE小提琴图
-    if mse_values:
-        axes[1, 1].violinplot(mse_values, showmeans=True, showmedians=True)
-        axes[1, 1].set_title('MSE')
-        axes[1, 1].set_ylabel('MSE')
-        axes[1, 1].grid(True, alpha=0.3)
-    
-    plt.tight_layout()
-    
-    # 保存图表
-    plot_path = output_path.replace('.imzML', '_channel_metrics.png')
-    plt.savefig(plot_path, dpi=300, bbox_inches='tight')
-    plt.close()
-    
-    print(f"通道指标小提琴图已保存到: {plot_path}")
-    print(f"  - PSNR通道数: {len(psnr_values)}")
-    print(f"  - SSIM通道数: {len(ssim_values)}")
-    print(f"  - MAE通道数: {len(mae_values)}")
-    print(f"  - MSE通道数: {len(mse_values)}")
+    import matplotlib.pyplot as plt
+
+    if show_high_quality:
+        # 区分高质量通道和普通通道
+        psnr_high = [m['psnr'] for m in channel_metrics if m.get('is_high_quality', False) and m['psnr'] > 0]
+        psnr_normal = [m['psnr'] for m in channel_metrics if not m.get('is_high_quality', False) and m['psnr'] > 0]
+        
+        ssim_high = [m['ssim'] for m in channel_metrics if m.get('is_high_quality', False) and m['ssim'] is not None and m['ssim'] > 0]
+        ssim_normal = [m['ssim'] for m in channel_metrics if not m.get('is_high_quality', False) and m['ssim'] is not None and m['ssim'] > 0]
+        
+        mae_high = [m['mae'] for m in channel_metrics if m.get('is_high_quality', False) and m['mae'] < float('inf')]
+        mae_normal = [m['mae'] for m in channel_metrics if not m.get('is_high_quality', False) and m['mae'] < float('inf')]
+        
+        mse_high = [m['mse'] for m in channel_metrics if m.get('is_high_quality', False) and m['mse'] < float('inf')]
+        mse_normal = [m['mse'] for m in channel_metrics if not m.get('is_high_quality', False) and m['mse'] < float('inf')]
+        
+        # 提取熵值（如果存在）
+        entropies = [m.get('entropy', 0) for m in channel_metrics]
+        
+        # 创建子图 (2x3)，添加熵分布图
+        fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+        fig.suptitle('Channel Metrics Distribution', fontsize=16)
+        
+        # PSNR小提琴图
+        ax = axes[0, 0]
+        vplt = ax.violinplot([psnr_high, psnr_normal], showmeans=True, showmedians=True)
+        # 设置高质量通道小提琴图为蓝色，普通通道为灰色
+        if len(vplt['bodies']) >= 2:
+            vplt['bodies'][0].set_facecolor('royalblue')
+            vplt['bodies'][1].set_facecolor('lightgray')
+        ax.set_title('PSNR (dB)')
+        ax.set_ylabel('PSNR')
+        ax.set_xticks([1, 2])
+        ax.set_xticklabels(['High Quality', 'Normal'])
+        ax.grid(True, alpha=0.3)
+        if psnr_high:
+            ax.text(0.05, 0.95, f'Avg: {np.mean(psnr_high):.2f}dB', 
+                    transform=ax.transAxes, fontsize=10, va='top')
+        
+        # SSIM小提琴图
+        ax = axes[0, 1]
+        vplt = ax.violinplot([ssim_high, ssim_normal], showmeans=True, showmedians=True)
+        # 设置高质量通道小提琴图为蓝色，普通通道为灰色
+        if len(vplt['bodies']) >= 2:
+            vplt['bodies'][0].set_facecolor('royalblue')
+            vplt['bodies'][1].set_facecolor('lightgray')
+        ax.set_title('SSIM')
+        ax.set_ylabel('SSIM')
+        ax.set_xticks([1, 2])
+        ax.set_xticklabels(['High Quality', 'Normal'])
+        ax.grid(True, alpha=0.3)
+        if ssim_high:
+            ax.text(0.05, 0.95, f'Avg: {np.mean(ssim_high):.4f}', 
+                    transform=ax.transAxes, fontsize=10, va='top')
+        
+        # MAE小提琴图
+        ax = axes[1, 0]
+        vplt = ax.violinplot([mae_high, mae_normal], showmeans=True, showmedians=True)
+        # 设置高质量通道小提琴图为蓝色，普通通道为灰色
+        if len(vplt['bodies']) >= 2:
+            vplt['bodies'][0].set_facecolor('royalblue')
+            vplt['bodies'][1].set_facecolor('lightgray')
+        ax.set_title('MAE')
+        ax.set_ylabel('MAE')
+        ax.set_xticks([1, 2])
+        ax.set_xticklabels(['High Quality', 'Normal'])
+        ax.grid(True, alpha=0.3)
+        if mae_high:
+            ax.text(0.05, 0.95, f'Avg: {np.mean(mae_high):.6f}', 
+                    transform=ax.transAxes, fontsize=10, va='top')
+        
+        # MSE小提琴图
+        ax = axes[1, 1]
+        vplt = ax.violinplot([mse_high, mse_normal], showmeans=True, showmedians=True)
+        # 设置高质量通道小提琴图为蓝色，普通通道为灰色
+        if len(vplt['bodies']) >= 2:
+            vplt['bodies'][0].set_facecolor('royalblue')
+            vplt['bodies'][1].set_facecolor('lightgray')
+        ax.set_title('MSE')
+        ax.set_ylabel('MSE')
+        ax.set_xticks([1, 2])
+        ax.set_xticklabels(['High Quality', 'Normal'])
+        ax.grid(True, alpha=0.3)
+        if mse_high:
+            ax.text(0.05, 0.95, f'Avg: {np.mean(mse_high):.6f}', 
+                    transform=ax.transAxes, fontsize=10, va='top')
+        
+        # 熵分布直方图
+        ax = axes[1, 2]
+        if entropies and any(entropies):
+            ax.hist(entropies, bins=30, color='green', alpha=0.7)
+            ax.axvline(x=np.median(entropies), color='red', linestyle='--', label='Threshold (Median)')
+            ax.set_title('Channel Entropy')
+            ax.set_xlabel('Entropy')
+            ax.set_ylabel('Count')
+            ax.legend()
+            ax.grid(True, alpha=0.3)
+        else:
+            ax.axis('off')
+            ax.set_title('')
+
+        # 熵与PSNR散点图
+        ax = axes[0, 2]
+        if entropy_valid and psnr_valid and len(entropy_valid) == len(psnr_valid) and any(entropy_valid):
+            ax.scatter(entropy_valid, psnr_valid, color='blue', alpha=0.6, label='All')
+            ax.set_title('Entropy vs PSNR')
+            ax.set_xlabel('Entropy')
+            ax.set_ylabel('PSNR (dB)')
+            ax.grid(True, alpha=0.3)
+            ax.legend()
+        else:
+            ax.axis('off')
+            ax.set_title('')
+
+        plt.tight_layout()
+        
+        # 保存图表
+        plot_path = output_path.replace('.imzML', '_channel_metrics.png')
+        plt.savefig(plot_path, dpi=300, bbox_inches='tight')
+        plt.close()
+        
+        print(f"通道指标分析图已保存到: {plot_path}")
+        print(f"  - 高质量PSNR通道数: {len(psnr_high)}, 平均PSNR: {np.mean(psnr_high) if psnr_high else 0:.2f}dB")
+        print(f"  - 普通PSNR通道数: {len(psnr_normal)}")
+        print(f"  - 高质量SSIM通道数: {len(ssim_high)}, 平均SSIM: {np.mean(ssim_high) if ssim_high else 0:.4f}")
+        print(f"  - 普通SSIM通道数: {len(ssim_normal)}")
+    else:
+        # 只绘制全部通道，不区分高质量
+        psnr_all = [m['psnr'] for m in channel_metrics if m['psnr'] > 0]
+        ssim_all = [m['ssim'] for m in channel_metrics if m['ssim'] is not None and m['ssim'] > 0]
+        mae_all = [m['mae'] for m in channel_metrics if m['mae'] < float('inf')]
+        mse_all = [m['mse'] for m in channel_metrics if m['mse'] < float('inf')]
+        entropies = [m.get('entropy', 0) for m in channel_metrics if 'entropy' in m]
+        valid_indices = [i for i, m in enumerate(channel_metrics) if m['psnr'] > 0]
+        entropy_valid = [entropies[i] for i in range(len(valid_indices))] if entropies and len(entropies) >= len(valid_indices) else []
+        psnr_valid = [psnr_all[i] for i in range(len(valid_indices))] if psnr_all and len(psnr_all) >= len(valid_indices) else []
+
+        fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+        fig.suptitle('Channel Metrics Distribution', fontsize=16)
+
+        # PSNR
+        ax = axes[0, 0]
+        vplt = ax.violinplot([psnr_all], showmeans=True, showmedians=True)
+        ax.set_title('PSNR (dB)')
+        ax.set_ylabel('PSNR')
+        ax.set_xticks([1])
+        ax.set_xticklabels(['All'])
+        ax.grid(True, alpha=0.3)
+        if psnr_all:
+            ax.text(0.05, 0.95, f'Avg: {np.mean(psnr_all):.2f}dB', transform=ax.transAxes, fontsize=10, va='top')
+
+        # SSIM
+        ax = axes[0, 1]
+        vplt = ax.violinplot([ssim_all], showmeans=True, showmedians=True)
+        ax.set_title('SSIM')
+        ax.set_ylabel('SSIM')
+        ax.set_xticks([1])
+        ax.set_xticklabels(['All'])
+        ax.grid(True, alpha=0.3)
+        if ssim_all:
+            ax.text(0.05, 0.95, f'Avg: {np.mean(ssim_all):.4f}', transform=ax.transAxes, fontsize=10, va='top')
+
+        # MAE
+        ax = axes[1, 0]
+        vplt = ax.violinplot([mae_all], showmeans=True, showmedians=True)
+        ax.set_title('MAE')
+        ax.set_ylabel('MAE')
+        ax.set_xticks([1])
+        ax.set_xticklabels(['All'])
+        ax.grid(True, alpha=0.3)
+        if mae_all:
+            ax.text(0.05, 0.95, f'Avg: {np.mean(mae_all):.6f}', transform=ax.transAxes, fontsize=10, va='top')
+
+        # MSE
+        ax = axes[1, 1]
+        vplt = ax.violinplot([mse_all], showmeans=True, showmedians=True)
+        ax.set_title('MSE')
+        ax.set_ylabel('MSE')
+        ax.set_xticks([1])
+        ax.set_xticklabels(['All'])
+        ax.grid(True, alpha=0.3)
+        if mse_all:
+            ax.text(0.05, 0.95, f'Avg: {np.mean(mse_all):.6f}', transform=ax.transAxes, fontsize=10, va='top')
+
+        # 熵分布直方图
+        ax = axes[1, 2]
+        if entropies and any(entropies):
+            ax.hist(entropies, bins=30, color='green', alpha=0.7)
+            ax.axvline(x=np.median(entropies), color='red', linestyle='--', label='Threshold (Median)')
+            ax.set_title('Channel Entropy')
+            ax.set_xlabel('Entropy')
+            ax.set_ylabel('Count')
+            ax.legend()
+            ax.grid(True, alpha=0.3)
+        else:
+            ax.axis('off')
+            ax.set_title('')
+
+        # 熵与PSNR散点图
+        ax = axes[0, 2]
+        if entropy_valid and psnr_valid and len(entropy_valid) == len(psnr_valid) and any(entropy_valid):
+            ax.scatter(entropy_valid, psnr_valid, color='blue', alpha=0.6, label='All')
+            ax.set_title('Entropy vs PSNR')
+            ax.set_xlabel('Entropy')
+            ax.set_ylabel('PSNR (dB)')
+            ax.grid(True, alpha=0.3)
+            ax.legend()
+        else:
+            ax.axis('off')
+            ax.set_title('')
+
+        plt.tight_layout()
+        plot_path = output_path.replace('.imzML', '_channel_metrics.png')
+        plt.savefig(plot_path, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"通道指标分析图已保存到: {plot_path}")
+        print(f"  - 通道数: {len(psnr_all)}, 平均PSNR: {np.mean(psnr_all) if psnr_all else 0:.2f}dB")
+        print(f"  - 平均SSIM: {np.mean(ssim_all) if ssim_all else 0:.4f}")
 
 def main():
     try:
@@ -948,6 +1266,9 @@ def main():
             
             return
         
+        # 新增：核验Dropout在推理前是否处于禁用状态（eval模式）
+        verify_dropout_status(model)
+
         # 使用模型返回的sr_factor覆盖命令行参数
         downsample_factor = sr_factor
 
@@ -995,10 +1316,10 @@ def main():
             print(f"估计唯一m/z值数量: {estimated_total_unique_mzs:.0f}")
             print(f"处理全部m/z值估计需要内存: {estimated_memory_gb:.2f} GB")
             
-            # 确定binning宽度
+            # 确定bin宽度
             bin_width = args.bin_width
             
-            # 在GUI模式下，询问用户是否要调整binning宽度和最大m/z数量
+            # 在GUI模式下，询问用户是否调整binning宽度和最大m/z数量
             if len(sys.argv) == 1 and estimated_total_unique_mzs > 5000:
                 root = Tk()
                 root.withdraw()
@@ -1249,17 +1570,33 @@ def main():
                         original_hr_path, reference_mzs
                     )
                     
-                    # 评估生成的HR数据
+                    # 新增：询问是否输出高质量通道评估
+                    use_high_quality = messagebox.askyesno(
+                        "高质量通道评估选项",
+                        "是否需要输出高质量通道评估结果？\n\n选择“是”将输出高结构性通道的评估结果，选择“否”只输出全部通道平均评估。"
+                    )
+                    
+                    # 只有在这里才计算高质量通道
                     print("计算评估指标...")
-                    eval_results = evaluate_hr_cube(hr_cube, original_hr_cube)
+                    eval_results = evaluate_hr_cube(hr_cube, original_hr_cube, calc_high_quality=use_high_quality)
                     
                     # 输出评估结果
                     print("\n===== 评估结果 =====")
-                    print(f"平均PSNR: {eval_results['average_metrics']['psnr']:.2f} dB")
-                    print(f"平均SSIM: {eval_results['average_metrics']['ssim']:.4f}")
-                    print(f"平均MAE: {eval_results['average_metrics']['mae']:.6f}")
-                    print(f"平均MSE: {eval_results['average_metrics']['mse']:.6f}")
-                    print(f"有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}")
+                    print(f"所有有效通道:")
+                    print(f"  平均PSNR: {eval_results['average_metrics']['psnr']:.2f} dB")
+                    print(f"  平均SSIM: {eval_results['average_metrics']['ssim']:.4f}")
+                    print(f"  平均MAE: {eval_results['average_metrics']['mae']:.6f}")
+                    print(f"  平均MSE: {eval_results['average_metrics']['mse']:.6f}")
+                    print(f"  有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}")
+                    
+                    # 只在用户选择“是”时输出高质量通道评估
+                    if use_high_quality:
+                        print(f"\n高结构性通道 (熵 > {eval_results['entropy_threshold']:.4f}):")
+                        print(f"  平均PSNR: {eval_results['high_quality_metrics']['psnr']:.2f} dB")
+                        print(f"  平均SSIM: {eval_results['high_quality_metrics']['ssim']:.4f}")
+                        print(f"  平均MAE: {eval_results['high_quality_metrics']['mae']:.6f}")
+                        print(f"  平均MSE: {eval_results['high_quality_metrics']['mse']:.6f}")
+                        print(f"  高质量通道数: {eval_results['high_quality_channels']}/{eval_results['total_channels']}")
                     
                     # 保存评估结果
                     eval_output_path = args.output.replace('.imzML', '_evaluation.txt')
@@ -1268,11 +1605,20 @@ def main():
                         f.write("====================\n\n")
                         f.write(f"原始HR文件: {original_hr_path}\n")
                         f.write(f"重建HR文件: {args.output}\n\n")
+                        f.write(f"[所有有效通道]\n")
                         f.write(f"平均PSNR: {eval_results['average_metrics']['psnr']:.4f} dB\n")
                         f.write(f"平均SSIM: {eval_results['average_metrics']['ssim']:.4f}\n")
                         f.write(f"平均MAE: {eval_results['average_metrics']['mae']:.6f}\n")
-                        f.write(f"平均MSE: {eval_results['average_metrics']['mse']:.6f}\n\n")
-                        f.write(f"有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}\n")
+                        f.write(f"平均MSE: {eval_results['average_metrics']['mse']:.6f}\n")
+                        f.write(f"有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}\n\n")
+                        # 只在用户选择“是”时写入高质量通道评估
+                        if use_high_quality:
+                            f.write(f"[高结构性通道 (熵 > {eval_results['entropy_threshold']:.4f})]\n")
+                            f.write(f"平均PSNR: {eval_results['high_quality_metrics']['psnr']:.4f} dB\n")
+                            f.write(f"平均SSIM: {eval_results['high_quality_metrics']['ssim']:.4f}\n")
+                            f.write(f"平均MAE: {eval_results['high_quality_metrics']['mae']:.6f}\n")
+                            f.write(f"平均MSE: {eval_results['high_quality_metrics']['mse']:.6f}\n")
+                            f.write(f"高质量通道数: {eval_results['high_quality_channels']}/{eval_results['total_channels']}\n")
                     
                     print(f"评估结果已保存到: {eval_output_path}")
                     
@@ -1282,10 +1628,8 @@ def main():
                     
                     if plot_option:
                         print("正在生成通道指标小提琴图...")
-                        plot_channel_metrics(eval_results['channel_metrics'], args.output)
+                        plot_channel_metrics(eval_results['channel_metrics'], args.output, show_high_quality=use_high_quality)
                         print("图表生成完成。")
-
-
     except SystemExit as e:
         # 检查是否是用户主动退出（如在文件选择中取消）
         if e.code != 0:

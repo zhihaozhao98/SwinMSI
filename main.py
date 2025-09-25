@@ -262,10 +262,10 @@ def create_model():
     """根据配置创建合适的模型"""
     if USE_PROGRESSIVE_MODEL and MODEL_TYPE == 'UNet_4x_Progressive':
         print("创建UNet_4x_Progressive模型用于4x超分辨率")
-        model = UNet_4x_Progressive(n_channels_in=1, n_channels_out=1)
+        model = UNet_4x_Progressive(n_channels_in=1, n_channels_out=1, dropout_rate=DROPOUT_RATE, use_norm=False)
     else:
         print("创建标准UNet模型")
-        model = UNet(n_channels_in=1, n_channels_out=1, upscale_factor=4)
+        model = UNet(n_channels_in=1, n_channels_out=1, upscale_factor=4, dropout_rate=DROPOUT_RATE, use_norm=False)
     
     return model
 
