@@ -1,47 +1,50 @@
 # 添加环境变量设置，解决OpenMP错误
 import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
-# 额外设置以确保兼容性
-os.environ['OMP_NUM_THREADS'] = '1'  # 限制OpenMP线程数
-os.environ['MKL_THREADING_LAYER'] = 'SEQUENTIAL'  # 使用顺序线程层
+os.environ['OMP_NUM_THREADS'] = '1'
+os.environ['MKL_THREADING_LAYER'] = 'SEQUENTIAL'
 
 import argparse
 import numpy as np
 import torch
 import torch.nn.functional as F
 from tqdm import tqdm
-from skimage.util import view_as_windows
 import gc
 from pyimzml.ImzMLParser import ImzMLParser
 from pyimzml.ImzMLWriter import ImzMLWriter
-from models.unet import UNet, UNet_4x_Progressive
+from models.unet import DiffusionSuperResolution
 from data_utils.imzml_processing import load_imzml_to_cube
 import sys
 from tkinter import filedialog, Tk, messagebox, simpledialog
-import importlib
-from config import DOWNSAMPLE_FACTOR, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, PATCH_SIZE_LR
-import scipy.ndimage as ndi
-from skimage.exposure import match_histograms
-from skimage.filters import unsharp_mask  # 添加正确的unsharp_mask导入
-from skimage.restoration import denoise_nl_means, estimate_sigma
-import matplotlib.pyplot as plt  # 新增导入，用于绘制小提琴图
+from config import (
+    DOWNSAMPLE_FACTOR, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, PATCH_SIZE_LR,
+    DIFFUSION_ETA, DIFFUSION_SAMPLING_STEPS, INFERENCE_CHANNEL_BATCH_SIZE, 
+    LOG_EXPAND_RATIO, MZ_TOLERANCE, MSI_ZERO_MASK_THRESHOLD, LOG_HIGH_CLIP,
+    INFERENCE_EMPTY_CHANNEL_MIN_ACTIVE_RATIO, DESPIKE_MEDIAN_K,
+    INFERENCE_LR_INTENSITY_GATE, INFERENCE_LR_GATE_POWER, SAVE_MIN_INTENSITY,
+    USE_DYNAMIC_MASK, DYNAMIC_MASK_PERCENTILE
+)
+import matplotlib.pyplot as plt
+import torch.nn as nn
 
 # --- 配置参数 ---
-# DOWNSAMPLE_FACTOR = 2
-# PATCH_SIZE_LR = 32
+
 OVERLAP_FACTOR = 0.75  
 STEP_LR = int(PATCH_SIZE_LR * (1 - OVERLAP_FACTOR))  # 步长更大，推理时更快
 
-# 轻量计算期望patch数量（防后续潜在调用）
-def calculate_expected_patches(h, w, patch_size, step, with_padding=False):
-    if with_padding:
-        rows = int(np.ceil(max(1, h) / max(1, step)))
-        cols = int(np.ceil(max(1, w) / max(1, step)))
-    else:
-        rows = 0 if h < patch_size else (h - patch_size) // max(1, step) + 1
-        cols = 0 if w < patch_size else (w - patch_size) // max(1, step) + 1
-    total = max(0, rows * cols)
-    return total, rows, cols
+# 添加m/z值binning函数
+def bin_mzs(mz_array, bin_width=0.01):
+    """
+    对m/z值进行binning处理，减少唯一值数量
+    
+    Args:
+        mz_array: m/z值数组
+        bin_width: bin宽度(Da)，默认为0.01 Da
+        
+    Returns:
+        binning后的m/z值数组
+    """
+    return np.round(mz_array / bin_width) * bin_width
 
 # --- 其他函数和主程序 ---
 def parse_args():
@@ -56,6 +59,18 @@ def parse_args():
     parser.add_argument('--max_mzs', type=int, default=10000, help='最大处理的m/z值数量')
     parser.add_argument('--scale_factor', type=int, default=DOWNSAMPLE_FACTOR, 
                       help=f'放大倍数 (默认: {DOWNSAMPLE_FACTOR})')
+    
+    # 手动指定global_max_log参数
+    parser.add_argument('--global_max_log', type=float, default=None,
+                      help='手动指定训练时的global_max_log值（用于log_unified_diffusion_norm归一化）')
+    # === 新增：采样与归一化严格模式开关 ===
+    parser.add_argument('--sampling_steps', type=int, default=None,
+                        help='覆盖扩散采样步数（默认使用配置 DIFFUSION_SAMPLING_STEPS）')
+    parser.add_argument('--eta', type=float, default=None,
+                        help='覆盖DDIM的eta（默认使用配置 DIFFUSION_ETA）')
+    parser.add_argument('--allow_norm_fallback', action='store_true',
+                        help='当模型权重缺少 file_log_params 时，允许回退使用当前LR数据估计的log范围')
+    # =======================================
     
     # 如果没有提供参数，则启用VSCode运行模式
     if len(sys.argv) == 1:
@@ -75,6 +90,8 @@ def parse_args():
         # 设置默认设备和批次大小
         args.device = device
         args.batch_size = 64
+        # GUI 默认保持严格：不允许回退
+        args.allow_norm_fallback = False
         
         # 通过文件对话框选择文件
         root = Tk()
@@ -102,12 +119,14 @@ def parse_args():
             print("未选择模型文件，程序退出")
             sys.exit(0)
             
-        print("请选择参考m/z数组文件(可选)...")
-        args.ref_mz = filedialog.askopenfilename(title="选择参考m/z数组文件(可选，不选将自动从输入文件提取所有m/z)", 
-                                               filetypes=[("NumPy数组", "*.npy")])
+        print("请选择参考m/z数组文件(.npy)...")
+        args.ref_mz = filedialog.askopenfilename(
+            title="选择参考m/z数组文件",
+            filetypes=[("NumPy数组", "*.npy")]
+        )
         if not args.ref_mz:
-            print("未选择参考m/z数组文件，将从输入文件中提取所有m/z值")
-            args.ref_mz = None  # 明确设置为None，后续代码将处理这种情况
+            print("未选择参考m/z数组文件，程序退出")
+            sys.exit(0)
             
         print(f"已选择文件: \n输入: {args.input} \n输出: {args.output} \n模型: {args.model}")
         if args.ref_mz:
@@ -120,7 +139,6 @@ def parse_args():
     else:
         # 命令行模式
         args = parser.parse_args()
-        # 检查必要参数
         required_args = ['input', 'output', 'model', 'ref_mz']
         missing = [arg for arg in required_args if not getattr(args, arg)]
         if missing:
@@ -135,127 +153,8 @@ def top_pixel_locations(hr_cube, N=50):
     coords = [(int(i // hr_cube.shape[1]), int(i % hr_cube.shape[1])) for i in flat_idx]
     return coords
 
-# 添加m/z值binning函数
-def bin_mzs(mz_array, bin_width=0.01):
-    """
-    对m/z值进行binning处理，减少唯一值数量
-    
-    Args:
-        mz_array: m/z值数组
-        bin_width: bin宽度(Da)，默认为0.01 Da
-        
-    Returns:
-        binning后的m/z值数组
-    """
-    return np.round(mz_array / bin_width) * bin_width
-
-def create_edge_weight_mask(sz):
-    """创建 2D 边缘权重（hann 窗外积），用于平滑拼接边缘，返回 (sz, sz)"""
-    if sz <= 1:
-        return np.ones((sz, sz), dtype=np.float32)
-    w1d = np.hanning(sz).astype(np.float32)
-    mask = np.outer(w1d, w1d)
-    # 保证中间最大为1
-    if mask.max() > 0:
-        mask = mask / mask.max()
-    return mask
-
-def reconstruct_from_patches(patches, original_shape, patch_size, step, mode='uniform'):
-    """从patches重建完整图像，修复坐标偏移问题"""
-    h, w = original_shape[:2]
-    
-    # 创建输出图像和权重图
-    output = np.zeros((h, w), dtype=np.float32)
-    weights = np.zeros((h, w), dtype=np.float32)
-    
-    # 根据所选模式创建权重掩码
-    if mode == 'uniform':
-        edge_weights = np.ones((patch_size, patch_size), dtype=np.float32)
-    elif mode == 'gaussian':
-        # 高斯权重窗口
-        y, x = np.mgrid[0:patch_size, 0:patch_size]
-        center = patch_size / 2
-        sigma = patch_size / 4  # 增大sigma使高斯更平缓
-        dist_x = ((x - center) ** 2) / (2 * sigma ** 2)
-        dist_y = ((y - center) ** 2) / (2 * sigma ** 2)
-        edge_weights = np.exp(-(dist_x + dist_y))
-    else:  # 'advanced'模式（默认）
-        # 使用改进的权重掩码
-        edge_weights = create_edge_weight_mask(patch_size)
-    
-    # 计算期望的patches数量
-    expected_patches, patch_rows, patch_cols = calculate_expected_patches(
-        h, w, patch_size, step, with_padding=False
-    )
-    
-    # 使用所有可用patches
-    patch_idx = 0
-    for i in range(patch_rows):
-        for j in range(patch_cols):
-            if patch_idx >= len(patches):
-                break
-                
-            # 计算当前patch在输出图像上的位置
-            y_start = i * step
-            y_end = min(y_start + patch_size, h)
-            x_start = j * step
-            x_end = min(x_start + patch_size, w)
-            
-            # 跳过完全超出边界的patch
-            if y_start >= h or x_start >= w:
-                patch_idx += 1
-                continue
-                
-            # 确定有效区域大小
-            patch_y_range = y_end - y_start
-            patch_x_range = x_end - x_start
-            
-            # 获取当前patch和相应的权重掩码
-            current_patch = patches[patch_idx][:patch_y_range, :patch_x_range]
-            current_weights = edge_weights[:patch_y_range, :patch_x_range]
-            
-            # 加权添加
-            output[y_start:y_end, x_start:x_end] += current_patch * current_weights
-            weights[y_start:y_end, x_start:x_end] += current_weights
-            
-            patch_idx += 1
-        
-        if patch_idx >= len(patches):
-            break
-    
-    # 处理加权区域
-    mask = weights > 1e-6
-    if np.any(mask):  # 确保有有效的掩码点
-        output[mask] /= weights[mask]
-    
-    # 进行额外的全局强度一致性检查
-    # 这有助于减少可能的强度不连续性
-    if mode == 'advanced':
-        # 计算全局统计信息
-        valid_mask = output > 0
-        if np.any(valid_mask):
-            mean_intensity = np.mean(output[valid_mask])
-            std_intensity = np.std(output[valid_mask])
-            
-            # 检测并修正异常区域
-            # 对于偏离均值太多的区域进行轻微调整
-            high_outliers = (output > (mean_intensity + 2*std_intensity)) & valid_mask
-            low_outliers = (output < (mean_intensity - 2*std_intensity)) & valid_mask
-            
-            if np.any(high_outliers):
-                # 轻微降低异常高值
-                adjustment = (output[high_outliers] - (mean_intensity + 2*std_intensity)) * 0.5
-                output[high_outliers] -= adjustment
-            
-            if np.any(low_outliers):
-                # 轻微提高异常低值
-                adjustment = ((mean_intensity - 2*std_intensity) - output[low_outliers]) * 0.5
-                output[low_outliers] += adjustment
-    
-    return output
-
 def load_model(model_path, device):
-    """加载U-Net模型，并自动读取训练配置参数（自适配UNet/UNet_4x_Progressive，带回退）。"""
+    """加载U-Net模型，并自动读取训练配置参数"""
     import warnings
     import torch.nn as nn
 
@@ -336,14 +235,71 @@ def load_model(model_path, device):
             model_info = torch.load(model_path, map_location=device)
             if isinstance(model_info, dict) and 'state_dict' in model_info:
                 state_dict = model_info['state_dict']
-                config = model_info.get('config', {k: v for k, v in model_info.items() if k != 'state_dict'})
+                config = dict(model_info.get('config', {}))
+                
+                # === 关键修复: 完整的参数读取逻辑 ===
+                file_log_params = None
+                
+                # 策略1: 从config中读取file_log_params
+                if 'file_log_params' in config and config['file_log_params']:
+                    file_log_params = config['file_log_params']
+                    print(f"✓ 从 config 中读取到 file_log_params ({len(file_log_params)} 个文件)")
+                
+                # 策略2: 从model_info顶层读取
+                elif 'file_log_params' in model_info and model_info['file_log_params']:
+                    file_log_params = model_info['file_log_params']
+                    config['file_log_params'] = file_log_params
+                    print(f"✓ 从模型顶层读取到 file_log_params ({len(file_log_params)} 个文件)")
+                
+                # 策略3: 检查旧版本的global_max_log(已废弃)
+                elif 'global_max_log' in config or 'global_max_log' in model_info:
+                    global_max = config.get('global_max_log', model_info.get('global_max_log'))
+                    if global_max is not None:
+                        print(f"⚠️  检测到旧版本模型(单一global_max_log={global_max:.3f})")
+                        print("   此模型缺少文件级归一化参数,推理可能出现强度偏差")
+                    else:
+                        print(f"⚠️  检测到旧版本模型,global_max_log=None(未初始化)")
+                    print("   解决方案:")
+                    print("   1) 使用最新训练代码重新训练模型")
+                    print("   2) 手动指定: --global_max_log <值>")
+                    print("   3) 允许自动估计: --allow_norm_fallback")
+                    file_log_params = {}
+                
+                else:
+                    print("⚠️  模型权重中未找到任何归一化参数")
+                    print("   此模型可能是使用旧版本训练代码生成的")
+                    print("   解决方案同上")
+                    file_log_params = {}
+                
+                # 同步其他BBDM参数
+                for key in ['use_bbdm', 'bbdm_model_mean_type', 'bbdm_model_var_type']:
+                    if key not in config and key in model_info:
+                        config[key] = model_info[key]
+                # ===============================================
             else:
                 state_dict = model_info if isinstance(model_info, dict) else model_info
                 config = {}
+                file_log_params = {}
 
+            # 读取其他配置参数
             norm_strategy = config.get('norm_strategy', NORM_STRATEGY)
             global_scale_factor = config.get('global_scale_factor', GLOBAL_SCALE_FACTOR)
-            sr_factor = int(config.get('sr_factor', DOWNSAMPLE_FACTOR))
+            sr_factor = int(config.get('sr_factor', config.get('upscale_factor', DOWNSAMPLE_FACTOR)))
+            
+            # === 新增：读取归一化参数 ===
+            file_log_params = config.get('file_log_params', {})
+            # === 打印调试信息 ===
+            if file_log_params:
+                sample_keys = list(file_log_params.keys())[:3]
+                print("  归一化参数示例:")
+                for key in sample_keys:
+                    params = file_log_params[key]
+                    if isinstance(params, tuple) and len(params) == 3:
+                        min_log, max_log, eps = params
+                        print(f"    • {os.path.basename(key)}: [{min_log:.3f}, {max_log:.3f}]")
+            else:
+                print("  ⚠️  无可用的归一化参数")
+
             patch_size_lr = config.get('patch_size_lr', PATCH_SIZE_LR)
             patch_size_hr = config.get('patch_size_hr', PATCH_SIZE_LR * sr_factor)
             downsample_method = config.get('downsample_method', 'skip')
@@ -375,25 +331,99 @@ def load_model(model_path, device):
             if 'batch_size' in config: print(f"  - 训练batch size: {config['batch_size']}")
             print(f"  - Dropout率: {dropout_rate}")
 
+            # === 关键修改：将BBDM参数读取移到这里（build_model之前）===
+            use_bbdm = config.get('use_bbdm', False)
+            bbdm_model_mean_type = config.get('bbdm_model_mean_type', 'epsilon')
+            bbdm_model_var_type = config.get('bbdm_model_var_type', 'fixed_small')
+            
+            sd_keys = list(state_dict.keys()) if isinstance(state_dict, dict) else []
+            if not use_bbdm:
+                # 如果配置中没有明确标记，尝试从模型结构推断
+                is_diffusion_model = any(k.startswith('diffusion.') or k.startswith('conditioned_unet.') for k in sd_keys)
+                if is_diffusion_model and config.get('loss_type') in ['mse', 'l1']:
+                    use_bbdm = True
+                    print("  ⚠ 提示: 配置中未明确标记use_bbdm，基于损失类型推断为BBDM模式")
+            
+            print(f"  - 使用BBDM模式: {use_bbdm}")
+            if use_bbdm:
+                print(f"  - BBDM预测目标: {bbdm_model_mean_type}")
+                print(f"  - BBDM方差类型: {bbdm_model_var_type}")
+            # ===========================================================
+
             count_progressive = sum(k.startswith('upsample_block_2x_final') for k in sd_keys)
             count_final_up = sum(k.startswith('final_upconv') for k in sd_keys)
             prefer_progressive = count_progressive > count_final_up
 
-            def build_model(progressive: bool):
-                if progressive:
-                    print("选择模型: UNet_4x_Progressive")
-                    m = UNet_4x_Progressive(n_channels_in=1, n_channels_out=1, dropout_rate=dropout_rate)
-                else:
-                    print("选择模型: UNet")
-                    m = UNet(n_channels_in=1, n_channels_out=1, upscale_factor=sr_factor, dropout_rate=dropout_rate)
-                # 如权重中无注意力相关键，则禁用对应模块，避免缺失键
-                if not any(k.startswith('non_local.') for k in sd_keys) and hasattr(m, 'non_local'):
-                    m.non_local = nn.Identity()
-                if not any(k.startswith('global_context.') for k in sd_keys) and hasattr(m, 'global_context'):
-                    m.global_context = nn.Identity()
-                return m
+            is_diffusion_model = any(k.startswith('diffusion.') or k.startswith('conditioned_unet.') for k in sd_keys)
+            
+            if is_diffusion_model and 'diffusion.betas' in state_dict:
+                # 直接从参数维度推断时间步数
+                inferred_timesteps = state_dict['diffusion.betas'].shape[0]
+                timesteps = inferred_timesteps
+                print(f"  - 从模型权重推断的时间步数: {timesteps}")
+            else:
+                # 回退到配置中的值或默认值
+                timesteps = config.get('diffusion_timesteps', config.get('timesteps', 1000))
+            
+            beta_schedule = config.get('beta_schedule', 'cosine')
+            
+            print(f"  - 扩散时间步数: {timesteps}")
+            print(f"  - Beta调度: {beta_schedule}")
 
-            model = build_model(prefer_progressive)
+            def build_model(progressive: bool, is_diffusion: bool = False):
+                # 确保 m 在所有路径下都有定义，避免静态分析器提示未绑定
+                m = None
+                if is_diffusion:
+                    print("选择模型: DiffusionSuperResolution")
+                    # === 关键修改：传递BBDM参数 ===
+                    m = DiffusionSuperResolution(
+                        n_channels_out=1,
+                        upscale_factor=sr_factor, 
+                        dropout_rate=dropout_rate,
+                        timesteps=timesteps,
+                        beta_schedule=beta_schedule,
+                        # 传递BBDM配置
+                        use_bbdm=use_bbdm,
+                        model_mean_type=bbdm_model_mean_type,
+                        model_var_type=bbdm_model_var_type
+                    )
+                    # ================================
+                # elif progressive:
+                #     print("选择模型: UNet_4x_Progressive")
+                #     m = UNet_4x_Progressive(n_channels_in=1, n_channels_out=1, dropout_rate=dropout_rate)
+                # else:
+                #     print("选择模型: UNet")
+                #     m = UNet(n_channels_in=1, n_channels_out=1, upscale_factor=sr_factor, dropout_rate=dropout_rate)
+                
+                # 如权重中无注意力相关键，则禁用对应模块，避免缺失键
+                if m is not None:
+                    if not any(k.startswith('non_local.') for k in sd_keys) and hasattr(m, 'non_local'):
+                        m.non_local = nn.Identity()
+                    if not any(k.startswith('global_context.') for k in sd_keys) and hasattr(m, 'global_context'):
+                        m.global_context = nn.Identity()
+                    return m
+                else:
+                    # 回退：如果未构建任何模型实例，则构建一个与扩散路径兼容的默认模型以保证返回值非空
+                    # 这可避免静态分析错误并在运行时保证后续代码有模型可用
+                    print("警告: 未能在 build_model 中构建特定模型，使用 DiffusionSuperResolution 作为回退。")
+                    m = DiffusionSuperResolution(
+                        n_channels_out=1,
+                        upscale_factor=sr_factor, 
+                        dropout_rate=dropout_rate,
+                        timesteps=timesteps,
+                        beta_schedule=beta_schedule,
+                        use_bbdm=use_bbdm,
+                        model_mean_type=bbdm_model_mean_type,
+                        model_var_type=bbdm_model_var_type
+                    )
+                    if not any(k.startswith('non_local.') for k in sd_keys) and hasattr(m, 'non_local'):
+                        m.non_local = nn.Identity()
+                    if not any(k.startswith('global_context.') for k in sd_keys) and hasattr(m, 'global_context'):
+                        m.global_context = nn.Identity()
+                    return m
+
+            # 优先检测是否为扩散模型
+            model = build_model(prefer_progressive, is_diffusion_model) if not is_diffusion_model else build_model(False, True)
             model.to(device); model.eval()
 
             # 先尝试严格加载（若dropout匹配，通常可直接成功）
@@ -406,48 +436,50 @@ def load_model(model_path, device):
                 switched = False
                 if prefer_progressive and count_final_up > 0:
                     print("检测到final_upconv权重，切换为UNet重试...")
-                    model = build_model(False); model.to(device); model.eval()
-                    switched = True
+                    model = build_model(False); switched = True
                 elif (not prefer_progressive) and count_progressive > 0:
                     print("检测到upsample_block_2x_final权重，切换为UNet_4x_Progressive重试...")
-                    model = build_model(True); model.to(device); model.eval()
-                    switched = True
+                    model = build_model(True); switched = True
                 if switched:
                     try:
                         model.load_state_dict(state_dict, strict=True)
                         print("✓ 切换后权重加载成功 (strict=True)")
                     except RuntimeError as e2:
-                        print(f"切换后严格加载仍失败: {e2}，尝试执行兼容性对齐并以 strict=False 加载")
-                        # 关键修复：对齐并过滤权重键，避免 strict=False 下尺寸不匹配报错
+                        print(f"切换后严格加载仍失败: {e2} -> 进行兼容模式加载")
                         filtered_sd = _align_and_filter_state_dict(model, state_dict)
                         inc = model.load_state_dict(filtered_sd, strict=False)
-                        print(f"✓ 模型权重兼容性加载成功 (strict=False)")
-                        print(f"  - 缺失权重键: {len(inc.missing_keys)}")
-                        print(f"  - 意外权重键: {len(inc.unexpected_keys)}")
+                        print("✓ 兼容加载成功 (strict=False)")
+                        print(f"  缺失键: {len(inc.missing_keys)}, 意外键: {len(inc.unexpected_keys)}")
                 else:
-                    print("尝试执行兼容性对齐并以 strict=False 加载...")
                     filtered_sd = _align_and_filter_state_dict(model, state_dict)
                     inc = model.load_state_dict(filtered_sd, strict=False)
-                    print(f"✓ 模型权重兼容性加载成功 (strict=False)")
-                    print(f"  - 缺失权重键: {len(inc.missing_keys)}")
-                    print(f"  - 意外权重键: {len(inc.unexpected_keys)}")
+                    print("✓ 兼容加载成功 (strict=False)")
+                    print(f"  缺失键: {len(inc.missing_keys)}, 意外键: {len(inc.unexpected_keys)}")
 
-            model.to(device); model.eval()
+            # 仅一次放置设备+eval
+            def _finalize_and_report(model_obj, sd_loaded=False):
+                model_obj.to(device)
+                model_obj.eval()
+                total_params = sum(p.numel() for p in model_obj.parameters())
+                trainable_params = sum(p.numel() for p in model_obj.parameters() if p.requires_grad)
+                print(f"模型参数统计: 总计 {total_params:,}, 可训练 {trainable_params:,}")
+                if isinstance(model, DiffusionSuperResolution):
+                    print("说明: 条件UNet在扩散去噪路径中保持等尺预测；最终HR尺寸由调用 super_resolution 时传入的 target_hr_size 决定。")                
+                return model_obj
 
-            total_params = sum(p.numel() for p in model.parameters())
-            trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-            print(f"模型参数统计: 总计 {total_params:,}, 可训练 {trainable_params:,}")
+            model = _finalize_and_report(model)
 
-            return model, norm_strategy, global_scale_factor, (4 if isinstance(model, UNet_4x_Progressive) else sr_factor), downsample_method
+            return model, norm_strategy, global_scale_factor, sr_factor, downsample_method, file_log_params
+            
         except Exception as e:
             print(f"加载模型时出错: {str(e)}")
             import traceback
             traceback.print_exc()
-            return None, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, DOWNSAMPLE_FACTOR, 'skip'
+            return None, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, DOWNSAMPLE_FACTOR, 'skip', {}
 
 # 新增：验证Dropout在推理阶段是否被禁用（eval模式下应禁用）
 def verify_dropout_status(model):
-    import torch.nn as nn
+
     total, active_train = 0, 0
     names_train = []
     for name, m in model.named_modules():
@@ -460,208 +492,423 @@ def verify_dropout_status(model):
     if active_train > 0:
         print(f"  训练态Dropout层示例: {names_train[:5]}{' ...' if len(names_train) > 5 else ''}")
 
+# 新增：测试和保存单个m/z通道的LR和HR对比图
+def visualize_channel_comparison(lr_cube, hr_cube, original_hr=None, channel_idx=None, output_path=None):
+    """
+    可视化对比单个通道的LR输入、HR输出和原始HR图像（如果提供）
+    
+    Args:
+        lr_cube: 低分辨率立方体
+        hr_cube: 高分辨率立方体
+        original_hr: 原始高分辨率立方体（可选）
+        channel_idx: 要可视化的通道索引（如未提供，自动选择强度最高的通道）
+        output_path: 保存路径（可选）
+    """
+    # 如果未指定通道，选择总强度最高的通道
+    if channel_idx is None:
+        # 计算每个通道的总强度
+        channel_sums = np.sum(hr_cube, axis=(0, 1))
+        channel_idx = np.argmax(channel_sums)
+        
+    # 提取对应通道
+    lr_channel = lr_cube[:, :, channel_idx]
+    hr_channel = hr_cube[:, :, channel_idx]
+    
+    # 归一化以便可视化
+    def norm_for_viz(img):
+        min_val = np.min(img)
+        max_val = np.max(img)
+        if max_val > min_val:
+            return (img - min_val) / (max_val - min_val)
+        return img - min_val  # 如果是常数图像
+    
+    lr_viz = norm_for_viz(lr_channel)
+    hr_viz = norm_for_viz(hr_channel)
+    
+    # 设置图形
+    if original_hr is not None:
+        # 如果有原始HR图像，创建3列比较图
+        original_channel = original_hr[:, :, channel_idx]
+        original_viz = norm_for_viz(original_channel)
+        
+        fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+        axes[0].imshow(lr_viz, cmap='hot')
+        axes[0].set_title(f'LR输入 (m/z通道 {channel_idx})')
+        axes[0].axis('off')
+        
+        axes[1].imshow(hr_viz, cmap='hot')
+        axes[1].set_title(f'HR输出 (重建)')
+        axes[1].axis('off')
+        
+        axes[2].imshow(original_viz, cmap='hot')
+        axes[2].set_title(f'原始HR')
+        axes[2].axis('off')
+        
+        # 添加强度信息
+        fig.suptitle(f"通道 {channel_idx} 比较 - LR范围: [{lr_channel.min():.2f}, {lr_channel.max():.2f}], " + 
+                     f"HR输出: [{hr_channel.min():.2f}, {hr_channel.max():.2f}], " +
+                     f"原始HR: [{original_channel.min():.2f}, {original_channel.max():.2f}]", y=0.95)
+    else:
+        # 如果没有原始HR，只创建LR和HR的比较图
+        fig, axes = plt.subplots(1, 2, figsize=(12, 6))
+        axes[0].imshow(lr_viz, cmap='hot')
+        axes[0].set_title(f'LR输入 (m/z通道 {channel_idx})')
+        axes[0].axis('off')
+        
+        axes[1].imshow(hr_viz, cmap='hot')
+        axes[1].set_title(f'HR输出 (重建)')
+        axes[1].axis('off')
+        
+        # 添加强度信息
+        fig.suptitle(f"通道 {channel_idx} 比较 - LR范围: [{lr_channel.min():.2f}, {lr_channel.max():.2f}], " + 
+                     f"HR输出: [{hr_channel.min():.2f}, {hr_channel.max():.2f}]", y=0.95)
+    
+    plt.tight_layout()
+    
+    # 保存或显示
+    if output_path:
+        # 确保文件名合法
+        channel_str = f"channel_{channel_idx}"
+        viz_path = output_path.replace('.imzML', f'_{channel_str}_viz.png')
+        plt.savefig(viz_path, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"可视化比较图已保存到: {viz_path}")
+        return viz_path
+    else:
+        plt.show()
+        return None
+
+def compute_global_log_range(lr_cube, mask_thr=1e-6, high_clip=100, expand_ratio=LOG_EXPAND_RATIO):
+    vals = lr_cube[lr_cube > mask_thr]
+    if vals.size == 0:
+        return 0.0, 1.0, 1e-8
+    epsilon = 1e-8
+    logs = np.log(vals + 1.0 + epsilon)
+    max_log = np.percentile(logs, high_clip)
+    min_log = logs.min()
+    if max_log <= min_log:
+        max_log = min_log + 1.0
+    # 轻度外推，允许比 LR 高一点点
+    span = max_log - min_log
+    max_log = max_log + expand_ratio * span
+    return float(min_log), float(max_log), epsilon
+
+def compute_global_minmax(lr_cube, mask_thr=1e-6, high_clip=99.5):
+    vals = lr_cube[lr_cube > mask_thr]
+    if vals.size == 0:
+        return 0.0, 1.0
+    vmin = float(vals.min())
+    # 使用指定的分位数防止极端峰拉伸（默认 99.5%）
+    vmax = float(np.percentile(vals, high_clip))
+    if vmax <= vmin:
+        vmax = vmin + 1.0
+    return vmin, vmax
+
 def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                          downsample_method='skip',
                          downsample_factor=None,
                          norm_strategy=None,
-                         global_scale_factor=None):
-    """应用模型到整个LR图像，支持不同的下采样方法 (修正版)
-    
-    参数:
-      - model: 训练好的超分辨率模型
-      - lr_cube: 低分辨率数据立方体 (height, width, channels)
-      - patch_size: 处理的patch大小 (未使用，但保留兼容)
-      - step: 滑动窗口步长 (未使用，但保留兼容)
-      - batch_size: 批量处理大小 (未使用，但保留兼容)
-      - device: 计算设备
-      - downsample_method: 下采样方法
-      - downsample_factor: 超分辨率因子
-      - norm_strategy: 归一化策略
-      - global_scale_factor: 全局缩放因子
-    
-    返回:
-      - hr_cube: 高分辨率数据立方体
+                         global_scale_factor=None,
+                         global_max_log_override=None,
+                         sampling_steps=None,
+                         eta=None,
+                         allow_norm_fallback=False,
+                         global_norm=None):
     """
-    # 设置默认值
+    整图推理：批量按通道归一化并重建。
+    不再使用背景掩码与形态学操作，仅基于通道强度阈值(active_ratio)过滤空通道。
+    """
+    # 缺省参数
     if downsample_factor is None:
         downsample_factor = DOWNSAMPLE_FACTOR
     if norm_strategy is None:
         norm_strategy = NORM_STRATEGY
     if global_scale_factor is None:
         global_scale_factor = GLOBAL_SCALE_FACTOR
-        
-    # 更新模型的超分辨率因子（如果支持动态更新）
+
+    # 动态更新模型的 SR 因子
     if hasattr(model, "update_sr_factor"):
         current_factor = getattr(model, 'sr_factor', None)
         if current_factor != downsample_factor:
             print(f"更新推理模型SR因子: {current_factor} -> {downsample_factor}")
             model.update_sr_factor(downsample_factor)
-            # 确保模型在正确设备上
-            model.to(device)
-            model.eval()  # 确保推理模式
+            model.to(device).eval()
 
+    # 检测是否为扩散模型
+    is_diffusion_model = isinstance(model, DiffusionSuperResolution)
+    if is_diffusion_model:
+        sampling_steps_use = sampling_steps if sampling_steps is not None else DIFFUSION_SAMPLING_STEPS
+        eta_use = eta if eta is not None else DIFFUSION_ETA
+        print(f"检测到扩散模型，将使用扩散采样进行超分辨率重建")
+        print(f"使用 {sampling_steps_use} 步扩散采样 (总步数: {model.diffusion.timesteps})")
+        if hasattr(model.diffusion, 'sampling_steps'):
+            model.diffusion.sampling_steps = sampling_steps_use
+    else:
+        sampling_steps_use, eta_use = None, None
+
+    # 计算 padding 到16的倍数
     h_orig, w_orig, c = lr_cube.shape
-    
-    pad_h = (downsample_factor - (h_orig % downsample_factor)) % downsample_factor
-    pad_w = (downsample_factor - (w_orig % downsample_factor)) % downsample_factor
-
+    pad_h = (16 - h_orig % 16) % 16
+    pad_w = (16 - w_orig % 16) % 16
     padded_lr_cube = np.pad(lr_cube, ((0, pad_h), (0, pad_w), (0, 0)), mode='constant', constant_values=0)
-    
     h_padded, w_padded, _ = padded_lr_cube.shape
-    hr_h_padded, hr_w_padded = h_padded * downsample_factor, w_padded * downsample_factor
+    print(f"原始LR尺寸: {h_orig}x{w_orig}, padding后: {h_padded}x{w_padded}")
+
+    # 目标 HR 尺寸
+    hr_h_padded = h_padded * downsample_factor
+    hr_w_padded = w_padded * downsample_factor
     hr_cube = np.zeros((hr_h_padded, hr_w_padded, c), dtype=np.float32)
-    
-    # 添加内存监控
+
     if torch.cuda.is_available():
-        print(f"GPU内存使用: {torch.cuda.memory_allocated(device) / 1024**3:.2f} GB")
+        try:
+            print(f"GPU内存使用: {torch.cuda.memory_allocated(device) / 1024**3:.2f} GB")
+        except Exception:
+            pass
 
-    # 首次扫描计算全局信号统计
-    print("首次扫描计算信号统计...")
-    global_lr_max = np.max(lr_cube)
-    expected_hr_max = global_lr_max * 1.5
-    print(f"全局LR统计: 最大值 = {global_lr_max:.2f}")
-    print(f"预期HR最大值范围: {expected_hr_max:.2f}")
+    # 预计算“文件级”归一化参数
+    file_level_norm_params = None
+    if norm_strategy == 'image_shared_minmax':
+        lr_min_file = float(lr_cube.min())
+        lr_max_file = float(lr_cube.max())
+        if lr_max_file <= lr_min_file:
+            lr_max_file = lr_min_file + 1.0
+        file_level_norm_params = (lr_min_file, lr_max_file)
+        print(f"[推理归一化] 'image_shared_minmax': min={lr_min_file:.2f}, max={lr_max_file:.2f}")
 
-    for channel_idx in tqdm(range(c), desc="处理m/z通道"):
-        channel_image = padded_lr_cube[:, :, channel_idx]
+    global_minmax_params = None
+    # "unified_diffusion_norm" 必须使用数据集级的全局线性参数
+    if norm_strategy == 'unified_diffusion_norm':
+        # 1. 初始化变量
+        g_min = 0.0
+        g_max_train = None # 初始化该变量，防止报错
+
+        # 2. 尝试从 global_norm 获取训练时的最大值
+        if global_norm and 'linear' in global_norm:
+            g_min = global_norm['linear'].get('min', 0.0)
+            g_max_train = global_norm['linear'].get('max') # 获取训练集的最大值
         
-        # 只处理含有数据的通道
-        if np.max(channel_image) > 1e-6:
-            h_img, w_img = channel_image.shape
-            
-            # 转为张量 (1,1,H,W)
-            input_tensor = torch.from_numpy(channel_image.astype(np.float32)).unsqueeze(0).unsqueeze(0)
-            
-            min_val, max_val = torch.min(input_tensor), torch.max(input_tensor)
-            mean_val = torch.mean(input_tensor)
-            std_val = torch.std(input_tensor).clamp_min(1e-8)
+        # 3. 如果没获取到，使用当前文件的 99.5 分位作为回退
+        if g_max_train is None:
+            # 注意：这里最好打印一个警告，因为这意味着归一化标准不统一
+            print("警告: 未找到全局训练最大值，使用当前文件 99.5% 分位数作为基准。")
+            g_max_train = float(np.percentile(lr_cube[lr_cube > 0], 99.5)) if np.any(lr_cube > 0) else 1.0
 
-            # 根据不同的归一化策略进行处理
-            if norm_strategy == 'standardize':
-                # 标准化归一化
-                input_tensor = (input_tensor - mean_val) / std_val
-            elif norm_strategy == 'patch':
-                # 基于patch的归一化
-                if max_val > min_val:
-                    input_tensor = (input_tensor - min_val) / (max_val - min_val + 1e-8)
-                else:
-                    input_tensor = torch.zeros_like(input_tensor)
-            elif norm_strategy == 'patch_zscore':
-                # 基于patch的Z-score归一化
-                input_tensor = (input_tensor - mean_val) / std_val
-            elif norm_strategy == 'patch_minmax':
-                # 基于patch的min-max归一化
-                if max_val > min_val:
-                    input_tensor = (input_tensor - min_val) / (max_val - min_val + 1e-8)
-                else:
-                    input_tensor = torch.zeros_like(input_tensor)
-            elif norm_strategy == 'absolute':
-                # 绝对强度模式
-                if torch.isnan(input_tensor).any() or torch.isinf(input_tensor).any():
-                    input_tensor = torch.nan_to_num(input_tensor, nan=0.0, posinf=input_tensor.max(), neginf=0.0)
-                if global_scale_factor is not None:
-                    input_tensor = input_tensor * global_scale_factor
-            elif norm_strategy == 'joint_scale':
-                # 联合缩放
-                if max_val > min_val:
-                    input_tensor = (input_tensor - min_val) / (max_val - min_val + 1e-8)
-                else:
-                    input_tensor = torch.zeros_like(input_tensor)
-            elif norm_strategy == 'log+absolute':
-                # 对数+绝对强度
-                input_tensor = torch.log1p(input_tensor + 1e-8)
-                if torch.isnan(input_tensor).any() or torch.isinf(input_tensor).any():
-                    input_tensor = torch.nan_to_num(input_tensor, nan=0.0, posinf=input_tensor.max(), neginf=0.0)
-                if global_scale_factor is not None:
-                    input_tensor = input_tensor * global_scale_factor
-            elif norm_strategy == 'log+batch':
-                # 对数+批次归一化
-                input_tensor = torch.log1p(input_tensor + 1e-8)
-                log_min_val, log_max_val = torch.min(input_tensor), torch.max(input_tensor)
-                if log_max_val > log_min_val:
-                    input_tensor = (input_tensor - log_min_val) / (log_max_val - log_min_val + 1e-8)
-                else:
-                    input_tensor = torch.zeros_like(input_tensor)
+        # 4. 计算当前文件的真实最大值
+        file_max = float(np.max(lr_cube)) if np.any(lr_cube > 0) else g_max_train
+        
+        # 5. 决定最终使用的归一化上限 (c_max_used)
+        # 逻辑：如果当前文件比训练集还亮，必须扩大上限，否则高亮区域会被截断成一片死白
+        if file_max > g_max_train:
+            print(f"[归一化调整] 文件最大值 {file_max:.1f} > 训练上界 {g_max_train:.1f}。临时扩大归一化上限。")
+            c_max_used = file_max
+        else:
+            # 否则，坚持使用训练集的上限，保证强度映射的绝对统一
+            print(f"[归一化] 文件最大值 {file_max:.1f} <= 训练上界 {g_max_train:.1f}。使用训练上界。")
+            c_max_used = g_max_train
+
+        # 6. 安全检查
+        if c_max_used <= g_min:
+            c_max_used = g_min + 1.0
             
-            # 推理：直接输入整张 pad 后的图像
+        global_minmax_params = (g_min, c_max_used)
+        print(f"[最终线性范围] min={g_min:.2f} max={c_max_used:.2f}")
+    
+    # 其他策略（如 diffusion_norm, joint_scale）可以保留文件级计算（如果需要的话）
+    elif norm_strategy in ('diffusion_norm', 'joint_scale'):
+        g_min, g_max = compute_global_minmax(lr_cube, mask_thr=MSI_ZERO_MASK_THRESHOLD, high_clip=99.5)
+        global_minmax_params = (g_min, g_max)
+        print(f"[推理归一化] 文件级 min/max: min={g_min:.2f}, max={g_max:.2f}")
+
+    # === 【修改 1: 激进的 Log 范围扩展】 ===
+    global_log_params = None
+    if norm_strategy == 'log_unified_diffusion_norm':
+        file_min_val = float(lr_cube.min())
+        file_max_val = float(lr_cube.max())
+        train_min_log, train_max_log, train_eps = 0.0, 10.0, 1e-8
+        if global_norm and 'log' in global_norm:
+            train_min_log = global_norm['log']['min_log']
+            train_max_log = global_norm['log']['max_log']
+            train_eps = global_norm['log']['eps']
+        current_eps = train_eps
+        current_file_max_log = np.log(file_max_val + 1.0 + current_eps)
+        current_file_min_log = np.log(max(file_min_val, 0) + 1.0 + current_eps)
+        # 激进扩展 max_log，增加 5% 余量
+        final_max_log = max(train_max_log, current_file_max_log) * 1.05
+        final_min_log = min(train_min_log, current_file_min_log)
+        print(f"[Fix Normalization] Log范围调整: [{final_min_log:.3f}, {final_max_log:.3f}] (含5%余量)")
+        global_log_params = (final_min_log, final_max_log, current_eps)
+
+    CHANNEL_BATCH_SIZE = INFERENCE_CHANNEL_BATCH_SIZE
+
+    # === 新增 log_unified_diffusion_norm 归一化参数读取 ===
+    if norm_strategy == 'log_unified_diffusion_norm':
+        if global_norm and 'log_unified' in global_norm:
+            train_log_max = global_norm['log_unified']['global_log_max']
+            train_eps = global_norm['log_unified']['eps']
+        else:
+            file_max = float(np.percentile(lr_cube, 99.5))
+            train_log_max = np.log(file_max + 1.0 + 1e-8)
+            train_eps = 1e-8
+            print(f"警告: 使用文件级 Log Max: {train_log_max:.2f}")
+        print(f"[Log Norm] 使用 Global Log Max: {train_log_max:.2f}")
+
+    # === 新增 Sqrt 归一化参数读取 ===
+    MANUAL_TRAIN_MAX = 1485.04
+    train_log_max = 1.0
+    train_eps = 1e-8
+    train_sqrt_max = 1.0
+
+    # === 初始化 Sqrt 参数 ===
+    if norm_strategy == 'sqrt_unified_diffusion_norm':
+        found_params = False
+        if global_norm and 'sqrt_unified' in global_norm:
+            train_sqrt_max = global_norm['sqrt_unified']['global_sqrt_max']
+            print(f"[Sqrt Norm] 从模型权重加载 Global Sqrt Max: {train_sqrt_max:.4f}")
+            found_params = True
+        if not found_params:
+            print(f"⚠️ 警告: 使用手动预设值 (Safe Mode)")
+            train_sqrt_max = MANUAL_TRAIN_MAX  # 直接赋值，不再开根号
+            print(f"[Sqrt Norm] 使用手动 Global Sqrt Max: {train_sqrt_max:.4f}")
+
+    for batch_start in tqdm(range(0, c, INFERENCE_CHANNEL_BATCH_SIZE), desc=f"处理通道批次", position=0):
+        batch_end = min(batch_start + INFERENCE_CHANNEL_BATCH_SIZE, c)
+        batch_channels = range(batch_start, batch_end)
+        batch_inputs, batch_denorm_params, batch_has_data = [], [], []
+        batch_lr_masks = []
+        for channel_idx in batch_channels:
+            channel_image = padded_lr_cube[:, :, channel_idx]
+            lr_mask = channel_image > MSI_ZERO_MASK_THRESHOLD
+            batch_lr_masks.append(torch.from_numpy(lr_mask).float())
+            active_ratio = float(lr_mask.mean())
+            has_data = (float(channel_image.max()) > MSI_ZERO_MASK_THRESHOLD) and (
+                active_ratio >= INFERENCE_EMPTY_CHANNEL_MIN_ACTIVE_RATIO
+            )
+            batch_has_data.append(has_data)
+            if not has_data:
+                batch_inputs.append(None); batch_denorm_params.append(None)
+                continue
+            input_tensor = torch.from_numpy(channel_image.astype(np.float32)).unsqueeze(0).unsqueeze(0)
+            # === Sqrt 前向归一化 ===
+            if norm_strategy == 'sqrt_unified_diffusion_norm':
+                sqrts = torch.sqrt(input_tensor)
+                v = sqrts / (train_sqrt_max + 1e-8)
+                input_tensor = torch.clamp(v * 2.0 - 1.0, -1.0, 1.0).float()
+                denorm_params = ('sqrt_unified', train_sqrt_max)
+            # === Sqrt 前向归一化 ===
+            elif norm_strategy == 'log_unified_diffusion_norm':
+                logs = torch.log(input_tensor + 1.0 + train_eps)
+                v = logs / (train_log_max + 1e-8)
+                input_tensor = torch.clamp(v * 2.0 - 1.0, -1.0, 1.0).float()
+                denorm_params = ('log_unified', train_log_max, train_eps)
+            elif norm_strategy == 'image_shared_minmax' and file_level_norm_params is not None:
+                mn, mx = file_level_norm_params
+                if mx > mn:
+                    v = (input_tensor - mn)/(mx - mn + 1e-8)
+                    input_tensor = torch.clamp(v * 2 - 1, -1, 1).float()
+                else:
+                    input_tensor.fill_(-1.0)
+                denorm_params = ('minmax', mn, mx)
+            elif norm_strategy in ('unified_diffusion_norm','diffusion_norm','joint_scale'):
+                # 如果 global_minmax_params 未初始化，回退到基于当前文件的估计值
+                if global_minmax_params is None:
+                    print("警告: global_minmax_params 未初始化，使用基于当前文件的估计 min/max")
+                    c_min, c_max = compute_global_minmax(lr_cube, mask_thr=MSI_ZERO_MASK_THRESHOLD, high_clip=99.5)
+                else:
+                    c_min, c_max = global_minmax_params
+                # 防止除零或异常范围
+                 # 线性公式
+                if c_max <= c_min:
+                    c_max = c_min + 1.0
+                v = (input_tensor - c_min) / (c_max - c_min + 1e-8)
+                input_tensor = torch.clamp(v * 2.0 - 1.0, -1.0, 1.0).float()
+                denorm_params = ('minmax', c_min, c_max)
+            elif norm_strategy == 'absolute':
+                if global_scale_factor is not None:
+                    input_tensor = input_tensor * global_scale_factor
+                input_tensor = input_tensor.float()
+                denorm_params = ('absolute', global_scale_factor if global_scale_factor else 1.0)
+            else:
+                mn = float(input_tensor.min()); mx = float(input_tensor.max())
+                if mx > mn:
+                    v = (input_tensor - mn)/(mx - mn + 1e-8)
+                    input_tensor = torch.clamp(v*2 - 1, -1, 1).float()
+                else:
+                    input_tensor.fill_(-1.0)
+                denorm_params = ('minmax', mn, mx)
+            batch_inputs.append(input_tensor); batch_denorm_params.append(denorm_params)
+
+        # 批量推理
+        if any(inp is not None for inp in batch_inputs):
             with torch.no_grad():
-                input_tensor = input_tensor.to(device)
-                output = model(input_tensor)
-                sr_image = output.cpu().numpy().squeeze()
-            
-            # --- 反归一化 --- (集中所有策略的反归一化逻辑)
-            if norm_strategy == 'standardize':
-                sr_image = sr_image * std_val.item() + mean_val.item()
-            elif norm_strategy in ['patch', 'patch_zscore', 'patch_minmax', 'joint_scale']:
-                if max_val > min_val:
-                    sr_image = sr_image * (max_val.item() - min_val.item()) + min_val.item()
-            elif norm_strategy == 'absolute':
-                if global_scale_factor is not None and global_scale_factor != 1.0:
-                    sr_image = sr_image / global_scale_factor
-            elif norm_strategy == 'log+absolute':
-                if global_scale_factor is not None and global_scale_factor != 1.0:
-                    sr_image = sr_image / global_scale_factor
-                sr_image = np.expm1(sr_image)
-                sr_image = np.clip(sr_image, 0, 1e8)
-                sr_image = np.nan_to_num(sr_image, nan=0.0, posinf=1e8, neginf=0.0)
-            elif norm_strategy == 'log+batch':
-                if log_max_val > log_min_val:
-                    sr_image = sr_image * (log_max_val.item() - log_min_val.item()) + log_min_val.item()
-                sr_image = np.expm1(sr_image)
-                sr_image = np.clip(sr_image, 0, 1e8)
-                sr_image = np.nan_to_num(sr_image, nan=0.0, posinf=1e8, neginf=0.0)
-            
-            sr_image = np.maximum(sr_image, 0)
-            
-            # =================================================================
-            # ========== 最终优化步骤：后处理智能去噪 ==========
-            # =================================================================
-            # 仅在图像包含有效信号时应用去噪
-            if np.any(sr_image):
-                # 1. 自动估计图像中的噪声标准差
-                sigma_est = np.mean(estimate_sigma(sr_image, channel_axis=None))
-                
-                # 2. 应用非局部均值去噪
-                # h 参数控制去噪强度，与噪声水平相关
-                sr_image = denoise_nl_means(
-                    sr_image.astype(np.float32), 
-                    h=1.0 * sigma_est,  # h=1.0*sigma_est 是一个很好的起点
-                    fast_mode=True,
-                    patch_size=5,       # 搜索窗口大小
-                    patch_distance=6    # 搜索区域
-                )
-            
-            # 直接赋值到 hr_cube
-            hr_cube[:, :, channel_idx] = sr_image
-            
-            # 清理内存
-            del input_tensor, output, sr_image
+                valid_inputs = [inp for inp in batch_inputs if inp is not None]
+                lr_batch = torch.cat(valid_inputs, dim=0).to(device).float().contiguous()
+                hr_norm = model.super_resolution(
+                    lr_image=lr_batch,
+                    sampler='ddim',
+                    num_sampling_steps=sampling_steps_use if is_diffusion_model else None,
+                    eta=eta_use if is_diffusion_model else None,
+                    verbose=False,
+                    target_hr_size=(hr_h_padded, hr_w_padded),
+                ).float().cpu()
+                bidx = 0
+                for ci, has_data in enumerate(batch_has_data):
+                    if not has_data: continue
+                    denorm_params = batch_denorm_params[ci]
+                    out_norm = torch.clamp(hr_norm[bidx, 0], -1.0, 1.0)
+                    lr_mask_tensor = batch_lr_masks[ci].unsqueeze(0).unsqueeze(0)
+                    hr_mask = F.interpolate(lr_mask_tensor, size=(hr_h_padded, hr_w_padded), mode='bilinear', align_corners=False)
+                    hr_mask = (hr_mask > 0.5).float().squeeze()
+                    tag = denorm_params[0] if denorm_params else None
+                    # === Sqrt 反向归一化 ===
+                    if tag == 'sqrt_unified':
+                        _, s_max = denorm_params
+                        out01 = (out_norm + 1.0) * 0.5
+                        out_sqrt = out01 * s_max
+                        out_int = out_sqrt ** 2
+                        # === Sqrt 专用噪声门控 ===
+                        threshold = (s_max ** 2) * 0.0001
+                        out_int[out_int < threshold] = 0.0
+                    # === 新增 log_unified_diffusion_norm 反归一化及噪声门控 ===
+                    elif tag == 'log_unified':
+                        _, l_max, eps = denorm_params
+                        out01 = (out_norm + 1.0) * 0.5
+                        out_log = out01 * l_max
+                        out_int = torch.exp(out_log) - 1.0 - eps
+                        out_int = torch.clamp(out_int, min=0.0)
+                        # 噪声门控：小于 max*0.001 强制置零
+                        threshold = np.exp(l_max) * 0.001
+                        out_int[out_int < threshold] = 0.0
+                    elif tag == 'global_log':
+                        _, min_log, max_log, epsilon = denorm_params
+                        out01 = (out_norm + 1.0)*0.5
+                        out_log = out01 * (max_log - min_log) + min_log
+                        out_int = torch.exp(out_log) - 1.0 - epsilon
+                        out_int = torch.clamp(out_int, min=0.0)
+                    elif tag == 'minmax':
+                        _, c_min, c_max = denorm_params
+                        out01 = (out_norm + 1.0) * 0.5
+                        # 线性反解
+                        out_int = out01 * (c_max - c_min) + c_min
+                        # 确保非负
+                        out_int = torch.clamp(out_int, min=0.0)
+                    elif tag == 'absolute':
+                        scale = denorm_params[1]
+                        out_int = torch.clamp((out_norm + 1.0)*0.5, 0.0, 1.0) * (scale if scale else 1.0)
+                    else:
+                        out_int = torch.clamp(out_norm, min=0.0)
+                    out_int = out_int * hr_mask
+                    hr_cube[..., batch_start + ci] = out_int.numpy()
+                    bidx += 1
+
+        # 适度清理
+        if (batch_start // CHANNEL_BATCH_SIZE) % 10 == 0:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             gc.collect()
-    
+
+    # 裁剪回原尺寸
     hr_cube = hr_cube[0:h_orig * downsample_factor, 0:w_orig * downsample_factor, :]
-    
-    try:
-        coords = top_pixel_locations(hr_cube, N=50)
-        print("\n诊断: top-50 明亮像素 (hr) 与对应 lr 简要对比：")
-        for (r, c) in coords:
-            lr_r = r // downsample_factor
-            lr_c = c // downsample_factor
-            # 边界检查
-            lr_r = min(lr_r, lr_cube.shape[0]-1)
-            lr_c = min(lr_c, lr_cube.shape[1]-1)
-            hr_val = hr_cube[r, c, :].max()
-            lr_val = lr_cube[lr_r, lr_c, :].max()
-            ratio = hr_val / (lr_val + 1e-12)
-            if ratio > 1.5:   # 若 HR 明显放大
-                flag = "↑放大"
-            else:
-                flag = ""
-            print(f" HR({r},{c}) max={hr_val:.2f}  <-- LR({lr_r},{lr_c}) max={lr_val:.2f}  ratio={ratio:.2f} {flag}")
-    except Exception as e:
-        print("诊断 top_pixel 失败：", e)
-                
+
     print(f"HR数据全局最大强度: {np.max(hr_cube):.2f}")
     return hr_cube
 
@@ -685,7 +932,7 @@ def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path, scale_f
                 imzml_y = min_y + y_idx
                 
                 pixel_data = hr_cube[y_idx, x_idx, :]
-                non_zero_indices = np.where(pixel_data > 1e-4)[0]
+                non_zero_indices = np.where(pixel_data > SAVE_MIN_INTENSITY)[0]  # 从 1e-4 提高到数据量级匹配的阈值
                 
                 if len(non_zero_indices) > 0:
                     mzs = reference_mzs[non_zero_indices].astype(np.float64)
@@ -759,11 +1006,8 @@ def _box_filter_numpy(img, k=11):
 def calculate_metrics(original, prediction, mask=None):
     """
     计算图像质量评估指标: PSNR, SSIM, MAE, MSE
-    修改：
-      - PSNR/MSE/MAE 基于原始强度（clip prediction 后），反映绝对误差
-      - SSIM 基于归一化，专注结构
-      - 爆炸阈值调整到 1.5x orig_max
-      - 添加爆炸点比例日志
+    说明：已删除“爆炸阈值”和“按比例剔除像素”的过滤逻辑，
+    保留基本的非负裁剪以避免负值影响，所有通道均参与评估。
     """
     original = np.asarray(original, dtype=np.float64)
     prediction = np.asarray(prediction, dtype=np.float64)
@@ -771,29 +1015,22 @@ def calculate_metrics(original, prediction, mask=None):
         raise ValueError("original 和 prediction 的形状必须相同")
 
     orig_max = float(np.max(original)) if np.max(original) > 0 else 1.0
-    pred_max = float(np.max(prediction)) if np.max(prediction) > 0 else 1.0
 
-    # Clip prediction 到合理范围（避免爆炸影响绝对指标）
-    prediction_clipped = np.clip(prediction, 0, orig_max * 1.5)
+    # 仅做非负裁剪，避免负值影响（不再使用任何“爆炸”阈值或剔除逻辑）
+    prediction_clipped = np.maximum(prediction, 0.0)
 
-    # 归一化用于 SSIM
+    # 归一化用于 SSIM（基于原始最大值）
     orig_norm = original / (orig_max + 1e-12)
-    pred_norm = prediction_clipped / (orig_max + 1e-12)  # 用 orig_max 统一归一化，避免 scale 差异
+    pred_norm = prediction_clipped / (orig_max + 1e-12)
 
     if mask is None:
         mask = (original > 0) | (prediction > 0)
     mask = np.asarray(mask, dtype=bool)
 
-    # 爆炸 mask（> orig_max * 1.5）
-    explosion_mask = prediction > (orig_max * 1.5)
-    explosion_ratio = np.sum(explosion_mask) / np.sum(mask) if np.sum(mask) > 0 else 0.0
-    # print(f"通道爆炸点比例: {explosion_ratio:.4f}")
-    mask = mask & (~explosion_mask)
-
     if not np.any(mask):
         return {'psnr': 0.0, 'ssim': 0.0, 'mae': float('inf'), 'mse': float('inf')}
 
-    # MSE/MAE/PSNR 用 clipped 原始值
+    # MSE/MAE/PSNR 用裁剪后的 prediction_clipped
     orig_valid = original[mask]
     pred_valid = prediction_clipped[mask]
     mse = np.mean((orig_valid - pred_valid) ** 2)
@@ -801,7 +1038,7 @@ def calculate_metrics(original, prediction, mask=None):
     max_val = orig_max  # 用 orig_max 统一
     psnr = 20 * np.log10(max_val) - 10 * np.log10(mse) if mse > 0 else float('inf')
 
-    # SSIM 用 norm 值
+    # SSIM 用归一化后的 pred_norm / orig_norm
     ssim_value = None
     try:
         import torch
@@ -851,7 +1088,12 @@ def calculate_metrics(original, prediction, mask=None):
         except Exception:
             try:
                 from skimage.metrics import structural_similarity as ssim_func
-                ssim_value = float(ssim_func(orig_norm, pred_norm, data_range=1.0, channel_axis=None))
+                ssim_res = ssim_func(orig_norm, pred_norm, data_range=1.0, channel_axis=None)
+                # skimage may return either a scalar score or (score, full_map); handle both cases
+                if isinstance(ssim_res, tuple) or isinstance(ssim_res, list):
+                    ssim_value = float(ssim_res[0])
+                else:
+                    ssim_value = float(ssim_res)
             except Exception:
                 ssim_value = 0.0
 
@@ -862,37 +1104,10 @@ def calculate_metrics(original, prediction, mask=None):
         'mse': mse
     }
 
-def calculate_image_entropy(image, bins=256):
-    """
-    计算图像的熵值，作为结构复杂性的度量
-    
-    Args:
-        image: 2D图像数组
-        bins: 直方图的箱数
-        
-    Returns:
-        熵值 (标量)
-    """
-    # 将图像归一化到[0,1]区间
-    image = np.asarray(image)
-    if np.max(image) - np.min(image) > 0:
-        norm_image = (image - np.min(image)) / (np.max(image) - np.min(image))
-    else:
-        return 0.0  # 无变化的图像熵为0
-    
-    # 计算图像直方图
-    hist, _ = np.histogram(norm_image, bins=bins, range=(0, 1), density=True)
-    
-    # 计算熵
-    hist = hist[hist > 0]  # 只考虑非零概率
-    entropy = -np.sum(hist * np.log2(hist))
-    
-    return entropy
-
 def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True):
     """
     评估HR图像立方体质量，如果提供了原始HR，则与之比较。
-    calc_high_quality: 是否计算高质量通道相关内容
+    已移除高质量通道分组，只输出基本的非负裁剪以避免负值影响，所有通道均参与评估。
     """
     # 如果未提供原始HR进行比较，仅返回基本统计信息
     if original_hr_cube is None:
@@ -926,21 +1141,6 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True):
     h, w, c = hr_cube.shape  # 更新尺寸（可能已裁剪）
     
     channel_metrics = []
-    high_quality_metrics = []
-    hr_entropies = []
-    hr_entropy_threshold = None
-    high_quality_hr_indices = set()
-    high_quality_valid = 0
-    high_quality_avg = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
-
-    if calc_high_quality:
-        print("计算通道熵值以筛选高质量通道...")
-        for i in tqdm(range(c), desc="计算通道熵"):
-            entropy = calculate_image_entropy(original_hr_cube[:, :, i])
-            hr_entropies.append(entropy)
-        hr_entropy_threshold = np.percentile(hr_entropies, 50)
-        high_quality_hr_indices = {i for i, e in enumerate(hr_entropies) if e > hr_entropy_threshold}
-        print(f"熵阈值: {hr_entropy_threshold:.4f}, 高质量通道数: {len(high_quality_hr_indices)}/{c}")
 
     for i in tqdm(range(c), desc="评估通道"):
         hr_channel = hr_cube[:, :, i]
@@ -948,23 +1148,15 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True):
         mask = (hr_channel > 0) | (orig_channel > 0)
         if np.any(mask):
             metrics = calculate_metrics(orig_channel, hr_channel, mask)
-            if calc_high_quality:
-                is_high_quality = i in high_quality_hr_indices
-                metrics['is_high_quality'] = is_high_quality
-                metrics['entropy'] = hr_entropies[i]
-                if is_high_quality:
-                    high_quality_metrics.append(metrics)
             channel_metrics.append(metrics)
         else:
             metrics = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
-            if calc_high_quality:
-                metrics['is_high_quality'] = False
-                metrics['entropy'] = 0
             channel_metrics.append(metrics)
 
     # 计算所有通道的平均指标
     valid_channels = 0
-    avg_metrics = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
+    # 初始化为浮点数以允许除法产生浮点结果（避免类型检查器将 int 期望为 value）
+    avg_metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0}
     for metrics in channel_metrics:
         if metrics['psnr'] > 0:
             for key in avg_metrics:
@@ -974,264 +1166,222 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True):
         for key in avg_metrics:
             avg_metrics[key] /= valid_channels
 
-    if calc_high_quality:
-        for metrics in high_quality_metrics:
-            if metrics['psnr'] > 0:
-                for key in high_quality_avg:
-                    high_quality_avg[key] += metrics[key]
-                high_quality_valid += 1
-        if high_quality_valid > 0:
-            for key in high_quality_avg:
-                high_quality_avg[key] /= high_quality_valid
-
-        return {
-            'type': 'full_comparison',
-            'average_metrics': avg_metrics,
-            'high_quality_metrics': high_quality_avg,
-            'channel_metrics': channel_metrics,
-            'valid_channels': valid_channels,
-            'total_channels': c,
-            'high_quality_channels': high_quality_valid,
-            'entropy_threshold': hr_entropy_threshold,
-            'hr_entropies': hr_entropies
-        }
-    else:
-        return {
-            'type': 'full_comparison',
-            'average_metrics': avg_metrics,
-            'channel_metrics': channel_metrics,
-            'valid_channels': valid_channels,
-            'total_channels': c
-        }
+    # 只返回全部通道评估
+    return {
+        'type': 'full_comparison',
+        'average_metrics': avg_metrics,
+        'channel_metrics': channel_metrics,
+        'valid_channels': valid_channels,
+        'total_channels': c
+    }
 
 def plot_channel_metrics(channel_metrics, output_path, show_high_quality=True):
     """
     绘制每个通道的评估指标小提琴图，并保存为PNG文件。
-    show_high_quality: 是否区分高质量通道和普通通道
+    已移除高质量通道分组，只绘制全部通道。
     """
-    import numpy as np
-    import matplotlib.pyplot as plt
+    # 只绘制全部通道，不区分高质量
+    psnr_all = [m['psnr'] for m in channel_metrics if m['psnr'] > 0]
+    ssim_all = [m['ssim'] for m in channel_metrics if m['ssim'] is not None and m['ssim'] > 0]
+    mae_all = [m['mae'] for m in channel_metrics if m['mae'] < float('inf')]
+    mse_all = [m['mse'] for m in channel_metrics if m['mse'] < float('inf')]
 
-    if show_high_quality:
-        # 区分高质量通道和普通通道
-        psnr_high = [m['psnr'] for m in channel_metrics if m.get('is_high_quality', False) and m['psnr'] > 0]
-        psnr_normal = [m['psnr'] for m in channel_metrics if not m.get('is_high_quality', False) and m['psnr'] > 0]
-        
-        ssim_high = [m['ssim'] for m in channel_metrics if m.get('is_high_quality', False) and m['ssim'] is not None and m['ssim'] > 0]
-        ssim_normal = [m['ssim'] for m in channel_metrics if not m.get('is_high_quality', False) and m['ssim'] is not None and m['ssim'] > 0]
-        
-        mae_high = [m['mae'] for m in channel_metrics if m.get('is_high_quality', False) and m['mae'] < float('inf')]
-        mae_normal = [m['mae'] for m in channel_metrics if not m.get('is_high_quality', False) and m['mae'] < float('inf')]
-        
-        mse_high = [m['mse'] for m in channel_metrics if m.get('is_high_quality', False) and m['mse'] < float('inf')]
-        mse_normal = [m['mse'] for m in channel_metrics if not m.get('is_high_quality', False) and m['mse'] < float('inf')]
-        
-        # 提取熵值（如果存在）
-        entropies = [m.get('entropy', 0) for m in channel_metrics]
-        
-        # 创建子图 (2x3)，添加熵分布图
-        fig, axes = plt.subplots(2, 3, figsize=(18, 12))
-        fig.suptitle('Channel Metrics Distribution', fontsize=16)
-        
-        # PSNR小提琴图
-        ax = axes[0, 0]
-        vplt = ax.violinplot([psnr_high, psnr_normal], showmeans=True, showmedians=True)
-        # 设置高质量通道小提琴图为蓝色，普通通道为灰色
-        if len(vplt['bodies']) >= 2:
-            vplt['bodies'][0].set_facecolor('royalblue')
-            vplt['bodies'][1].set_facecolor('lightgray')
-        ax.set_title('PSNR (dB)')
-        ax.set_ylabel('PSNR')
-        ax.set_xticks([1, 2])
-        ax.set_xticklabels(['High Quality', 'Normal'])
-        ax.grid(True, alpha=0.3)
-        if psnr_high:
-            ax.text(0.05, 0.95, f'Avg: {np.mean(psnr_high):.2f}dB', 
-                    transform=ax.transAxes, fontsize=10, va='top')
-        
-        # SSIM小提琴图
-        ax = axes[0, 1]
-        vplt = ax.violinplot([ssim_high, ssim_normal], showmeans=True, showmedians=True)
-        # 设置高质量通道小提琴图为蓝色，普通通道为灰色
-        if len(vplt['bodies']) >= 2:
-            vplt['bodies'][0].set_facecolor('royalblue')
-            vplt['bodies'][1].set_facecolor('lightgray')
-        ax.set_title('SSIM')
-        ax.set_ylabel('SSIM')
-        ax.set_xticks([1, 2])
-        ax.set_xticklabels(['High Quality', 'Normal'])
-        ax.grid(True, alpha=0.3)
-        if ssim_high:
-            ax.text(0.05, 0.95, f'Avg: {np.mean(ssim_high):.4f}', 
-                    transform=ax.transAxes, fontsize=10, va='top')
-        
-        # MAE小提琴图
-        ax = axes[1, 0]
-        vplt = ax.violinplot([mae_high, mae_normal], showmeans=True, showmedians=True)
-        # 设置高质量通道小提琴图为蓝色，普通通道为灰色
-        if len(vplt['bodies']) >= 2:
-            vplt['bodies'][0].set_facecolor('royalblue')
-            vplt['bodies'][1].set_facecolor('lightgray')
-        ax.set_title('MAE')
-        ax.set_ylabel('MAE')
-        ax.set_xticks([1, 2])
-        ax.set_xticklabels(['High Quality', 'Normal'])
-        ax.grid(True, alpha=0.3)
-        if mae_high:
-            ax.text(0.05, 0.95, f'Avg: {np.mean(mae_high):.6f}', 
-                    transform=ax.transAxes, fontsize=10, va='top')
-        
-        # MSE小提琴图
-        ax = axes[1, 1]
-        vplt = ax.violinplot([mse_high, mse_normal], showmeans=True, showmedians=True)
-        # 设置高质量通道小提琴图为蓝色，普通通道为灰色
-        if len(vplt['bodies']) >= 2:
-            vplt['bodies'][0].set_facecolor('royalblue')
-            vplt['bodies'][1].set_facecolor('lightgray')
-        ax.set_title('MSE')
-        ax.set_ylabel('MSE')
-        ax.set_xticks([1, 2])
-        ax.set_xticklabels(['High Quality', 'Normal'])
-        ax.grid(True, alpha=0.3)
-        if mse_high:
-            ax.text(0.05, 0.95, f'Avg: {np.mean(mse_high):.6f}', 
-                    transform=ax.transAxes, fontsize=10, va='top')
-        
-        # 熵分布直方图
-        ax = axes[1, 2]
-        if entropies and any(entropies):
-            ax.hist(entropies, bins=30, color='green', alpha=0.7)
-            ax.axvline(x=np.median(entropies), color='red', linestyle='--', label='Threshold (Median)')
-            ax.set_title('Channel Entropy')
-            ax.set_xlabel('Entropy')
-            ax.set_ylabel('Count')
-            ax.legend()
-            ax.grid(True, alpha=0.3)
+    fig, axes = plt.subplots(1, 4, figsize=(20, 6))
+    fig.suptitle('Channel Metrics Distribution', fontsize=16)
+
+    # PSNR
+    ax = axes[0]
+    vplt = ax.violinplot([psnr_all], showmeans=True, showmedians=True)
+    ax.set_title('PSNR (dB)')
+    ax.set_ylabel('PSNR')
+    ax.set_xticks([1])
+    ax.set_xticklabels(['All'])
+    ax.grid(True, alpha=0.3)
+    if psnr_all:
+        ax.text(0.05, 0.95, f'Avg: {np.mean(psnr_all):.2f}dB', transform=ax.transAxes, fontsize=10, va='top')
+
+    # SSIM
+    ax = axes[1]
+    vplt = ax.violinplot([ssim_all], showmeans=True, showmedians=True)
+    ax.set_title('SSIM')
+    ax.set_ylabel('SSIM')
+    ax.set_xticks([1])
+    ax.set_xticklabels(['All'])
+    ax.grid(True, alpha=0.3)
+    if ssim_all:
+        ax.text(0.05, 0.95, f'Avg: {np.mean(ssim_all):.4f}', transform=ax.transAxes, fontsize=10, va='top')
+
+    # MAE
+    ax = axes[2]
+    vplt = ax.violinplot([mae_all], showmeans=True, showmedians=True)
+    ax.set_title('MAE')
+    ax.set_ylabel('MAE')
+    ax.set_xticks([1])
+    ax.set_xticklabels(['All'])
+    ax.grid(True, alpha=0.3)
+    if mae_all:
+        ax.text(0.05, 0.95, f'Avg: {np.mean(mae_all):.6f}', transform=ax.transAxes, fontsize=10, va='top')
+
+    # MSE
+    ax = axes[3]
+    vplt = ax.violinplot([mse_all], showmeans=True, showmedians=True)
+    ax.set_title('MSE')
+    ax.set_ylabel('MSE')
+    ax.set_xticks([1])
+    ax.set_xticklabels(['All'])
+    ax.grid(True, alpha=0.3)
+    if mse_all:
+        ax.text(0.05, 0.95, f'Avg: {np.mean(mse_all):.6f}', transform=ax.transAxes, fontsize=10, va='top')
+
+    plt.tight_layout()
+    plot_path = output_path.replace('.imzML', '_channel_metrics.png')
+    plt.savefig(plot_path, dpi=300, bbox_inches='tight')
+    plt.close()
+    print(f"通道指标分析图已保存到: {plot_path}")
+    print(f"  - 通道数: {len(psnr_all)}, 平均PSNR: {np.mean(psnr_all) if psnr_all else 0:.2f}dB")
+    print(f"  - 平均SSIM: {np.mean(ssim_all) if ssim_all else 0:.4f}")
+
+def run_gui_evaluation(args, hr_cube, reference_mzs):
+    """抽取 GUI 评估流程，已移除高质量通道相关内容"""
+    root = Tk(); root.withdraw()
+    evaluate_option = messagebox.askyesno(
+        "评估选项",
+        "是否要计算PSNR等评估指标？\n\n如果选择是，您将需要提供原始高分辨率imzML文件进行比较。"
+    )
+    if not evaluate_option:
+        root.destroy()
+        return
+    print("请选择用于比较的原始高分辨率imzML文件...")
+    original_hr_path = filedialog.askopenfilename(
+        title="选择原始高分辨率imzML文件",
+        filetypes=[("imzML文件", "*.imzML")]
+    )
+    if not original_hr_path:
+        root.destroy()
+        return
+    print(f"加载原始HR文件进行比较: {original_hr_path}")
+    
+    # 添加内存检查
+    import psutil
+    memory = psutil.virtual_memory()
+    print(f"系统内存状态: 总共 {memory.total / (1024**3):.1f} GB, 可用 {memory.available / (1024**3):.1f} GB")
+    
+    try:
+        original_hr_cube, _, _ = load_imzml_to_cube(original_hr_path, reference_mzs)
+        if original_hr_cube is None:
+            print("加载原始HR文件失败")
+            root.destroy()
+            return
+    except MemoryError:
+        print("内存不足: 无法加载原始HR文件")
+        messagebox.showerror("内存错误", "系统内存不足，无法加载原始高分辨率文件。\n\n建议:\n1. 关闭其他程序\n2. 增加系统内存\n3. 减少参考m/z数量")
+        root.destroy()
+        return
+    except Exception as e:
+        print(f"加载原始HR文件时出错: {e}")
+        messagebox.showerror("加载错误", f"加载原始HR文件失败: {str(e)}")
+        root.destroy()
+        return
+    
+    root.destroy()
+    print("计算评估指标...")
+    # === 新增：中心裁剪预测和真实HR到共同区域 ===
+    # 确保 hr_cube 可用（可能在保存失败/内存不足时被删除）
+    if locals().get('hr_cube', None) is None:
+        backup_path = args.output.replace('.imzML', '_backup.npy')
+        if os.path.isfile(backup_path):
+            try:
+                hr_cube = np.load(backup_path)
+                print(f"已从备份加载 hr_cube: {backup_path}")
+            except Exception as e:
+                print(f"无法从备份加载 hr_cube: {e}")
+                print("跳过评估。")
+                return
         else:
-            ax.axis('off')
-            ax.set_title('')
+            print("hr_cube 不可用，跳过评估。")
+            return
 
-        # 熵与PSNR散点图
-        ax = axes[0, 2]
-        if entropy_valid and psnr_valid and len(entropy_valid) == len(psnr_valid) and any(entropy_valid):
-            ax.scatter(entropy_valid, psnr_valid, color='blue', alpha=0.6, label='All')
-            ax.set_title('Entropy vs PSNR')
-            ax.set_xlabel('Entropy')
-            ax.set_ylabel('PSNR (dB)')
-            ax.grid(True, alpha=0.3)
-            ax.legend()
-        else:
-            ax.axis('off')
-            ax.set_title('')
+    h_pred, w_pred, _ = hr_cube.shape
+    h_true, w_true, _ = original_hr_cube.shape
+    h_target = min(h_pred, h_true)
+    w_target = min(w_pred, w_true)
+    h_start_pred = (h_pred - h_target) // 2
+    w_start_pred = (w_pred - w_target) // 2
+    hr_cube_cropped = hr_cube[h_start_pred : h_start_pred + h_target,
+                             w_start_pred : w_start_pred + w_target, :]
+    h_start_true = (h_true - h_target) // 2
+    w_start_true = (w_true - w_target) // 2
+    original_hr_cropped = original_hr_cube[h_start_true : h_start_true + h_target,
+                                           w_start_true : w_start_true + w_target, :]
+    # 用裁剪后的数据计算评估指标
+    eval_results = evaluate_hr_cube(hr_cube_cropped, original_hr_cropped)
+    # 输出评估结果
+    print("\n===== 评估结果 =====")
+    print(f"所有有效通道:")
+    print(f"  平均PSNR: {eval_results['average_metrics']['psnr']:.2f} dB")
+    print(f"  平均SSIM: {eval_results['average_metrics']['ssim']:.4f}")
+    print(f"  平均MAE: {eval_results['average_metrics']['mae']:.6f}")
+    print(f"  平均MSE: {eval_results['average_metrics']['mse']:.6f}")
+    print(f"  有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}")
+    
+    # 保存评估结果
+    eval_output_path = args.output.replace('.imzML', '_evaluation.txt')
+    with open(eval_output_path, 'w') as f:
+        f.write("超分辨率重建评估结果\n")
+        f.write("====================\n\n")
+        f.write(f"原始HR文件: {original_hr_path}\n")
+        f.write(f"重建HR文件: {args.output}\n\n")
+        f.write(f"[所有有效通道]\n")
+        f.write(f"平均PSNR: {eval_results['average_metrics']['psnr']:.4f} dB\n")
+        f.write(f"平均SSIM: {eval_results['average_metrics']['ssim']:.4f}\n")
+        f.write(f"平均MAE: {eval_results['average_metrics']['mae']:.6f}\n")
+        f.write(f"平均MSE: {eval_results['average_metrics']['mse']:.6f}\n")
+        f.write(f"有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}\n\n")
+    print(f"评估结果已保存到: {eval_output_path}")
+    
+    # 添加绘制图表的选项
+    plot_option = messagebox.askyesno("绘制图表", 
+                                    "是否要绘制各通道的评估指标小提琴图？\n\n这将生成一个PNG文件，显示每个通道的PSNR、SSIM、MAE和MSE分布。")
+    
+    if plot_option:
+        print("正在生成通道指标小提琴图...")
+        # 正确地将评估指标 eval_results['channel_metrics'] 传递给绘图函数
+        plot_channel_metrics(eval_results['channel_metrics'], args.output)
+        print("图表生成完成。")
 
-        plt.tight_layout()
-        
-        # 保存图表
-        plot_path = output_path.replace('.imzML', '_channel_metrics.png')
-        plt.savefig(plot_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        
-        print(f"通道指标分析图已保存到: {plot_path}")
-        print(f"  - 高质量PSNR通道数: {len(psnr_high)}, 平均PSNR: {np.mean(psnr_high) if psnr_high else 0:.2f}dB")
-        print(f"  - 普通PSNR通道数: {len(psnr_normal)}")
-        print(f"  - 高质量SSIM通道数: {len(ssim_high)}, 平均SSIM: {np.mean(ssim_high) if ssim_high else 0:.4f}")
-        print(f"  - 普通SSIM通道数: {len(ssim_normal)}")
-    else:
-        # 只绘制全部通道，不区分高质量
-        psnr_all = [m['psnr'] for m in channel_metrics if m['psnr'] > 0]
-        ssim_all = [m['ssim'] for m in channel_metrics if m['ssim'] is not None and m['ssim'] > 0]
-        mae_all = [m['mae'] for m in channel_metrics if m['mae'] < float('inf')]
-        mse_all = [m['mse'] for m in channel_metrics if m['mse'] < float('inf')]
-        entropies = [m.get('entropy', 0) for m in channel_metrics if 'entropy' in m]
-        valid_indices = [i for i, m in enumerate(channel_metrics) if m['psnr'] > 0]
-        entropy_valid = [entropies[i] for i in range(len(valid_indices))] if entropies and len(entropies) >= len(valid_indices) else []
-        psnr_valid = [psnr_all[i] for i in range(len(valid_indices))] if psnr_all and len(psnr_all) >= len(valid_indices) else []
-
-        fig, axes = plt.subplots(2, 3, figsize=(18, 12))
-        fig.suptitle('Channel Metrics Distribution', fontsize=16)
-
-        # PSNR
-        ax = axes[0, 0]
-        vplt = ax.violinplot([psnr_all], showmeans=True, showmedians=True)
-        ax.set_title('PSNR (dB)')
-        ax.set_ylabel('PSNR')
-        ax.set_xticks([1])
-        ax.set_xticklabels(['All'])
-        ax.grid(True, alpha=0.3)
-        if psnr_all:
-            ax.text(0.05, 0.95, f'Avg: {np.mean(psnr_all):.2f}dB', transform=ax.transAxes, fontsize=10, va='top')
-
-        # SSIM
-        ax = axes[0, 1]
-        vplt = ax.violinplot([ssim_all], showmeans=True, showmedians=True)
-        ax.set_title('SSIM')
-        ax.set_ylabel('SSIM')
-        ax.set_xticks([1])
-        ax.set_xticklabels(['All'])
-        ax.grid(True, alpha=0.3)
-        if ssim_all:
-            ax.text(0.05, 0.95, f'Avg: {np.mean(ssim_all):.4f}', transform=ax.transAxes, fontsize=10, va='top')
-
-        # MAE
-        ax = axes[1, 0]
-        vplt = ax.violinplot([mae_all], showmeans=True, showmedians=True)
-        ax.set_title('MAE')
-        ax.set_ylabel('MAE')
-        ax.set_xticks([1])
-        ax.set_xticklabels(['All'])
-        ax.grid(True, alpha=0.3)
-        if mae_all:
-            ax.text(0.05, 0.95, f'Avg: {np.mean(mae_all):.6f}', transform=ax.transAxes, fontsize=10, va='top')
-
-        # MSE
-        ax = axes[1, 1]
-        vplt = ax.violinplot([mse_all], showmeans=True, showmedians=True)
-        ax.set_title('MSE')
-        ax.set_ylabel('MSE')
-        ax.set_xticks([1])
-        ax.set_xticklabels(['All'])
-        ax.grid(True, alpha=0.3)
-        if mse_all:
-            ax.text(0.05, 0.95, f'Avg: {np.mean(mse_all):.6f}', transform=ax.transAxes, fontsize=10, va='top')
-
-        # 熵分布直方图
-        ax = axes[1, 2]
-        if entropies and any(entropies):
-            ax.hist(entropies, bins=30, color='green', alpha=0.7)
-            ax.axvline(x=np.median(entropies), color='red', linestyle='--', label='Threshold (Median)')
-            ax.set_title('Channel Entropy')
-            ax.set_xlabel('Entropy')
-            ax.set_ylabel('Count')
-            ax.legend()
-            ax.grid(True, alpha=0.3)
-        else:
-            ax.axis('off')
-            ax.set_title('')
-
-        # 熵与PSNR散点图
-        ax = axes[0, 2]
-        if entropy_valid and psnr_valid and len(entropy_valid) == len(psnr_valid) and any(entropy_valid):
-            ax.scatter(entropy_valid, psnr_valid, color='blue', alpha=0.6, label='All')
-            ax.set_title('Entropy vs PSNR')
-            ax.set_xlabel('Entropy')
-            ax.set_ylabel('PSNR (dB)')
-            ax.grid(True, alpha=0.3)
-            ax.legend()
-        else:
-            ax.axis('off')
-            ax.set_title('')
-
-        plt.tight_layout()
-        plot_path = output_path.replace('.imzML', '_channel_metrics.png')
-        plt.savefig(plot_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        print(f"通道指标分析图已保存到: {plot_path}")
-        print(f"  - 通道数: {len(psnr_all)}, 平均PSNR: {np.mean(psnr_all) if psnr_all else 0:.2f}dB")
-        print(f"  - 平均SSIM: {np.mean(ssim_all) if ssim_all else 0:.4f}")
+def load_global_norm_json(path="global_norm_params.json"):
+    """读取训练阶段计算的全局归一化参数JSON；不存在则返回None"""
+    import json, os
+    if not os.path.isfile(path):
+        print(f"未找到全局归一化JSON: {path}，回退到输入文件即时统计")
+        return None
+    try:
+        with open(path, 'r') as f:
+            d = json.load(f)
+        # 新增：容错校正，保证物理非负
+        fixed = False
+        if 'linear' in d and isinstance(d['linear'], dict):
+            if d['linear'].get('min', 0.0) < 0.0:
+                d['linear']['min'] = 0.0
+                fixed = True
+        if 'log' in d and isinstance(d['log'], dict):
+            if d['log'].get('min_log', 0.0) < 0.0:
+                d['log']['min_log'] = 0.0
+                fixed = True
+        if fixed:
+            print("⚠ 检测到全局归一化JSON包含负的最小值，已在推理时校正为0（建议重新生成该JSON）")
+        print(f"[推理加载全局归一化] linear=({d['linear']['min']:.3f},{d['linear']['max']:.3f}) "
+              f"log=({d['log']['min_log']:.3f},{d['log']['max_log']:.3f})")
+        return d
+    except Exception as e:
+        print(f"读取全局归一化JSON失败: {e}")
+        return None
 
 def main():
     try:
         args = parse_args()
+        # Ensure hr_cube is always defined to avoid "may be unbound" warnings
+        hr_cube = None
         device = torch.device(args.device if torch.cuda.is_available() and args.device == 'cuda' else 'cpu')
 
         print(f"使用设备: {device}")
@@ -1246,35 +1396,52 @@ def main():
 
         # 只加载模型一次，避免重复输出
         print(f"\n正在加载模型: {args.model}")
-        model, norm_strategy, global_scale_factor, sr_factor, downsample_method = load_model(args.model, device)
-        if model is None:
-            error_msg = ("U-Net模型加载失败。\n\n"
-                         "可能的原因:\n"
-                         "1. 模型文件与UNet架构不兼容\n"
-                         "2. 模型是使用不同版本的PyTorch保存的\n"
-                         "3. 模型文件可能已损坏\n"
-                         "4. 模型使用了不同的激活函数或normalization\n\n"
-                         "请确保选择使用最新train_superres_unet.py训练的UNet模型文件。")
-            print(error_msg)
-            
-            # 如果在GUI模式下，显示错误对话框
-            if len(sys.argv) == 1:
-                root = Tk()
-                root.withdraw()
-                messagebox.showerror("模型加载错误", error_msg)
-                root.destroy()
-            
-            return
+        model, norm_strategy, global_scale_factor, sr_factor, downsample_method, file_log_params_trained = load_model(args.model, device)
         
-        # 新增：核验Dropout在推理前是否处于禁用状态（eval模式）
+        # === 关键修复：强制启用BBDM模式（推理时） ===
+        # 目的是确保推理过程中使用与训练相同的BBDM信号路径（如果模型包含扩散模块）
+        try:
+            if hasattr(model, 'diffusion'):
+                diff = getattr(model, 'diffusion')
+                if hasattr(diff, 'use_bbdm'):
+                    if not getattr(diff, 'use_bbdm'):
+                        print("强制启用 BBDM 模式 (diffusion.use_bbdm = True)")
+                        diff.use_bbdm = True
+                    else:
+                        print("BBDM 模式已启用 (diffusion.use_bbdm = True)")
+                elif hasattr(model, 'use_bbdm'):
+                    if not getattr(model, 'use_bbdm'):
+                        print("强制启用 BBDM 模式 (model.use_bbdm = True)")
+                        model.use_bbdm = True
+                    else:
+                        print("BBDM 模式已启用 (model.use_bbdm = True)")
+                else:
+                    print("警告：无法在模型上找到 'use_bbdm' 标志，无法强制启用BBDM。")
+            else:
+                # 可能不是扩散模型，无需启用
+                print("模型不包含扩散模块 (no model.diffusion)，跳过BBDM强制启用。")
+        except Exception as e:
+            print(f"设置BBDM标志时发生异常: {e}")
+        # ==========================
+        
+        # 优化：只在开始时验证一次Dropout状态
         verify_dropout_status(model)
-
+        # 新增：推理阶段同步 log 域标记
+        if hasattr(model, 'diffusion') and norm_strategy == 'log_unified_diffusion_norm':
+            try:
+                model.diffusion.use_log_domain = True
+                print("✓ 推理阶段: diffusion.use_log_domain = True")
+            except Exception as e:
+                print(f"设置 use_log_domain 失败: {e}")
         # 使用模型返回的sr_factor覆盖命令行参数
         downsample_factor = sr_factor
+
+
 
         # 打印配置信息，确保只输出一次
         PATCH_SIZE_HR = PATCH_SIZE_LR * downsample_factor
         STEP_HR = STEP_LR * downsample_factor
+
         print(f"\n===== 最终配置 =====")
         print(f"  - 设备: {device}")
         print(f"  - 模型结构: 使用GroupNorm + LeakyReLU/SiLU激活函数")
@@ -1286,9 +1453,15 @@ def main():
         print(f"  - 归一化策略: {norm_strategy}")
         print(f"  - 全局缩放因子: {global_scale_factor}")
         print(f"  - 下采样方法: {downsample_method}")
+        print(f"  - 扩散采样步数: {args.sampling_steps if args.sampling_steps is not None else DIFFUSION_SAMPLING_STEPS}")
+        print(f"  - 扩散随机因子eta: {args.eta if args.eta is not None else DIFFUSION_ETA}")
         print(f"=====================\n")
 
-        # 修改加载参考m/z的逻辑，统一聚类方式
+        # === 新增：读取训练阶段的全局归一化参数（若存在） ===
+        global_norm = load_global_norm_json()
+        # ================================================
+
+        # 修改加载参考m/z的逻辑，优化内存清理
         if not args.ref_mz:
             print("未提供 ref_mz 文件，将从输入 imzML 中提取所有 m/z")
             parserIMZ = ImzMLParser(args.input)
@@ -1313,8 +1486,9 @@ def main():
             estimated_total_unique_mzs = len(unique_sample_mzs) * (total_spectra / max_spectra_to_sample)
             estimated_memory_gb = estimated_total_unique_mzs * 4 / (1024**3) # 估计单个通道内存需求(GB)
             
+                       
             print(f"估计唯一m/z值数量: {estimated_total_unique_mzs:.0f}")
-            print(f"处理全部m/z值估计需要内存: {estimated_memory_gb:.2f} GB")
+            print(f"处理全部数据估计需要内存: {estimated_memory_gb:.2f} GB")
             
             # 确定bin宽度
             bin_width = args.bin_width
@@ -1348,6 +1522,7 @@ def main():
                     return
                 
                 if choice == 2:  # 自定义binning宽度
+                   
                     custom_bin_width = simpledialog.askfloat(
                         "设置binning宽度",
                         "请输入m/z binning宽度 (Da):",
@@ -1355,8 +1530,11 @@ def main():
                         maxvalue=1.0,
                         initialvalue=0.01
                     )
+                   
                     if custom_bin_width:
                         bin_width = custom_bin_width
+                
+
                 
                 if choice == 3:  # 限制最大m/z数量
                     max_mzs = simpledialog.askinteger(
@@ -1383,10 +1561,10 @@ def main():
                 mz_array, _ = parserIMZ.getspectrum(i)
                 # 应用binning
                 binned_mzs = bin_mzs(mz_array, bin_width)
-                all_mzs.update(binned_mzs)
+                all_mzs.update(binned_mzs)  # 修复：binned_mzs 而不是 binnedzs
                 
-                # 每处理500个光谱清理一次内存
-                if (i+1) % 500 == 0:
+                # 优化：减少内存清理频率，从500改为2000
+                if (i+1) % 2000 == 0:
                     gc.collect()
             
             # 转换为数组并排序
@@ -1411,12 +1589,12 @@ def main():
             print(f"已将提取的m/z值保存到: {mz_save_path}")
         else:
             reference_mzs = np.load(args.ref_mz)
-            reference_mzs = np.unique(reference_mzs)
+            # reference_mzs = np.unique(reference_mzs)
             print(f"从参考文件中加载了 {len(reference_mzs)} 个唯一 m/z 值")
 
         # ====== 统一m/z通道聚类处理 ======
         from sklearn.cluster import DBSCAN
-        mz_tolerance = 0.05  # 可根据实际情况调整
+        mz_tolerance = MZ_TOLERANCE
         ref_mzs_sorted = np.sort(reference_mzs)
         clustering = DBSCAN(eps=mz_tolerance, min_samples=1).fit(ref_mzs_sorted.reshape(-1, 1))
         unique_labels = np.unique(clustering.labels_)
@@ -1471,15 +1649,20 @@ def main():
             print(f"  - 平均值(非零): {np.mean(non_zero_lr):.2f}")
             print(f"  - 95%分位点: {np.percentile(non_zero_lr, 95):.2f}")
         
-        # 应用模型进行超分辨率处理，确保归一化参数与训练一致
+        # 应用模型进行超分辨率处理
         print("应用模型生成超分辨率图像中...")
         hr_cube = apply_model_to_image(
             model, lr_cube, PATCH_SIZE_LR, STEP_LR, args.batch_size, device,
             downsample_factor=downsample_factor,
             norm_strategy=norm_strategy,
-            global_scale_factor=global_scale_factor
+            global_scale_factor=global_scale_factor,
+            global_max_log_override=args.global_max_log,
+            sampling_steps=args.sampling_steps,
+            eta=args.eta,
+            allow_norm_fallback=args.allow_norm_fallback,
+            global_norm=global_norm  # 新增
         )
-        
+
         # === 新增：HR数据分析 ===
         non_zero_hr = hr_cube[hr_cube > 0]
         if len(non_zero_hr) > 0:
@@ -1493,6 +1676,7 @@ def main():
             lr_max = np.max(lr_cube)
             hr_max = np.max(hr_cube)
             ratio = hr_max / lr_max if lr_max > 0 else 0
+
             print(f"LR->HR最大强度比例: {ratio:.4f}×")
 
         # 添加基本检查，确保HR数据有效
@@ -1551,36 +1735,53 @@ def main():
             # 添加评估选项对话框
             root = Tk()
             root.withdraw()
-            
-            # 如果启用评估，用户可以选择原始HR进行比较
             evaluate_option = messagebox.askyesno("评估选项", 
                                                 "是否要计算PSNR等评估指标？\n\n如果选择是，您将需要提供原始高分辨率imzML文件进行比较。")
-            
             if evaluate_option:
                 print("请选择用于比较的原始高分辨率imzML文件...")
                 original_hr_path = filedialog.askopenfilename(
                     title="选择原始高分辨率imzML文件", 
                     filetypes=[("imzML文件", "*.imzML")]
                 )
-                
                 if original_hr_path:
                     print(f"加载原始HR文件进行比较: {original_hr_path}")
-                    # 加载原始HR数据
                     original_hr_cube, orig_hr_height, orig_hr_width = load_imzml_to_cube(
                         original_hr_path, reference_mzs
                     )
-                    
-                    # 新增：询问是否输出高质量通道评估
-                    use_high_quality = messagebox.askyesno(
-                        "高质量通道评估选项",
-                        "是否需要输出高质量通道评估结果？\n\n选择“是”将输出高结构性通道的评估结果，选择“否”只输出全部通道平均评估。"
-                    )
-                    
-                    # 只有在这里才计算高质量通道
                     print("计算评估指标...")
-                    eval_results = evaluate_hr_cube(hr_cube, original_hr_cube, calc_high_quality=use_high_quality)
-                    
-                    # 输出评估结果
+                    # === 新增：中心裁剪预测和真实HR到共同区域 ===
+                    # 在访问 hr_cube 之前确保其已定义；否则尝试从备份加载或跳过评估
+                    hr_cube_local = locals().get('hr_cube', None)
+                    if hr_cube_local is None:
+                        backup_path = args.output.replace('.imzML', '_backup.npy')
+                        if os.path.isfile(backup_path):
+                            try:
+                                hr_cube_local = np.load(backup_path)
+                                print(f"已从备份加载 hr_cube: {backup_path}")
+                            except Exception as e:
+                                print(f"无法从备份加载 hr_cube: {e}")
+                                print("跳过评估。")
+                                return
+                        else:
+                            print("hr_cube 不可用，跳过评估。")
+                            return
+                    # 确保后续代码使用已绑定的 hr_cube 变量
+                    hr_cube = hr_cube_local
+
+                    h_pred, w_pred, _ = hr_cube.shape
+                    h_true, w_true, _ = original_hr_cube.shape
+                    h_target = min(h_pred, h_true)
+                    w_target = min(w_pred, w_true)
+                    h_start_pred = (h_pred - h_target) // 2
+                    w_start_pred = (w_pred - w_target) // 2
+                    hr_cube_cropped = hr_cube[h_start_pred : h_start_pred + h_target,
+                                             w_start_pred : w_start_pred + w_target, :]
+                    h_start_true = (h_true - h_target) // 2
+                    w_start_true = (w_true - w_target) // 2
+                    original_hr_cropped = original_hr_cube[h_start_true : h_start_true + h_target,
+                                                           w_start_true : w_start_true + w_target, :]
+                    # 用裁剪后的数据计算评估指标
+                    eval_results = evaluate_hr_cube(hr_cube_cropped, original_hr_cropped)
                     print("\n===== 评估结果 =====")
                     print(f"所有有效通道:")
                     print(f"  平均PSNR: {eval_results['average_metrics']['psnr']:.2f} dB")
@@ -1588,17 +1789,6 @@ def main():
                     print(f"  平均MAE: {eval_results['average_metrics']['mae']:.6f}")
                     print(f"  平均MSE: {eval_results['average_metrics']['mse']:.6f}")
                     print(f"  有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}")
-                    
-                    # 只在用户选择“是”时输出高质量通道评估
-                    if use_high_quality:
-                        print(f"\n高结构性通道 (熵 > {eval_results['entropy_threshold']:.4f}):")
-                        print(f"  平均PSNR: {eval_results['high_quality_metrics']['psnr']:.2f} dB")
-                        print(f"  平均SSIM: {eval_results['high_quality_metrics']['ssim']:.4f}")
-                        print(f"  平均MAE: {eval_results['high_quality_metrics']['mae']:.6f}")
-                        print(f"  平均MSE: {eval_results['high_quality_metrics']['mse']:.6f}")
-                        print(f"  高质量通道数: {eval_results['high_quality_channels']}/{eval_results['total_channels']}")
-                    
-                    # 保存评估结果
                     eval_output_path = args.output.replace('.imzML', '_evaluation.txt')
                     with open(eval_output_path, 'w') as f:
                         f.write("超分辨率重建评估结果\n")
@@ -1611,24 +1801,13 @@ def main():
                         f.write(f"平均MAE: {eval_results['average_metrics']['mae']:.6f}\n")
                         f.write(f"平均MSE: {eval_results['average_metrics']['mse']:.6f}\n")
                         f.write(f"有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}\n\n")
-                        # 只在用户选择“是”时写入高质量通道评估
-                        if use_high_quality:
-                            f.write(f"[高结构性通道 (熵 > {eval_results['entropy_threshold']:.4f})]\n")
-                            f.write(f"平均PSNR: {eval_results['high_quality_metrics']['psnr']:.4f} dB\n")
-                            f.write(f"平均SSIM: {eval_results['high_quality_metrics']['ssim']:.4f}\n")
-                            f.write(f"平均MAE: {eval_results['high_quality_metrics']['mae']:.6f}\n")
-                            f.write(f"平均MSE: {eval_results['high_quality_metrics']['mse']:.6f}\n")
-                            f.write(f"高质量通道数: {eval_results['high_quality_channels']}/{eval_results['total_channels']}\n")
-                    
                     print(f"评估结果已保存到: {eval_output_path}")
-                    
-                    # 添加绘制图表的选项
                     plot_option = messagebox.askyesno("绘制图表", 
                                                     "是否要绘制各通道的评估指标小提琴图？\n\n这将生成一个PNG文件，显示每个通道的PSNR、SSIM、MAE和MSE分布。")
                     
                     if plot_option:
                         print("正在生成通道指标小提琴图...")
-                        plot_channel_metrics(eval_results['channel_metrics'], args.output, show_high_quality=use_high_quality)
+                        plot_channel_metrics(eval_results['channel_metrics'], args.output)
                         print("图表生成完成。")
     except SystemExit as e:
         # 检查是否是用户主动退出（如在文件选择中取消）

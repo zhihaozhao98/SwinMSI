@@ -9,9 +9,6 @@ from .imzml_processing import (
 
 # 从 patch_operations.py 导入函数
 from .patch_operations import (
-    calculate_expected_patches,
-    extract_patches_overlapping,
-    reconstruct_from_patches_avg,
     patch_has_sufficient_data
 )
 

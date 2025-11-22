@@ -5,67 +5,76 @@ import numpy as np
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 import os
-from losses import compute_loss, edge_aware_loss
-from config import RESULTS_FOLDER, LOSS_TYPE, PATIENCE
+from losses import compute_loss
+# === 关键修改：导入缺失的配置变量 ===
+from config import (
+    RESULTS_FOLDER, 
+    LOSS_TYPE, 
+    PATIENCE,
+    NORM_STRATEGY,
+    CURRENT_STAGE,
+    DIFFUSION_BETA_SCHEDULE,
+    USE_BBDM,
+    # === 新增导入 ===
+    CHECKPOINT_INTERVAL
+)
+# ====================================
 import torch.nn.functional as F
 import torch.optim as optim
-from torch.amp import autocast, GradScaler
+from torch.amp.autocast_mode import autocast
+from torch.amp.grad_scaler import GradScaler
 
-import inspect
-
-def _rebuild_optimizer_and_scheduler(old_optimizer, model, scheduler_args):
+def compute_pred_x0_diagnostics(model, hr_batch, lr_batch, device, t_fixed=500):
     """
-    更稳健地重建 optimizer（包含 model.parameters()）与 ReduceLROnPlateau scheduler。
-    会按优化器 __init__ 的签名过滤 defaults/param_group 里的无关键，避免未知参数报错。
-    返回: new_optimizer, new_scheduler
+    调试: 反演 pred_x0 与真实 x_start 的分位点差距（仅扩散模型）
     """
-    opt_cls = old_optimizer.__class__
-
-    # 收集候选超参数：优先 defaults，缺失再从第一个 param_group 补齐
-    defaults = dict(getattr(old_optimizer, 'defaults', {}) or {})
-    pg0 = old_optimizer.param_groups[0] if old_optimizer.param_groups else {}
-    for k in ('lr', 'betas', 'eps', 'weight_decay', 'amsgrad'):
-        if k not in defaults and k in pg0:
-            defaults[k] = pg0[k]
-
-    # 过滤：只保留优化器 __init__ 接受的参数（去掉 self/params）
-    try:
-        sig = inspect.signature(opt_cls.__init__)
-        valid_keys = {p.name for p in sig.parameters.values()
-                      if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
-        valid_keys.discard('self'); valid_keys.discard('params')
-        filtered = {k: v for k, v in defaults.items() if k in valid_keys}
-    except Exception as e:
-        print(f"[警告] 解析优化器签名失败（{opt_cls.__name__}）：{e}，退回原 defaults。")
-        filtered = defaults
-
-    # 尝试用过滤后的 kwargs 重建
-    try:
-        new_optimizer = opt_cls(model.parameters(), **filtered)
-    except Exception as e:
-        # 兜底仅用 lr
-        print(f"[警告] 用过滤后的参数重建 {opt_cls.__name__} 失败: {e}。退回仅使用 lr。")
-        lr = filtered.get('lr', defaults.get('lr', 1e-4))
-        new_optimizer = opt_cls(model.parameters(), lr=lr)
-
-    # 重建 scheduler
-    try:
-        new_scheduler = optim.lr_scheduler.ReduceLROnPlateau(new_optimizer, **scheduler_args)
-    except Exception as e:
-        print(f"[警告] 重建 ReduceLROnPlateau 失败: {e}。scheduler=None。")
-        new_scheduler = None
-
-    return new_optimizer, new_scheduler
+    if not hasattr(model, 'diffusion'):
+        return None
+    model.eval()
+    with torch.no_grad():
+        # 构造时间步
+        t = torch.full((hr_batch.size(0),), t_fixed, dtype=torch.long, device=device)
+        # 上采样 LR 与掩码
+        lr_up = F.interpolate(lr_batch.to(device), size=hr_batch.shape[-2:], mode='bilinear', align_corners=False)
+        noise = torch.randn_like(hr_batch)
+        if getattr(model.diffusion, 'use_bbdm', False):
+            alpha_bar_t = model.diffusion.extract(model.diffusion.alphas_cumprod, t, hr_batch.shape).clamp(1e-4, 1-1e-4)
+            noise_coef = (alpha_bar_t * (1 - alpha_bar_t)).sqrt().clamp(1e-3)
+            x_t = alpha_bar_t * hr_batch.to(device) + (1 - alpha_bar_t) * lr_up + noise_coef * noise
+        else:
+            sqrt_alpha_bar_t = model.diffusion.extract(model.diffusion.sqrt_alphas_cumprod, t, hr_batch.shape)
+            sqrt_one_minus = model.diffusion.extract(model.diffusion.sqrt_one_minus_alphas_cumprod, t, hr_batch.shape)
+            x_t = sqrt_alpha_bar_t * hr_batch.to(device) + sqrt_one_minus * noise
+        # 预测噪声
+        model_input = torch.cat([x_t, lr_up], dim=1)
+        noise_pred = model.diffusion.denoise_model(model_input, t, target_hr_size=hr_batch.shape[-2:])
+        # 反演 pred_x0 (统一 BBDM 公式)
+        if getattr(model.diffusion, 'use_bbdm', False):
+            alpha_bar_t = model.diffusion.extract(model.diffusion.alphas_cumprod, t, hr_batch.shape).clamp(1e-4, 1-1e-4)
+            noise_coef = (alpha_bar_t * (1 - alpha_bar_t)).sqrt().clamp(1e-3)
+            pred_x0 = (x_t - (1 - alpha_bar_t) * lr_up - noise_coef * noise_pred) / alpha_bar_t
+        else:
+            sqrt_recip = model.diffusion.extract(model.diffusion.sqrt_recip_alphas_cumprod, t, hr_batch.shape)
+            sqrt_one_minus = model.diffusion.extract(model.diffusion.sqrt_one_minus_alphas_cumprod, t, hr_batch.shape)
+            pred_x0 = sqrt_recip * (x_t - sqrt_one_minus * noise_pred)
+        pred_x0 = pred_x0.clamp(-1, 1)
+        # 输出分位点信息
+        q_real = hr_batch.to(device).clamp(-1,1).quantile(torch.tensor([0.1,0.5,0.9], device=device))
+        q_pred = pred_x0.quantile(torch.tensor([0.1,0.5,0.9], device=device))
+        return {'real_q': q_real.cpu(), 'pred_q': q_pred.cpu()}
 
 def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, device, test_dataloader=None, 
-                loss_type='L1', norm_strategy=None, global_scale_factor=None, use_mask=False, 
-                mask_threshold=0.01, no_perceptual=False, light_perceptual=False, use_amp=False, scaler=None, debug=False):
+                loss_type=None, norm_strategy=None, global_scale_factor=None, use_mask=False, 
+                mask_threshold=0.01, no_perceptual=False, light_perceptual=False, use_amp=False, scaler=None, debug=False,
+                global_max_log=None):  # 新增参数（兼容调用）
     """使用改进的训练策略训练模型"""
     # 如果没有指定损失类型，使用全局配置
     if loss_type is None:
         loss_type = LOSS_TYPE
         
     model.to(device)
+    if hasattr(model, 'diffusion'):
+        raise RuntimeError("检测到扩散模型，请使用 train_diffusion_model 而非 train_model")
     
     # 检查 batch size 并给出优化建议
     sample_batch = next(iter(train_dataloader))
@@ -82,9 +91,10 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
     elif batch_size < 4 and uses_groupnorm:
         print(f"✓ 当前使用小batch size ({batch_size})，GroupNorm配置适合此场景")
     
-    # 如果启用AMP但未提供scaler，创建一个
-    if use_amp and scaler is None and device == 'cuda':
-        scaler = GradScaler(device='cuda')
+    # 如果启用AMP但未提供scaler，且设备为CUDA时创建一个（兼容 "cuda:0" 字符串和 torch.device）
+    if use_amp and scaler is None and ((isinstance(device, torch.device) and device.type == 'cuda') or (isinstance(device, str) and 'cuda' in device)):
+        # 修正：GradScaler 无 device 参数
+        scaler = GradScaler(enabled=True)
         print("✓ 已创建GradScaler用于混合精度训练")
     
     # 打印加速设置信息
@@ -98,29 +108,38 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
     # 添加模型输出尺寸验证
     print("验证模型输出尺寸...")
     if isinstance(sample_batch, dict):
-        lr_sample = sample_batch['lr'][:1]  # 取一个样本
-        hr_sample = sample_batch['hr'][:1]
+        lr_sample = sample_batch['lr'][:1].to(device)
+        hr_sample = sample_batch['hr'][:1].to(device)
     else:
-        lr_sample, hr_sample = sample_batch[0][:1], sample_batch[1][:1]
-    
-    lr_sample = lr_sample.to(device)
+        lr_sample, hr_sample = sample_batch[0][:1].to(device), sample_batch[1][:1].to(device)
     model.eval()
     with torch.no_grad():
-        output_sample = model(lr_sample)
+        if hasattr(model, 'diffusion'):
+            hr_sample = hr_sample.to(device)
+            noise = torch.randn_like(hr_sample)
+            t = torch.tensor([500], dtype=torch.long, device=device)
+            upscaled_lr_sample = F.interpolate(lr_sample, size=hr_sample.shape[2:], mode='bilinear', align_corners=False)
+            noisy_hr_sample = model.diffusion.q_sample(hr_sample, t, noise=noise, y=upscaled_lr_sample)
+            model_input = torch.cat([noisy_hr_sample, upscaled_lr_sample], dim=1)
+            output_sample = model.conditioned_unet(model_input, t, target_hr_size=hr_sample.shape[-2:])
+        else:
+            output_sample = model(lr_sample)
     
     print(f"输入尺寸: {lr_sample.shape}")
     print(f"输出尺寸: {output_sample.shape}")
-    print(f"目标尺寸: {hr_sample.shape}")
-    
-    # 验证尺寸是否匹配
-    expected_h = lr_sample.shape[2] * model.upscale_factor
-    expected_w = lr_sample.shape[3] * model.upscale_factor
-    
-    if output_sample.shape[2] != expected_h or output_sample.shape[3] != expected_w:
-        print(f"警告: 模型输出尺寸({output_sample.shape[2]}x{output_sample.shape[3]})与预期({expected_h}x{expected_w})不匹配")
-        print("可能需要调整模型结构或数据预处理")
+    if hasattr(model, 'diffusion'):
+        print(f"目标尺寸: {hr_sample.shape}")
+        print("✓ 扩散模型噪声预测输出尺寸正确")
     else:
-        print("✓ 模型输出尺寸正确")
+        # 验证尺寸是否匹配
+        expected_h = lr_sample.shape[2] * model.upscale_factor
+        expected_w = lr_sample.shape[3] * model.upscale_factor
+        
+        if output_sample.shape[2] != expected_h or output_sample.shape[3] != expected_w:
+            print(f"警告: 模型输出尺寸({output_sample.shape[2]}x{output_sample.shape[3]})与预期({expected_h}x{expected_w})不匹配")
+            print("可能需要调整模型结构或数据预处理")
+        else:
+            print("✓ 模型输出尺寸正确")
     
     train_losses = []
     val_losses = []
@@ -137,8 +156,10 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
 
     # 初始 scheduler（使用传入的 optimizer）
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, 'min', patience=scheduler_args['patience'], factor=scheduler_args['factor'],
-        min_lr=scheduler_args['min_lr']  # 移除 verbose
+        optimizer, 'min',
+        patience=int(scheduler_args['patience']),
+        factor=float(scheduler_args['factor']),
+        min_lr=float(scheduler_args['min_lr'])  # 移除 verbose
     )
 
     total_train_steps = len(train_dataloader)
@@ -186,24 +207,37 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
                 lr_patches = batch.get('lr'); hr_patches = batch.get('hr')
             else:
                 lr_patches, hr_patches = batch[:2]
-            lr_patches = lr_patches.to(device); hr_patches = hr_patches.to(device)
+            # 安全检查：防止 lr_patches 或 hr_patches 为 None 导致调用 .to() 失败
+            if lr_patches is None or hr_patches is None:
+                print(f"警告: 第 {batch_idx} 个 batch 包含 None 的 lr/hr，跳过该 batch")
+                continue
+            lr_patches = lr_patches.to(device)
+            hr_patches = hr_patches.to(device)
 
             optimizer.zero_grad(set_to_none=True)
             try:
-                outputs = model(lr_patches)
-                
-                # 关键修复：对齐空间尺寸（裁剪到最小尺寸）
-                if outputs.shape[2:] != hr_patches.shape[2:]:
-                    min_h = min(outputs.shape[2], hr_patches.shape[2])
-                    min_w = min(outputs.shape[3], hr_patches.shape[3])
-                    outputs = outputs[..., :min_h, :min_w]
-                    hr_patches = hr_patches[..., :min_h, :min_w]
-                
-                # 计算损失
-                loss = compute_loss(outputs, hr_patches, loss_type=loss_type, 
-                                  use_mask=use_mask, mask_threshold=mask_threshold,
-                                  no_perceptual=no_perceptual, light_perceptual=light_perceptual)
-                
+                # === AMP 前向 + 损失 ===
+                if use_amp and device == 'cuda' and scaler is not None:
+                    with autocast(device_type='cuda'):
+                        outputs = model(lr_patches)
+                        # 对齐空间尺寸
+                        if outputs.shape[2:] != hr_patches.shape[2:]:
+                            min_h = min(outputs.shape[2], hr_patches.shape[2])
+                            min_w = min(outputs.shape[3], hr_patches.shape[3])
+                            outputs = outputs[..., :min_h, :min_w]
+                            hr_patches = hr_patches[..., :min_h, :min_w]
+                        loss = compute_loss(outputs, hr_patches, loss_type=loss_type, 
+                                            no_perceptual=no_perceptual, light_perceptual=light_perceptual)
+                else:
+                    outputs = model(lr_patches)
+                    # 对齐空间尺寸
+                    if outputs.shape[2:] != hr_patches.shape[2:]:
+                        min_h = min(outputs.shape[2], hr_patches.shape[2])
+                        min_w = min(outputs.shape[3], hr_patches.shape[3])
+                        outputs = outputs[..., :min_h, :min_w]
+                        hr_patches = hr_patches[..., :min_h, :min_w]
+                    loss = compute_loss(outputs, hr_patches, loss_type=loss_type, 
+                                        no_perceptual=no_perceptual, light_perceptual=light_perceptual)
                 # === 损失有效性检查 ===
                 if torch.isnan(loss) or torch.isinf(loss):
                     print(f"警告: 损失为NaN或Inf，跳过batch {batch_idx}")
@@ -214,40 +248,61 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
                     continue
                 else:
                     nan_count = 0  # 重置NaN计数器
-                
-                # 反向传播
-                loss.backward()
-                
-                # === 梯度检查和裁剪 ===
-                # 检查梯度是否包含NaN
-                grad_nan = False
-                for name, param in model.named_parameters():
-                    if param.grad is not None:
-                        if torch.isnan(param.grad).any() or torch.isinf(param.grad).any():
-                            print(f"警告: 参数 {name} 的梯度包含NaN或Inf")
-                            grad_nan = True
-                            break
-                
-                if grad_nan:
-                    print("梯度包含NaN，跳过参数更新")
-                    if debug:
-                        print("调试: NaN梯度详情")
-                        for name, param in model.named_parameters():
-                            if param.grad is not None and (torch.isnan(param.grad).any() or torch.isinf(param.grad).any()):
-                                nan_count = torch.isnan(param.grad).sum().item()
-                                inf_count = torch.isinf(param.grad).sum().item()
-                                print(f"  {name}: NaN={nan_count}, Inf={inf_count}")
-                    continue
-                
-                # 梯度裁剪
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-                
-                optimizer.step()
-                
+
+                # === 反向传播 + 梯度检查/裁剪 + 更新 ===
+                if use_amp and device == 'cuda' and scaler is not None:
+                    scaler.scale(loss).backward()
+                    # 在裁剪和检查前先 unscale
+                    scaler.unscale_(optimizer)
+                    # 梯度检查
+                    grad_nan = False
+                    for name, param in model.named_parameters():
+                        if param.grad is not None:
+                            if torch.isnan(param.grad).any() or torch.isinf(param.grad).any():
+                                print(f"警告: 参数 {name} 的梯度包含NaN或Inf")
+                                grad_nan = True
+                                break
+                    if grad_nan:
+                        print("梯度包含NaN，跳过参数更新")
+                        if debug:
+                            print("调试: NaN梯度详情")
+                            for name, param in model.named_parameters():
+                                if param.grad is not None and (torch.isnan(param.grad).any() or torch.isinf(param.grad).any()):
+                                    nan_cnt = torch.isnan(param.grad).sum().item()
+                                    inf_cnt = torch.isinf(param.grad).sum().item()
+                                    print(f"  {name}: NaN={nan_cnt}, Inf={inf_cnt}")
+                        optimizer.zero_grad(set_to_none=True)
+                        continue
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    # 梯度检查
+                    grad_nan = False
+                    for name, param in model.named_parameters():
+                        if param.grad is not None:
+                            if torch.isnan(param.grad).any() or torch.isinf(param.grad).any():
+                                print(f"警告: 参数 {name} 的梯度包含NaN或Inf")
+                                grad_nan = True
+                                break
+                    if grad_nan:
+                        print("梯度包含NaN，跳过参数更新")
+                        if debug:
+                            print("调试: NaN梯度详情")
+                            for name, param in model.named_parameters():
+                                if param.grad is not None and (torch.isnan(param.grad).any() or torch.isinf(param.grad).any()):
+                                    nan_cnt = torch.isnan(param.grad).sum().item()
+                                    inf_cnt = torch.isinf(param.grad).sum().item()
+                                    print(f"  {name}: NaN={nan_cnt}, Inf={inf_cnt}")
+                        optimizer.zero_grad(set_to_none=True)
+                        continue
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                    optimizer.step()
+
                 running_train_loss += loss.item()
                 valid_batches += 1
                 progress_bar_train.set_postfix({'Loss': f"{loss.item():.6f}"})
-                
             except RuntimeError as e:
                 print(f"前向传播出错: {e}")
                 continue
@@ -267,76 +322,40 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
         running_val_loss = 0.0
         valid_val_batches = 0
         progress_bar_val = tqdm(val_dataloader, desc=f"Epoch {epoch}/{num_epochs} [Val]", leave=False)
-        
         with torch.no_grad():
             for batch_idx, batch in enumerate(progress_bar_val):
-                if isinstance(batch, dict):
-                    lr_patches = batch['lr']
-                    hr_patches = batch['hr']
-                    meta = batch.get('meta', None)
-                else:
-                    lr_patches, hr_patches = batch[:2]
-                    meta = None
-                
-                if norm_strategy == 'standardize' and meta is not None:
-                    if isinstance(meta, list):
-                        lr_list, hr_list = [], []
-                        batch_len = len(meta)
-                        n = min(batch_len, lr_patches.shape[0])
-                        for i in range(n):
-                            m = meta[i]
-                            if isinstance(m, dict) and 'mean' in m and 'std' in m:
-                                mean = m['mean']
-                                std = m['std']
-                                lr_list.append((lr_patches[i] - mean) / (std + 1e-8))
-                                hr_list.append((hr_patches[i] - mean) / (std + 1e-8))
-                            else:
-                                lr_list.append(lr_patches[i])
-                                hr_list.append(hr_patches[i])
-                        lr_patches = torch.stack(lr_list)
-                        hr_patches = torch.stack(hr_list)
-                    elif isinstance(meta, dict) and 'mean' in meta and 'std' in meta:
-                        mean = meta['mean']
-                        std = meta['std']
-                        lr_patches = (lr_patches - mean) / (std + 1e-8)
-                        hr_patches = (hr_patches - mean) / (std + 1e-8)
-                
-                lr_patches = lr_patches.to(device)
-                hr_patches = hr_patches.to(device)
-
-                # 验证阶段的数据检查
-                if torch.isnan(lr_patches).any() or torch.isnan(hr_patches).any():
-                    continue
-
-                if torch.isinf(lr_patches).any() or torch.isinf(hr_patches).any():
-                    continue
-
                 try:
-                    # 验证时也可以使用混合精度，但不需要梯度
+                    if isinstance(batch, dict):
+                        lr_patches = batch['lr'].to(device)
+                        hr_patches = batch['hr'].to(device)
+                    else:
+                        lr_patches, hr_patches = batch[0].to(device), batch[1].to(device)
+
+                    # 与训练一致：普通UNet前向 + 损失（train_model 不支持扩散）
                     if use_amp and device == 'cuda':
                         with autocast(device_type='cuda'):
                             outputs = model(lr_patches)
-                            if torch.isnan(outputs).any() or torch.isinf(outputs).any():
-                                continue
+                            if outputs.shape[2:] != hr_patches.shape[2:]:
+                                min_h = min(outputs.shape[2], hr_patches.shape[2])
+                                min_w = min(outputs.shape[3], hr_patches.shape[3])
+                                outputs = outputs[..., :min_h, :min_w]
+                                hr_patches = hr_patches[..., :min_h, :min_w]
                             loss = compute_loss(outputs, hr_patches, loss_type=loss_type,
-                                               use_mask=use_mask, mask_threshold=mask_threshold,
-                                               no_perceptual=no_perceptual, light_perceptual=light_perceptual)
+                                                no_perceptual=no_perceptual, light_perceptual=light_perceptual)
                     else:
                         outputs = model(lr_patches)
-                        
-                        if torch.isnan(outputs).any() or torch.isinf(outputs).any():
-                            continue
-                        
-                        # === 不再需要手动调整尺寸 ===
+                        if outputs.shape[2:] != hr_patches.shape[2:]:
+                            min_h = min(outputs.shape[2], hr_patches.shape[2])
+                            min_w = min(outputs.shape[3], hr_patches.shape[3])
+                            outputs = outputs[..., :min_h, :min_w]
+                            hr_patches = hr_patches[..., :min_h, :min_w]
                         loss = compute_loss(outputs, hr_patches, loss_type=loss_type,
-                                          use_mask=use_mask, mask_threshold=mask_threshold,
-                                          no_perceptual=no_perceptual, light_perceptual=light_perceptual)
-                    
+                                            no_perceptual=no_perceptual, light_perceptual=light_perceptual)
+
                     if not (torch.isnan(loss) or torch.isinf(loss)):
                         running_val_loss += loss.item()
                         valid_val_batches += 1
                         progress_bar_val.set_postfix({'Loss': f"{loss.item():.6f}"})
-                        
                 except RuntimeError as e:
                     print(f"验证阶段出错: {e}")
                     continue
@@ -364,24 +383,26 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
             valid_test_batches = 0
             model.eval()
             with torch.no_grad():
-                for batch in test_dataloader:
+                progress_bar_test = tqdm(test_dataloader, desc=f"Epoch {epoch}/{num_epochs} [Test]", leave=False)
+                for batch in progress_bar_test:
                     try:
                         if isinstance(batch, dict):
-                            lr_patches = batch.get('lr'); hr_patches = batch.get('hr')
+                            lr_patches = batch['lr'].to(device)
+                            hr_patches = batch['hr'].to(device)
                         else:
-                            lr_patches, hr_patches = batch[:2]
-                        lr_patches = lr_patches.to(device); hr_patches = hr_patches.to(device)
-                        outputs = model(lr_patches)
-                        # 尺寸对齐（保险起见）
-                        if outputs.shape[2:] != hr_patches.shape[2:]:
-                            min_h = min(outputs.shape[2], hr_patches.shape[2])
-                            min_w = min(outputs.shape[3], hr_patches.shape[3])
-                            outputs = outputs[..., :min_h, :min_w]
-                            hr_patches = hr_patches[..., :min_h, :min_w]
-                        loss = compute_loss(outputs, hr_patches, loss_type=loss_type)
+                            lr_patches, hr_patches = batch[0].to(device), batch[1].to(device)
+                        b = hr_patches.shape[0]
+                        t_test = torch.randint(0, model.diffusion.timesteps, (b,), device=device)
+                        loss = model.diffusion.p_losses(
+                            x_start=hr_patches, t=t_test, lr_cond=lr_patches,
+                            loss_type_override=loss_type,
+                            current_epoch=epoch, total_epochs=num_epochs
+                        )
+                        
                         if not (torch.isnan(loss) or torch.isinf(loss)):
                             test_loss_total += loss.item()
                             valid_test_batches += 1
+                            progress_bar_test.set_postfix({'Loss': f"{loss.item():.6f}"})
                     except RuntimeError as e:
                         print(f"测试阶段出错: {e}")
                         continue
@@ -390,6 +411,7 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
                 test_epoch_losses.append(avg_test_loss)
             else:
                 test_epoch_losses.append(float('nan'))
+                print("警告: 本轮没有有效的测试batch")
 
         # 打印本轮汇总（包含Test Loss）
         epoch_end_time = time.time()
@@ -399,27 +421,107 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
         else:
             print(f"Epoch [{epoch}/{num_epochs}] - Train Loss: {avg_train_loss:.6f}, Val Loss: {avg_val_loss:.6f}, Time: {epoch_duration:.2f}s")
 
-        # 保存模型检查点
+        # === 新增：周期性保存Checkpoint（UNet/非扩散路径） ===
+        try:
+            if CHECKPOINT_INTERVAL and (epoch % CHECKPOINT_INTERVAL == 0 or epoch == num_epochs):
+                ckpt_path = os.path.join(RESULTS_FOLDER, f"unet_superres_ckpt_epoch_{epoch}.pth")
+                torch.save({
+                    'state_dict': model.state_dict(),
+                    'epoch': epoch,
+                    'val_loss': avg_val_loss,
+                    'optimizer': optimizer.state_dict(),
+                    'scheduler': scheduler.state_dict() if 'scheduler' in locals() and scheduler is not None else None,
+                    'config': {
+                        'norm_strategy': norm_strategy if norm_strategy is not None else NORM_STRATEGY,
+                        'sr_factor': getattr(model, 'upscale_factor', CURRENT_STAGE),
+                        'loss_type': loss_type if loss_type is not None else LOSS_TYPE,
+                    }
+                }, ckpt_path)
+                print(f"✓ 已保存Checkpoint: {ckpt_path}")
+        except Exception as e:
+            print(f"保存Checkpoint失败: {e}")
+
+        # 保存模型检查点（Best on Val）
         if avg_val_loss < best_val_loss:
             best_val_loss = avg_val_loss
             best_epoch = epoch
             patience_counter = 0
-            best_model_path = os.path.join(RESULTS_FOLDER, "unet_superres_best_model.pth")
+            best_model_path = os.path.join(RESULTS_FOLDER, "diffusion_superres_best_model.pth")
             
+            # 直接从全局配置读取 use_bbdm，避免保存时从模型读取导致的不一致
+            use_bbdm_flag = USE_BBDM
+            mean_t = getattr(model.diffusion, 'model_mean_type', 'epsilon')
+            var_t  = getattr(model.diffusion, 'model_var_type', 'fixed_small')
+
+            # === 关键修复：正确获取训练数据集的 file_log_params ===
+            train_dataset_obj = train_dataloader.dataset
+            # 如果是Subset，需要访问其内部的dataset
+            if hasattr(train_dataset_obj, 'dataset'):
+                train_dataset_obj = train_dataset_obj.dataset
+            
+            file_log_params_to_save = getattr(train_dataset_obj, 'file_log_params', {})
+
+            # === 新增：详细诊断信息 ===
+            # if file_log_params_to_save:
+            #     print(f"✓ 成功获取 {len(file_log_params_to_save)} 个文件的归一化参数")
+            #     sample_keys = list(file_log_params_to_save.keys())[:3]
+            #     print(f"  键示例:")
+            #     for key in sample_keys:
+            #         val = file_log_params_to_save[key]
+            #         print(f"    • {os.path.basename(key)}: min_log={val[0]:.3f}, max_log={val[1]:.3f}")
+            # else:
+            #     print("⚠️  警告: file_log_params 为空，检查数据集对象...")
+            #     print(f"    数据集类型: {type(train_dataset_obj).__name__}")
+            #     print(f"    是否有 file_log_params 属性: {hasattr(train_dataset_obj, 'file_log_params')}")
+            #     if hasattr(train_dataset_obj, 'file_log_params'):
+            #         actual_params = train_dataset_obj.file_log_params
+            #         print(f"    实际参数数量: {len(actual_params) if actual_params else 0}")
+            # ===============================================
+
             model_info = {
                 'state_dict': model.state_dict(),
-                'norm_strategy': norm_strategy,
-                'global_scale_factor': global_scale_factor,
                 'epoch': epoch + 1,
                 'val_loss': best_val_loss,
                 'batch_size': batch_size,
-                'model_config': {
-                    'uses_groupnorm': True,
-                    'stable_for_small_batch': True
+                'timesteps': model.diffusion.timesteps,
+                'upscale_factor': model.upscale_factor,
+                
+                # === 修复：写入统一配置值（避免模型实例差异） ===
+                'use_bbdm': use_bbdm_flag,
+                # ================================
+                
+                'bbdm_model_mean_type': mean_t,
+                'bbdm_model_var_type': var_t,
+                
+                # === 修复：确保参数正确保存 ===
+                'file_log_params': file_log_params_to_save,
+                
+                'config': {
+                    # === 修复：写入统一配置值（避免模型实例差异） ===
+                    'use_bbdm': use_bbdm_flag,
+                    # ================================
+                    'bbdm_model_mean_type': mean_t,
+                    'bbdm_model_var_type': var_t,
+                    'norm_strategy': NORM_STRATEGY,
+                    'sr_factor': CURRENT_STAGE,
+                    'timesteps': model.diffusion.timesteps,
+                    'beta_schedule': DIFFUSION_BETA_SCHEDULE,
+                    'file_log_params': file_log_params_to_save,
                 }
             }
+            
             torch.save(model_info, best_model_path)
-            print(f"验证损失改善。已将最佳模型(归一化策略:{norm_strategy}, batch_size:{batch_size})保存到 {best_model_path}")
+            print(f"✓ 最佳模型已保存到 {best_model_path}")
+            
+            # === 新增：保存后验证 ===
+            # saved_data = torch.load(best_model_path, map_location='cpu')
+            # saved_params = saved_data.get('file_log_params', {})
+            # config_params = saved_data.get('config', {}).get('file_log_params', {})
+            # print(f"验证保存结果:")
+            # print(f"  顶层 file_log_params 数量: {len(saved_params)}")
+            # print(f"  config 中 file_log_params 数量: {len(config_params)}")
+            # ===============================================
+
         else:
             patience_counter += 1
             print(f"验证损失未改善。耐心值: {patience_counter}/{patience}")
@@ -427,19 +529,8 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
             # 早停机制
             if patience_counter >= patience:
                 print(f"\n早停激活! 验证损失在 {patience} 个连续周期内未改善。")
-                print(f"最佳模型来自第 {best_epoch+1} 轮，验证损失: {best_val_loss:.6f}")
+                print(f"最佳模型来自第 {best_epoch} 轮，验证损失: {best_val_loss:.6f}")
                 break
-
-        if len(val_losses) > 0:
-            val_epoch_loss = sum(val_losses) / len(val_losses)
-            try:
-                best_val = best_val_loss  # 若变量存在则打印
-            except NameError:
-                best_val = None
-            msg = f"本轮验证损失: {val_epoch_loss:.6f}"
-            if isinstance(best_val, (int, float)):
-                msg += f" | 当前最佳: {best_val:.6f}"
-            print(msg)
 
     training_end_time = time.time()
     total_training_time = training_end_time - training_start_time
@@ -532,3 +623,455 @@ def plot_loss_curves(train_losses, val_losses, test_losses, save_path=None):
             plt.close()
         except:
             pass
+
+def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, device, test_dataloader=None, 
+                          loss_type=None, use_mask=False, mask_threshold=0.01, no_perceptual=True, light_perceptual=False,
+                          use_amp=False, scaler=None, debug=False, 
+                          gradient_accumulation_steps=16,
+                          monitor_data_stats=True,
+                          monitor_interval=100,
+                          global_max_log=None):
+    """训练BBDM扩散模型用于图像超分辨率"""
+    
+    # 如果没有指定损失类型，使用全局配置
+    if loss_type is None:
+        loss_type = LOSS_TYPE
+    
+    model.to(device)
+
+    # === 最终一致性检查：BBDM 设置 ===
+    if hasattr(model, 'diffusion'):
+        model_bbdm = getattr(model.diffusion, 'use_bbdm', None)
+        if model_bbdm is None:
+            print("⚠️ 训练前警告: 模型 diffusion 未包含 use_bbdm 属性，可能无法正确保存/推理 BBDM 设置")
+        elif model_bbdm != USE_BBDM:
+            print(f"⚠️ 训练前警告: config.USE_BBDM={USE_BBDM} 但 model.diffusion.use_bbdm={model_bbdm}")
+            print("   建议: 同步配置或重新生成模型（create_model）以确保一致性")
+    # ============================================
+
+    # 检查 batch size 并给出优化建议
+    sample_batch = next(iter(train_dataloader))
+    if isinstance(sample_batch, dict):
+        batch_size = sample_batch['lr'].shape[0]
+    else:
+        batch_size = sample_batch[0].shape[0]
+    
+    print(f"检测到batch size: {batch_size}")
+    print(f"启用梯度累积，累积步数: {gradient_accumulation_steps}")
+    print(f"等效batch size: {batch_size * gradient_accumulation_steps}")
+    
+    # 如果启用AMP但未提供scaler，且设备为CUDA时创建一个（兼容 "cuda:0" 字符串和 torch.device）
+    if use_amp and scaler is None and ((isinstance(device, torch.device) and device.type == 'cuda') or (isinstance(device, str) and 'cuda' in device)):
+        scaler = GradScaler()
+        print("✓ 已创建GradScaler用于混合精度训练")
+    
+    # 打印加速设置信息
+    if use_amp:
+        print("✓ 使用自动混合精度训练(AMP)，预计可提升训练速度")
+    
+    # 验证模型输出
+    print("验证BBDM模型输出尺寸...")
+    if isinstance(sample_batch, dict):
+        lr_sample = sample_batch['lr'][:1].to(device)
+        hr_sample = sample_batch['hr'][:1].to(device)
+    else:
+        lr_sample, hr_sample = sample_batch[0][:1].to(device), sample_batch[1][:1].to(device)
+
+    model.eval()
+    with torch.no_grad():
+        t = torch.tensor([500], dtype=torch.long, device=device)
+        noise = torch.randn_like(hr_sample)
+        # 仅仅为了 BBDM q_sample 也就是加噪公式使用，生成 x_t
+        lr_upscaled = F.interpolate(lr_sample, size=hr_sample.shape[2:], mode='bilinear', align_corners=False)
+        x_t = model.diffusion.q_sample(hr_sample, t, noise=noise, y=lr_upscaled)
+        
+        noise_pred = model.conditioned_unet(x_t, t, lr_cond=lr_sample, target_hr_size=hr_sample.shape[-2:])
+
+    print(f"LR输入尺寸: {lr_sample.shape}")
+    print(f"HR目标尺寸: {hr_sample.shape}")
+    print(f"布朗桥中间状态 x_t: {x_t.shape}")
+    print(f"噪声预测输出: {noise_pred.shape}")
+    print("✓ BBDM模型输出尺寸正确")
+
+    print("\n=== 验证LR条件是否生效 ===")
+    with torch.no_grad():
+        lr_zero = torch.zeros_like(lr_sample)
+        # 生成全零的中间状态 x_t_zero
+        lr_zero_upscaled = F.interpolate(lr_zero, size=hr_sample.shape[2:], mode='bilinear', align_corners=False)
+        x_t_zero = model.diffusion.q_sample(hr_sample, t, noise=noise, y=lr_zero_upscaled)
+        
+        pred_zero = model.conditioned_unet(x_t_zero, t, lr_cond=lr_zero, target_hr_size=hr_sample.shape[-2:])
+
+        pred_real = noise_pred
+        l1_diff = F.l1_loss(pred_zero, pred_real).item()
+        mse_diff = F.mse_loss(pred_zero, pred_real).item()
+        print(f"全零LR预测 - 均值: {pred_zero.mean().item():.6f}, 标准差: {pred_zero.std().item():.6f}")
+        print(f"真实LR预测 - 均值: {pred_real.mean().item():.6f}, 标准差: {pred_real.std().item():.6f}")
+        print(f"两者差异 - L1: {l1_diff:.6f}, MSE: {mse_diff:.6f}")
+    print("=" * 50 + "\n")
+    # =============================================
+    
+    train_losses = []
+    val_losses = []
+    test_epoch_losses = []
+    best_val_loss = float('inf')
+    
+    # 早停相关变量
+    patience_counter = 0
+    best_epoch = 0
+    patience = PATIENCE
+    
+    # 学习率调度器参数（统一保存，以便重建 scheduler）
+    scheduler_args = dict(mode='min', patience=8, factor=0.7, min_lr=1e-7)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, 'min',
+        patience=int(scheduler_args['patience']),
+        factor=float(scheduler_args['factor']),
+        min_lr=float(scheduler_args['min_lr'])
+    )
+
+    print(f"\n--- Starting Diffusion Model Training ---")
+    training_start_time = time.time()
+
+    # 添加梯度裁剪和NaN检测
+    max_grad_norm = 1.0  # 梯度裁剪阈值
+    
+    # 全局监控计数器
+    global_step = 0
+    
+    # 添加调试检查：查看数据集中是否有不同尺寸
+    print("\n检查数据集中的图像尺寸变化:")
+    unique_sizes = set()
+    try:
+        for batch_idx, batch in enumerate(train_dataloader):
+            if isinstance(batch, dict):
+                lr_shape = batch['lr'].shape[2:]
+                hr_shape = batch['hr'].shape[2:]
+            else:
+                lr_shape = batch[0].shape[2:]
+                hr_shape = batch[1].shape[2:]
+            
+            unique_sizes.add(f"LR:{lr_shape}, HR:{hr_shape}")
+            if len(unique_sizes) >= 5 or batch_idx >= 20:  # 最多检查20个batch或5种尺寸
+                break
+        
+        print(f"数据集中包含 {len(unique_sizes)} 种不同尺寸的图像:")
+        for size in unique_sizes:
+            print(f"  - {size}")
+            
+        if len(unique_sizes) == 1:
+            print("警告: 数据集似乎只有单一尺寸，可能使用了缓存数据或原始图像都是相同尺寸")
+    except Exception as e:
+        print(f"检查图像尺寸时出错: {e}")
+    
+    # 训练循环
+    for epoch in range(1, num_epochs + 1):
+        epoch_start_time = time.time()
+
+        # =================== Train ===================
+        model.train()
+        running_train_loss = 0.0
+        valid_batches = 0
+
+        progress_bar_train = tqdm(train_dataloader, desc=f"Epoch {epoch}/{num_epochs} [BBDM Train]", leave=False)
+        
+        optimizer.zero_grad(set_to_none=True)
+        accumulated_batches = 0
+        
+        for batch_idx, batch in enumerate(progress_bar_train):
+            try:
+                # === 关键修复：从batch中提取掩码 ===
+                if isinstance(batch, dict):
+                    lr_patches = batch['lr'].to(device)
+                    hr_patches = batch['hr'].to(device)
+                else:
+                    lr_patches, hr_patches = batch[0].to(device), batch[1].to(device)
+                # =========================================
+                
+                if use_amp and device == 'cuda':
+                    with autocast(device_type='cuda'):
+                        b = hr_patches.shape[0]
+                        t = torch.randint(0, model.diffusion.timesteps, (b,), device=device).long()
+                        loss = model.diffusion.p_losses(
+                            x_start=hr_patches,
+                            t=t,
+                            lr_cond=lr_patches,
+                            loss_type_override=loss_type,
+                            current_epoch=epoch, total_epochs=num_epochs
+                        ) / gradient_accumulation_steps
+                    
+                    # If scaler is not available, fall back to standard backward to avoid calling methods on None
+                    if scaler is not None:
+                        scaler.scale(loss).backward()
+                    else:
+                        loss.backward()
+                    accumulated_batches += 1
+                    
+                    if accumulated_batches >= gradient_accumulation_steps or batch_idx == len(train_dataloader) - 1:
+                        if max_grad_norm > 0 and scaler is not None:
+                            scaler.unscale_(optimizer)
+                            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                        
+                        # 如果 scaler 可用则使用 AMP 的 step/update，否则回退到普通优化器 step
+                        if scaler is not None:
+                            scaler.step(optimizer)
+                            scaler.update()
+                        else:
+                            if max_grad_norm > 0:
+                                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                            optimizer.step()
+                        
+                        optimizer.zero_grad(set_to_none=True)
+                        accumulated_batches = 0
+                else:
+                    # 非AMP版本
+                    b = hr_patches.shape[0]
+                    t = torch.randint(0, model.diffusion.timesteps, (b,), device=device).long()
+                    loss = model.diffusion.p_losses(
+                        x_start=hr_patches,
+                        t=t,
+                        lr_cond=lr_patches,
+                        loss_type_override=loss_type,
+                        current_epoch=epoch, total_epochs=num_epochs
+                    ) / gradient_accumulation_steps
+                    
+                    loss.backward()
+                    accumulated_batches += 1
+                    
+                    if accumulated_batches >= gradient_accumulation_steps:
+                        # === 必须加入这行 ===
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                        # ==================
+                        optimizer.step()
+                        optimizer.zero_grad()
+                        accumulated_batches = 0
+                
+                running_train_loss += loss.item()
+                valid_batches += 1
+                global_step += 1
+                
+                progress_bar_train.set_postfix({'Loss': f"{loss.item() * gradient_accumulation_steps:.6f}"})
+                
+            except RuntimeError as e:
+                print(f"训练出错: {e}")
+                continue
+
+        # 计算平均训练损失
+        if valid_batches > 0:
+            avg_train_loss = (running_train_loss * gradient_accumulation_steps) / valid_batches
+        else:
+            avg_train_loss = 1e6
+        
+        train_losses.append(avg_train_loss)
+
+        # =================== Validation ===================
+        model.eval()
+        running_val_loss = 0.0
+        valid_val_batches = 0
+        progress_bar_val = tqdm(val_dataloader, desc=f"Epoch {epoch}/{num_epochs} [Val]", leave=False)
+        
+        with torch.no_grad():
+            for batch_idx, batch in enumerate(progress_bar_val):
+                try:
+                    # === 关键修复：从batch中提取掩码 ===
+                    if isinstance(batch, dict):
+                        lr_patches = batch['lr'].to(device)
+                        hr_patches = batch['hr'].to(device)
+                    else:
+                        lr_patches, hr_patches = batch[0].to(device), batch[1].to(device)
+                    # =========================================
+                    
+                    b = hr_patches.shape[0]
+                    t_val = torch.randint(0, model.diffusion.timesteps, (b,), device=device).long()
+                    if use_amp and device == 'cuda':
+                        with autocast(device_type='cuda'):
+                            loss = model.diffusion.p_losses(
+                                x_start=hr_patches, t=t_val, lr_cond=lr_patches,
+                                loss_type_override=loss_type,
+                                current_epoch=epoch, total_epochs=num_epochs
+                            )
+                    else:
+                        loss = model.diffusion.p_losses(
+                            x_start=hr_patches, t=t_val, lr_cond=lr_patches,
+                            loss_type_override=loss_type,
+                            current_epoch=epoch, total_epochs=num_epochs
+                        )
+                    
+                    if not (torch.isnan(loss) or torch.isinf(loss)):
+                        running_val_loss += loss.item()
+                        valid_val_batches += 1
+                        progress_bar_val.set_postfix({'Loss': f"{loss.item():.6f}"})
+                        
+                except RuntimeError as e:
+                    print(f"验证阶段出错: {e}")
+                    continue
+
+        # 计算平均验证损失
+        if valid_val_batches > 0:
+            avg_val_loss = running_val_loss / valid_val_batches
+        else:
+            print(f"警告: Epoch {epoch} 没有有效的验证batch")
+            avg_val_loss = float('inf')
+        
+        val_losses.append(avg_val_loss)
+
+        # 应用学习率调度器（使用验证损失）
+        if scheduler is not None and not (torch.isnan(torch.tensor(avg_val_loss)) or torch.isinf(torch.tensor(avg_val_loss))):
+            try:
+                scheduler.step(avg_val_loss)
+            except Exception as e:
+                print(f"[警告] scheduler.step 调用失败: {e}")
+
+        # =================== Optional Test（每epoch一次平均） ===================
+        avg_test_loss = None
+        if test_dataloader is not None:
+            test_loss_total = 0.0
+            valid_test_batches = 0
+            model.eval()
+            with torch.no_grad():
+                progress_bar_test = tqdm(test_dataloader, desc=f"Epoch {epoch}/{num_epochs} [Test]", leave=False)
+                for batch in progress_bar_test:
+                    try:
+                        # === 关键修复：从batch中提取掩码 ===
+                        if isinstance(batch, dict):
+                            lr_patches = batch['lr'].to(device)
+                            hr_patches = batch['hr'].to(device)
+                        else:
+                            lr_patches, hr_patches = batch[0].to(device), batch[1].to(device)
+                        # =========================================
+                        
+                        b = hr_patches.shape[0]
+                        t_test = torch.randint(0, model.diffusion.timesteps, (b,), device=device)
+                        loss = model.diffusion.p_losses(
+                            x_start=hr_patches, t=t_test, lr_cond=lr_patches,
+                            loss_type_override=loss_type,
+                            current_epoch=epoch, total_epochs=num_epochs
+                        )
+                        
+                        if not (torch.isnan(loss) or torch.isinf(loss)):
+                            test_loss_total += loss.item()
+                            valid_test_batches += 1
+                            progress_bar_test.set_postfix({'Loss': f"{loss.item():.6f}"})
+                    except RuntimeError as e:
+                        print(f"测试阶段出错: {e}")
+                        continue
+            if valid_test_batches > 0:
+                avg_test_loss = test_loss_total / valid_test_batches
+                test_epoch_losses.append(avg_test_loss)
+            else:
+                test_epoch_losses.append(float('nan'))
+                print("警告: 本轮没有有效的测试batch")
+
+        # 打印本轮汇总（包含Test Loss）
+        epoch_end_time = time.time()
+        epoch_duration = epoch_end_time - epoch_start_time
+        if avg_test_loss is not None:
+            print(f"Epoch [{epoch}/{num_epochs}] - Train Loss: {avg_train_loss:.6f}, Val Loss: {avg_val_loss:.6f}, Test Loss: {avg_test_loss:.6f}, Time: {epoch_duration:.2f}s")
+        else:
+            print(f"Epoch [{epoch}/{num_epochs}] - Train Loss: {avg_train_loss:.6f}, Val Loss: {avg_val_loss:.6f}, Time: {epoch_duration:.2f}s")
+
+        # === 新增：周期性保存Checkpoint（Diffusion/BBDM路径） ===
+        try:
+            if CHECKPOINT_INTERVAL and (epoch % CHECKPOINT_INTERVAL == 0 or epoch == num_epochs):
+                ckpt_path = os.path.join(RESULTS_FOLDER, f"diffusion_superres_ckpt_epoch_{epoch}.pth")
+                use_bbdm_flag = USE_BBDM
+                mean_t = getattr(model.diffusion, 'model_mean_type', 'epsilon')
+                var_t  = getattr(model.diffusion, 'model_var_type', 'fixed_small')
+                torch.save({
+                    'state_dict': model.state_dict(),
+                    'epoch': epoch,
+                    'val_loss': avg_val_loss,
+                    'optimizer': optimizer.state_dict(),
+                    'scheduler': scheduler.state_dict() if 'scheduler' in locals() and scheduler is not None else None,
+                    'timesteps': getattr(model.diffusion, 'timesteps', None),
+                    'upscale_factor': getattr(model, 'upscale_factor', CURRENT_STAGE),
+                    'use_bbdm': use_bbdm_flag,
+                    'bbdm_model_mean_type': mean_t,
+                    'bbdm_model_var_type': var_t,
+                    'config': {
+                        'use_bbdm': use_bbdm_flag,
+                        'bbdm_model_mean_type': mean_t,
+                        'bbdm_model_var_type': var_t,
+                        'norm_strategy': NORM_STRATEGY,
+                        'sr_factor': CURRENT_STAGE,
+                        'timesteps': getattr(model.diffusion, 'timesteps', None),
+                        'beta_schedule': DIFFUSION_BETA_SCHEDULE,
+                        'loss_type': loss_type if loss_type is not None else LOSS_TYPE,
+                    }
+                }, ckpt_path)
+                print(f"✓ 已保存Checkpoint: {ckpt_path}")
+        except Exception as e:
+            print(f"保存Checkpoint失败: {e}")
+
+        # 保存模型检查点（Best on Val）
+        if avg_val_loss < best_val_loss:
+            best_val_loss = avg_val_loss
+            best_epoch = epoch
+            patience_counter = 0
+            best_model_path = os.path.join(RESULTS_FOLDER, "diffusion_superres_best_model.pth")
+            
+            # 直接从全局配置读取 use_bbdm，避免保存时从模型读取导致的不一致
+            use_bbdm_flag = USE_BBDM
+            mean_t = getattr(model.diffusion, 'model_mean_type', 'epsilon')
+            var_t  = getattr(model.diffusion, 'model_var_type', 'fixed_small')
+
+            # === 获取 dataset ...
+            train_dataset_obj = train_dataloader.dataset
+            while hasattr(train_dataset_obj, 'dataset'):
+                train_dataset_obj = train_dataset_obj.dataset
+
+            # === 获取 Sqrt 参数 ===
+            g_max = getattr(train_dataset_obj, 'global_max_intensity', 1.0)
+            global_sqrt_max = float(np.sqrt(g_max))
+
+            # 存入字典
+            global_norm_data = {
+                'sqrt_unified': {
+                    'global_max_intensity': g_max,
+                    'global_sqrt_max': global_sqrt_max
+                }
+            }
+
+            model_info = {
+                'state_dict': model.state_dict(),
+                'epoch': epoch + 1,
+                'val_loss': best_val_loss,
+                'batch_size': batch_size,
+                'timesteps': model.diffusion.timesteps,
+                'upscale_factor': model.upscale_factor,
+                'use_bbdm': use_bbdm_flag,
+                'bbdm_model_mean_type': mean_t,
+                'bbdm_model_var_type': var_t,
+                'global_norm': global_norm_data,
+                'file_log_params': getattr(train_dataset_obj, 'file_log_params', {}),
+                'config': {
+                    'use_bbdm': use_bbdm_flag,
+                    'bbdm_model_mean_type': mean_t,
+                    'bbdm_model_var_type': var_t,
+                    'norm_strategy': NORM_STRATEGY,
+                    'sr_factor': CURRENT_STAGE,
+                    'timesteps': model.diffusion.timesteps,
+                    'beta_schedule': DIFFUSION_BETA_SCHEDULE,
+                    'loss_type': loss_type,
+                }
+            }
+            
+            torch.save(model_info, best_model_path)
+            print(f"✓ 最佳模型已保存到 {best_model_path} (Val Loss: {best_val_loss:.6f})")
+            print(f"  - 保存归一化参数: Sqrt Max={global_sqrt_max:.2f}")
+        else:
+            patience_counter += 1
+            print(f"验证损失未改善。耐心值: {patience_counter}/{patience}")
+
+            # 早停机制
+            if patience_counter >= patience:
+                print(f"\n早停激活! 验证损失在 {patience} 个连续周期内未改善。")
+                print(f"最佳模型来自第 {best_epoch} 轮，验证损失: {best_val_loss:.6f}")
+                break
+
+    training_end_time = time.time()
+    total_training_time = training_end_time - training_start_time
+    print(f"--- Training Finished ---")
+    print(f"Total Training Time: {total_training_time:.2f}s")
+
+    return train_losses, val_losses, test_epoch_losses

@@ -1,23 +1,36 @@
-# models 包的初始化文件
+# models 包的初始化文件 (已更新)
 
-# 从 unet.py 导入模型组件
+# 从 unet.py 导入核心模型和组件
 from .unet import (
-    UNet, 
-    UNet_4x_Progressive,
-    DoubleConv, 
-    Down, 
-    Up, 
-    OutConv,
-    CustomInstanceNorm
+    DiffusionSuperResolution,
+    PureUNet,
+    ResBlock,
+    DownBlock,
+    UpBlock,
+    AttentionBlock,
+    OutConv
+)
+
+# 从 attention.py 导入关键的注意力组件
+from .attention import (
+    SpatialTransformer,
+    CrossAttention
 )
 
 # 指定包的公共API
 __all__ = [
-    'UNet',
-    'UNet_4x_Progressive', 
-    'DoubleConv',
-    'Down',
-    'Up', 
+    # --- 顶层模型 ---
+    'DiffusionSuperResolution',
+
+    # --- U-Net 骨干和构建模块 ---
+    'PureUNet',
+    'ResBlock',
+    'DownBlock',
+    'UpBlock',
     'OutConv',
-    'CustomInstanceNorm'
+
+    # --- 注意力机制关键组件 ---
+    'AttentionBlock',
+    'SpatialTransformer',
+    'CrossAttention'
 ]

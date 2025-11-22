@@ -61,117 +61,91 @@ def pair_files(lr_folder, hr_folder, lr_suffix):
     return file_pairs
 
 def load_imzml_to_cube(imzml_path, reference_mzs, mz_tolerance=0.05):
-    """将imzML文件加载为 (height, width, num_mzs) 的 NumPy 数组"""
-    print(f"Loading {os.path.basename(imzml_path)}...")
+    """加载imzML文件到3D数据立方体（增强调试版本）"""
     try:
-        p = ImzMLParser(imzml_path)
-    except Exception as e:
-        print(f"Error parsing imzml_path: {e}")
-        return None, None, None
-
-    if not p.coordinates:
-        print(f"Warning: No coordinates found in {imzml_path}. Skipping.")
-        return None, None, None
-
-    # ====== 使用与统计阶段相同的聚类方法 ======
-    from sklearn.cluster import DBSCAN
-
-    ref_mzs_sorted = np.sort(reference_mzs)
-    clustering = DBSCAN(eps=mz_tolerance, min_samples=1).fit(ref_mzs_sorted.reshape(-1, 1))
-    unique_labels = np.unique(clustering.labels_)
-    clustered_ref_mzs = []
-    for label in unique_labels:
-        if label != -1:  # 忽略噪声点
-            cluster_points = ref_mzs_sorted[clustering.labels_ == label]
-            clustered_ref_mzs.append(np.mean(cluster_points))
-    reference_mzs = np.array(clustered_ref_mzs)
-    print(f"聚类后参考m/z数量: {len(reference_mzs)} (容差: {mz_tolerance})")
-
-    # 获取图像尺寸 - 找出坐标的最小值和最大值
-    x_coords = [coord[0] for coord in p.coordinates]
-    y_coords = [coord[1] for coord in p.coordinates]
-    min_x, max_x = min(x_coords), max(x_coords)
-    min_y, max_y = min(y_coords), max(y_coords)
-    width = max_x - min_x + 1
-    height = max_y - min_y + 1
-    print(f"图像坐标范围: X[{min_x}-{max_x}], Y[{min_y}-{max_y}], 尺寸: {height}x{width}")
-    num_mzs = len(reference_mzs)
-
-    # 创建数据立方体，初始化为0
-    data_cube = np.zeros((height, width, num_mzs), dtype=np.float32)
-
-    # 更新映射关系
-    mz_to_index = {mz: i for i, mz in enumerate(reference_mzs)}
-    sorted_ref_mzs = sorted(reference_mzs)
-
-    # 填充数据立方体
-    for idx, (x, y, z) in enumerate(tqdm(p.coordinates, desc=f"Processing {os.path.basename(imzml_path)}", leave=False)):
-        try:
-            mzs, intensities = p.getspectrum(idx)
-            pixel_intensities = {}
-            import bisect
-            for mz_val, intensity_val in zip(mzs, intensities):
-                idx_left = bisect.bisect_left(sorted_ref_mzs, mz_val - mz_tolerance)
-                idx_right = bisect.bisect_right(sorted_ref_mzs, mz_val + mz_tolerance)
-                if idx_left < idx_right:
-                    candidates = sorted_ref_mzs[idx_left:idx_right]
-                    closest_idx = np.argmin(np.abs(candidates - mz_val))
-                    ref_mz_match = candidates[closest_idx]
-                    # 获取在参考m/z列表中的原始索引
-                    ref_idx = np.where(reference_mzs == ref_mz_match)[0][0]
-                    # 累加强度（或使用最大强度）
-                    if ref_idx not in pixel_intensities:
-                        pixel_intensities[ref_idx] = intensity_val
-                    else:
-                        pixel_intensities[ref_idx] = max(pixel_intensities[ref_idx], intensity_val)
-            cube_y = y - min_y
-            cube_x = x - min_x
-            if 0 <= cube_y < height and 0 <= cube_x < width:
-                for mz_idx, intensity in pixel_intensities.items():
-                    data_cube[cube_y, cube_x, mz_idx] = intensity
-            else:
-                print(f"警告: 坐标 ({x},{y}) 超出计算范围 ([0-{width-1}],[0-{height-1}])")
-        except Exception as e:
-            print(f"Error processing pixel {idx} (coord: {x},{y},{z}) in {os.path.basename(imzml_path)}: {e}")
-            continue
-
-    # 检查imzML实际m/z分布
-    all_mzs = []
-    for idx in range(min(10, len(p.coordinates))):  # 只采样前10个像素
-        mzs, _ = p.getspectrum(idx)
-        all_mzs.extend(mzs)
-    all_mzs = np.array(all_mzs)
-    if len(all_mzs) > 0:
-        print(f"imzML文件 {os.path.basename(imzml_path)} 采样像素的m/z范围: [{all_mzs.min():.4f}, {all_mzs.max():.4f}]")
-        print(f"参考m/z范围: [{np.min(reference_mzs):.4f}, {np.max(reference_mzs):.4f}]")
+        parser = ImzMLParser(imzml_path)
+        coordinates = parser.coordinates
         
-        # 确定文件m/z范围
-        file_mz_min = np.min(all_mzs)
-        file_mz_max = np.max(all_mzs)
-        # 只考虑文件m/z范围加容差内的参考m/z
-        ref_mzs_in_range = reference_mzs[
-            (reference_mzs >= file_mz_min - mz_tolerance) & 
-            (reference_mzs <= file_mz_max + mz_tolerance)
-        ]
-        # 计算最小距离，仅限范围内的参考m/z
-        min_dists = []
-        for ref_mz in ref_mzs_in_range:
-            abs_dists = np.abs(all_mzs - ref_mz)
-            min_dist = abs_dists.min()
-            if min_dist <= mz_tolerance:
-                min_dists.append(min_dist)
-        min_dists = np.array(min_dists) if min_dists else np.array([])
-        # 输出统计信息
-        print(f"参考m/z在文件m/z范围内的数量: {len(ref_mzs_in_range)}")
-        if len(min_dists) > 0:
-            print(f"参考m/z与imzML实际m/z的最小距离统计 (在范围内且小于容差): "
-                  f"min={np.min(min_dists):.4g}, max={np.max(min_dists):.4g}, mean={np.mean(min_dists):.4g}")
-        else:
-            print("没有参考m/z在文件m/z范围内且匹配容差。")
-    # 打印cube的强度范围
-    print(f"cube强度范围: min={data_cube.min():.4g}, max={data_cube.max():.4g}")
-
-    return data_cube, height, width
+        # === 新增：数据统计 ===
+        print(f"\n=== 加载文件: {os.path.basename(imzml_path)} ===")
+        sample_intensities = []
+        # =====================
+        
+        # 获取图像尺寸
+        max_x = max(coord[0] for coord in coordinates)
+        min_x = min(coord[0] for coord in coordinates)
+        max_y = max(coord[1] for coord in coordinates)
+        min_y = min(coord[1] for coord in coordinates)
+        
+        width = max_x - min_x + 1
+        height = max_y - min_y + 1
+        num_channels = len(reference_mzs)
+        
+        # 初始化立方体
+        cube = np.zeros((height, width, num_channels), dtype=np.float32)
+        
+        # 使用DBSCAN聚类参考m/z
+        from sklearn.cluster import DBSCAN
+        ref_mzs_sorted = np.sort(reference_mzs)
+        clustering = DBSCAN(eps=mz_tolerance, min_samples=1).fit(ref_mzs_sorted.reshape(-1, 1))
+        
+        unique_labels = np.unique(clustering.labels_)
+        clustered_ref_mzs = []
+        for label in unique_labels:
+            if label != -1:
+                cluster_points = ref_mzs_sorted[clustering.labels_ == label]
+                clustered_ref_mzs.append(np.mean(cluster_points))
+        
+        reference_mzs = np.array(clustered_ref_mzs)
+        
+        # 填充立方体
+        for idx, (x, y, z) in enumerate(tqdm(coordinates, desc=f"Loading {os.path.basename(imzml_path)}")):
+            mzs, intensities = parser.getspectrum(idx)
+            
+            # === 新增：采样光谱强度 ===
+            if idx < 100 and len(intensities) > 0:  # 采样前100个光谱
+                sample_intensities.extend(intensities[intensities > 0][:100])
+            # =========================
+            
+            for ref_idx, ref_mz in enumerate(reference_mzs):
+                mask = np.abs(mzs - ref_mz) <= mz_tolerance
+                if np.any(mask):
+                    # === 关键检查：是否错误累加 ===
+                    matched_intensities = intensities[mask]
+                    # 正确：取最大值或平均值
+                    value = np.max(matched_intensities)  # 或 np.mean(matched_intensities)
+                    # 错误示例：cube[...] += value (会导致重复累加)
+                    # ===============================
+                    
+                    cube[y - min_y, x - min_x, ref_idx] = value
+        
+        # === 新增：输出统计信息 ===
+        if sample_intensities:
+            sample_array = np.array(sample_intensities)
+            print(f"  采样光谱统计 (前100个):")
+            print(f"    - 最小值: {sample_array.min():.2e}")
+            print(f"    - 最大值: {sample_array.max():.2e}")
+            print(f"    - 平均值: {sample_array.mean():.2e}")
+            print(f"    - 中位数: {np.median(sample_array):.2e}")
+            print(f"    - 99%分位: {np.percentile(sample_array, 99):.2e}")
+        
+        cube_non_zero = cube[cube > 0]
+        if len(cube_non_zero) > 0:
+            print(f"  立方体统计:")
+            print(f"    - 非零值数量: {len(cube_non_zero):,}")
+            print(f"    - 最小值: {cube_non_zero.min():.2e}")
+            print(f"    - 最大值: {cube_non_zero.max():.2e}")
+            print(f"    - 平均值: {cube_non_zero.mean():.2e}")
+            print(f"    - 中位数: {np.median(cube_non_zero):.2e}")
+        # ==========================
+        
+        return cube, height, width
+        
+    except Exception as e:
+        print(f"加载imzML文件时出错: {e}")
+        import traceback
+        traceback.print_exc()
+        return None, None, None
 
 def load_csv_to_cube(folder_path, mz_list):
     """
@@ -300,6 +274,25 @@ def adjust_dimensions_for_superres(lr_cube, hr_cube=None, downsample_factor=2, m
             adjustment_info["auto_chosen_mode"] = chosen_mode
             print(f"自动选择调整模式: {chosen_mode}")
 
+        # 处理'pad'模式 - 将其映射到'pad_hr'
+        elif mode == 'pad':
+            chosen_mode = 'pad_hr'
+            print(f"将'pad'模式映射到'{chosen_mode}'")
+            
+            # 额外检查是否可以执行padding
+            if hr_cube is not None:
+                pad_h_after = ideal_hr_h - hr_h
+                pad_w_after = ideal_hr_w - hr_w
+                
+                if pad_h_after < 0 or pad_w_after < 0:
+                    print(f"警告: HR尺寸({hr_h},{hr_w})已大于理想尺寸({ideal_hr_h},{ideal_hr_w})，不需要填充")
+                    print("尝试采用智能模式选择合适的方法...")
+                    mode = 'both'  # 改为智能模式
+                    # 重新调用函数自身以使用智能模式
+                    return adjust_dimensions_for_superres(lr_cube, hr_cube, downsample_factor, mode='both')
+                
+                print(f"将对HR执行padding: 从({hr_h},{hr_w})到({ideal_hr_h},{ideal_hr_w})")
+
         # 执行选定的调整策略
         if chosen_mode == 'crop_hr':
             print(f"裁剪HR: 从 {(hr_h, hr_w)} 到 {(ideal_hr_h, ideal_hr_w)}")
@@ -342,17 +335,23 @@ def adjust_dimensions_for_superres(lr_cube, hr_cube=None, downsample_factor=2, m
              # 填充HR以匹配理想尺寸
              pad_h_after = ideal_hr_h - hr_h
              pad_w_after = ideal_hr_w - hr_w
+             
              if pad_h_after < 0 or pad_w_after < 0:
-                  print(f"错误: 填充计算错误 ({pad_h_after}, {pad_w_after})")
-                  return lr_cube, hr_cube, {**adjustment_info, "success": False, "message": "填充计算错误"}
+                 print(f"错误: 填充计算错误 ({pad_h_after}, {pad_w_after})")
+                 return lr_cube, hr_cube, {**adjustment_info, "success": False, "message": "填充计算错误"}
 
              print(f"填充HR: 从 {(hr_h, hr_w)} 到 {(ideal_hr_h, ideal_hr_w)} (用零填充)")
              padding = ((0, pad_h_after), (0, pad_w_after), (0, 0))
-             adjusted_hr_cube = np.pad(hr_cube, padding, mode='constant', constant_values=0)
-             adjusted_lr_cube = lr_cube
-             adjustment_info["method_used"] = "pad_hr"
-             adjustment_info["pad_details"] = f"HR padded from {(hr_h, hr_w)} to {(ideal_hr_h, ideal_hr_w)}"
-
+             
+             try:
+                 adjusted_hr_cube = np.pad(hr_cube, padding, mode='constant', constant_values=0)
+                 adjusted_lr_cube = lr_cube
+                 adjustment_info["method_used"] = "pad_hr"
+                 adjustment_info["pad_details"] = f"HR padded from {(hr_h, hr_w)} to {(ideal_hr_h, ideal_hr_w)}"
+             except Exception as e:
+                 print(f"填充HR时发生错误: {e}")
+                 print("尝试使用智能模式...")
+                 return adjust_dimensions_for_superres(lr_cube, hr_cube, downsample_factor, mode='both')
         else: # 包括'fail'或其他未处理模式
             print(f"无法处理尺寸不匹配或不支持的模式: {chosen_mode}")
             return lr_cube, hr_cube, {

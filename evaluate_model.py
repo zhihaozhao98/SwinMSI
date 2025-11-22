@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 from tqdm import tqdm
 from pyimzml.ImzMLParser import ImzMLParser
 from models.unet import UNet
-from data_utils import load_imzml_to_cube, extract_patches_overlapping
+from data_utils import load_imzml_to_cube
 from losses import calculate_psnr, calculate_ssim
 import gc
 import sys
