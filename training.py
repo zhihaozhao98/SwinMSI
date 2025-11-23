@@ -15,7 +15,6 @@ from config import (
     CURRENT_STAGE,
     DIFFUSION_BETA_SCHEDULE,
     USE_BBDM,
-    # === 新增导入 ===
     CHECKPOINT_INTERVAL
 )
 # ====================================
@@ -792,13 +791,17 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
                     with autocast(device_type='cuda'):
                         b = hr_patches.shape[0]
                         t = torch.randint(0, model.diffusion.timesteps, (b,), device=device).long()
-                        loss = model.diffusion.p_losses(
+                        
+                        # === 修复 1: 从字典中提取 'loss' ===
+                        loss_dict = model.diffusion.p_losses(
                             x_start=hr_patches,
                             t=t,
                             lr_cond=lr_patches,
                             loss_type_override=loss_type,
                             current_epoch=epoch, total_epochs=num_epochs
-                        ) / gradient_accumulation_steps
+                        )
+                        loss = loss_dict['loss'] / gradient_accumulation_steps
+                        # ===================================
                     
                     # If scaler is not available, fall back to standard backward to avoid calling methods on None
                     if scaler is not None:
@@ -827,13 +830,17 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
                     # 非AMP版本
                     b = hr_patches.shape[0]
                     t = torch.randint(0, model.diffusion.timesteps, (b,), device=device).long()
-                    loss = model.diffusion.p_losses(
+                    
+                    # === 修复 2: 从字典中提取 'loss' ===
+                    loss_dict = model.diffusion.p_losses(
                         x_start=hr_patches,
                         t=t,
                         lr_cond=lr_patches,
                         loss_type_override=loss_type,
                         current_epoch=epoch, total_epochs=num_epochs
-                    ) / gradient_accumulation_steps
+                    )
+                    loss = loss_dict['loss'] / gradient_accumulation_steps
+                    # ===================================
                     
                     loss.backward()
                     accumulated_batches += 1
@@ -883,19 +890,24 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
                     
                     b = hr_patches.shape[0]
                     t_val = torch.randint(0, model.diffusion.timesteps, (b,), device=device).long()
+                    
+                    # === 修复 3: 从字典中提取 'loss' ===
                     if use_amp and device == 'cuda':
                         with autocast(device_type='cuda'):
-                            loss = model.diffusion.p_losses(
+                            loss_dict = model.diffusion.p_losses(
                                 x_start=hr_patches, t=t_val, lr_cond=lr_patches,
                                 loss_type_override=loss_type,
                                 current_epoch=epoch, total_epochs=num_epochs
                             )
+                            loss = loss_dict['loss']
                     else:
-                        loss = model.diffusion.p_losses(
+                        loss_dict = model.diffusion.p_losses(
                             x_start=hr_patches, t=t_val, lr_cond=lr_patches,
                             loss_type_override=loss_type,
                             current_epoch=epoch, total_epochs=num_epochs
                         )
+                        loss = loss_dict['loss']
+                    # ===================================
                     
                     if not (torch.isnan(loss) or torch.isinf(loss)):
                         running_val_loss += loss.item()
@@ -942,11 +954,15 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
                         
                         b = hr_patches.shape[0]
                         t_test = torch.randint(0, model.diffusion.timesteps, (b,), device=device)
-                        loss = model.diffusion.p_losses(
+                        
+                        # === 修复 4: 从字典中提取 'loss' ===
+                        loss_dict = model.diffusion.p_losses(
                             x_start=hr_patches, t=t_test, lr_cond=lr_patches,
                             loss_type_override=loss_type,
                             current_epoch=epoch, total_epochs=num_epochs
                         )
+                        loss = loss_dict['loss']
+                        # ===================================
                         
                         if not (torch.isnan(loss) or torch.isinf(loss)):
                             test_loss_total += loss.item()
@@ -977,6 +993,30 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
                 use_bbdm_flag = USE_BBDM
                 mean_t = getattr(model.diffusion, 'model_mean_type', 'epsilon')
                 var_t  = getattr(model.diffusion, 'model_var_type', 'fixed_small')
+                
+                # === 新增：获取 Sqrt 参数（与最佳模型保存一致） ===
+                train_dataset_obj = train_dataloader.dataset
+                while hasattr(train_dataset_obj, 'dataset'):
+                    train_dataset_obj = train_dataset_obj.dataset
+                g_max = getattr(train_dataset_obj, 'global_max_intensity', 1.0)
+                g_min = getattr(train_dataset_obj, 'global_min_intensity', 0.0)
+                log_params = getattr(train_dataset_obj, 'global_log_params', {'min_log':0.0,'max_log':1.0,'eps':1e-8})
+                global_sqrt_max = float(np.sqrt(g_max))
+                global_norm_data = {
+                    'linear': {
+                        'min': float(g_min),
+                        'max': float(g_max)
+                    },
+                    'log': {
+                        'min_log': float(log_params.get('min_log', 0.0)),
+                        'max_log': float(log_params.get('max_log', 1.0)),
+                        'eps': float(log_params.get('eps', 1e-8))
+                    },
+                    'sqrt_unified': {
+                        'global_max_intensity': float(g_max),
+                        'global_sqrt_max': float(global_sqrt_max)
+                    }
+                }
                 torch.save({
                     'state_dict': model.state_dict(),
                     'epoch': epoch,
@@ -988,6 +1028,7 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
                     'use_bbdm': use_bbdm_flag,
                     'bbdm_model_mean_type': mean_t,
                     'bbdm_model_var_type': var_t,
+                    'global_norm': global_norm_data,  # 添加 linear + log + sqrt
                     'config': {
                         'use_bbdm': use_bbdm_flag,
                         'bbdm_model_mean_type': mean_t,
@@ -1022,13 +1063,22 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
 
             # === 获取 Sqrt 参数 ===
             g_max = getattr(train_dataset_obj, 'global_max_intensity', 1.0)
+            g_min = getattr(train_dataset_obj, 'global_min_intensity', 0.0)
+            log_params = getattr(train_dataset_obj, 'global_log_params', {'min_log':0.0,'max_log':1.0,'eps':1e-8})
             global_sqrt_max = float(np.sqrt(g_max))
-
-            # 存入字典
             global_norm_data = {
+                'linear': {
+                    'min': float(g_min),
+                    'max': float(g_max)
+                },
+                'log': {
+                    'min_log': float(log_params.get('min_log', 0.0)),
+                    'max_log': float(log_params.get('max_log', 1.0)),
+                    'eps': float(log_params.get('eps', 1e-8))
+                },
                 'sqrt_unified': {
-                    'global_max_intensity': g_max,
-                    'global_sqrt_max': global_sqrt_max
+                    'global_max_intensity': float(g_max),
+                    'global_sqrt_max': float(global_sqrt_max)
                 }
             }
 
@@ -1042,7 +1092,7 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
                 'use_bbdm': use_bbdm_flag,
                 'bbdm_model_mean_type': mean_t,
                 'bbdm_model_var_type': var_t,
-                'global_norm': global_norm_data,
+                'global_norm': global_norm_data,  # 添加完整 global_norm
                 'file_log_params': getattr(train_dataset_obj, 'file_log_params', {}),
                 'config': {
                     'use_bbdm': use_bbdm_flag,
@@ -1058,7 +1108,7 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
             
             torch.save(model_info, best_model_path)
             print(f"✓ 最佳模型已保存到 {best_model_path} (Val Loss: {best_val_loss:.6f})")
-            print(f"  - 保存归一化参数: Sqrt Max={global_sqrt_max:.2f}")
+            print(f"  - 保存归一化参数: linear_max={g_max:.2f}, log_max={log_params.get('max_log',1.0):.2f}, sqrt_max={global_sqrt_max:.2f}")
         else:
             patience_counter += 1
             print(f"验证损失未改善。耐心值: {patience_counter}/{patience}")

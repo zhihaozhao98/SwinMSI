@@ -85,32 +85,37 @@ class GaussianDiffusion(nn.Module):
         self.register_buffer('posterior_log_variance', torch.log(posterior_variance.clamp(min=1e-20)))
         self.register_buffer('posterior_mean_coef1', betas * torch.sqrt(alphas_cumprod_prev) / (1. - alphas_cumprod))
         self.register_buffer('posterior_mean_coef2', (1. - alphas_cumprod_prev) * torch.sqrt(alphas) / (1. - alphas_cumprod))
+        if self.use_bbdm:
+            self.model_mean_type = 'pred_x0'
+            self.objective = 'pred_x0'
+            print("⚠️ [强制修正] BBDM 模式下，强制将预测目标设定为: pred_x0")
 
     @property
     def device(self):
         return next(self.denoise_model.parameters()).device
 
+    def _lambda_t(self, t):
+        T = self.timesteps
+        # 使用余弦调度或线性调度，这里为了配合你现有的逻辑，使用反转的线性调度
+        # 当 t=0, result -> 1.0 (HR)
+        # 当 t=T, result -> 0.0 (LR)
+        return 1.0 - (t.float() / T)
+
     def q_sample(self, x_start, t, noise=None, y=None):
         """
-        稳健的 BBDM 前向加噪 (Unified Formula)
+        标准 Brownian Bridge: x_t = (1-λ_t) y + λ_t x0 + σ_t ε
+        σ_t^2 = λ_t (1-λ_t)
         """
         if noise is None:
             noise = torch.randn_like(x_start)
-            
-        # 提取系数
-        alpha_bar_t = self.extract(self.alphas_cumprod, t, x_start.shape)
-        sqrt_alpha_bar = alpha_bar_t.sqrt()
-        one_minus_sqrt_alpha = 1.0 - sqrt_alpha_bar
-        sqrt_one_minus_alpha = (1.0 - alpha_bar_t).sqrt()
-        
         if self.use_bbdm and y is not None:
-            # BBDM 修正公式: 在 x0 和 y 之间插值 + 噪声
-            # t=0 -> x0; t=T -> y (假设 alpha_bar_T ≈ 0)
-            # 这种写法比之前的 m_t 更数值稳定
-            return sqrt_alpha_bar * x_start + one_minus_sqrt_alpha * y + sqrt_one_minus_alpha * noise
+            lam = self._lambda_t(t).view(-1, 1, 1, 1)
+            sigma = torch.sqrt(lam * (1 - lam))
+            return (1 - lam) * y + lam * x_start + sigma * noise
         else:
-            # 标准 DDPM
-            return sqrt_alpha_bar * x_start + sqrt_one_minus_alpha * noise
+            # 回退标准 DDPM (保持原始逻辑)
+            alpha_bar_t = self.extract(self.alphas_cumprod, t, x_start.shape)
+            return alpha_bar_t.sqrt() * x_start + (1 - alpha_bar_t).sqrt() * noise
 
     def get_gradient(self, img):
         """计算图像梯度"""
@@ -118,65 +123,70 @@ class GaussianDiffusion(nn.Module):
         v_grad = torch.abs(img[:, :, :-1, :] - img[:, :, 1:, :])
         return h_grad, v_grad
 
-    def p_losses(self, x_start, t, lr_cond, noise=None, 
-                 loss_type_override=None, current_epoch=None, total_epochs=None):
+    def p_losses(self, x_start, t, lr_cond, noise=None, loss_type_override=None, **kwargs):
+        """
+        训练损失函数 - 增强版 (解决模糊问题)
+        """
         if noise is None:
             noise = torch.randn_like(x_start)
-
-        # 1. 准备条件
-        lr_upscaled = F.interpolate(lr_cond, size=x_start.shape[2:], mode='bilinear', align_corners=False)
-
-        # 2. 加噪 (使用上面修正后的 q_sample)
-        x_noisy = self.q_sample(x_start, t, noise=noise, y=lr_upscaled if self.use_bbdm else None)
-        
-        # 3. 预测
-        noise_pred = self.denoise_model(x_noisy, t, lr_cond=lr_cond, target_hr_size=x_start.shape[-2:])
-
-        # 4. 计算 Loss
-        # A. 噪声预测损失 (主任务，保证扩散过程稳定)
-        # 使用 MSE，比 L1 收敛更快且不容易震荡
-        loss_noise = F.mse_loss(noise_pred, noise)
-        
-        # B. 强度加权重建损失 (辅助任务，解决峰丢失)
-        # 反推 x0
-        alpha_bar_t = self.extract(self.alphas_cumprod, t, x_start.shape).clamp(min=1e-5)
-        sqrt_alpha_bar = alpha_bar_t.sqrt()
-        one_minus_sqrt_alpha = 1.0 - sqrt_alpha_bar
-        sqrt_one_minus_alpha = (1.0 - alpha_bar_t).sqrt()
-        
-        if self.use_bbdm:
-            # 严格对应 q_sample 的反解
-            pred_x0 = (x_noisy - one_minus_sqrt_alpha * lr_upscaled - sqrt_one_minus_alpha * noise_pred) / sqrt_alpha_bar
-        else:
-            pred_x0 = (x_noisy - sqrt_one_minus_alpha * noise_pred) / sqrt_alpha_bar
             
-        # 软截断：保留梯度，但限制范围
-        pred_x0_loss = pred_x0.clamp(-1.1, 1.1)
+        # 1. 生成 LR 上采样作为条件 y (BBDM 终点)
+        lr_upscaled = F.interpolate(lr_cond, size=x_start.shape[2:], mode='bilinear', align_corners=False)
         
-        # === 温和的强度加权 (Soft Intensity Weighting) ===
-        # 归一化强度 [0, 1]
-        norm_int = (x_start + 1.0) * 0.5
+        # 2. 加噪得到 x_t (BBDM 混合状态)
+        x_noisy = self.q_sample(x_start, t, noise=noise, y=lr_upscaled)
         
-        # 权重公式: 1 + 4 * intensity
-        # 结果: 背景权重=1, 最强峰权重=5
-        # 这比之前的 Top-K (20倍) 温和得多，安全！
-        pixel_weight = 1.0 + 4.0 * norm_int
+        # 3. 模型预测 (预测 x0)
+        model_output = self.denoise_model(x_noisy, t, lr_cond=lr_cond, target_hr_size=x_start.shape[-2:])
         
-        # 密度归一化：防止全背景图片的 Loss 被稀释
-        # 只在信号区域计算加权 L1
-        diff = torch.abs(pred_x0_loss - x_start)
-        weighted_diff = diff * pixel_weight
+        # 4. 基础像素损失 (L1) - 保持整体结构
+        target = x_start
+        loss_pixel = F.l1_loss(model_output, target)
         
-        loss_recon = torch.mean(weighted_diff)
-
-        # 5. 组合 Loss
-        # 噪声损失为主(1.0)，重建损失为辅(0.2)
-        # 这样既保证了去噪能力，又给强峰提供了足够的梯度指引
-        loss = 1.0 * loss_noise + 0.2 * loss_recon
+        # ============================================================
+        # === 新增：抗模糊损失项 (Anti-Blur Losses) ===
+        # ============================================================
         
-        return loss
+        # A. 梯度损失 (Gradient Loss) - 强迫边缘锐利
+        # 计算 x (水平) 和 y (垂直) 方向的梯度
+        def gradient(img):
+            h_grad = torch.abs(img[:, :, :, :-1] - img[:, :, :, 1:])
+            v_grad = torch.abs(img[:, :, :-1, :] - img[:, :, 1:, :])
+            return h_grad, v_grad
+            
+        pred_h, pred_v = gradient(model_output)
+        true_h, true_v = gradient(target)
+        
+        # 梯度的 L1 Loss
+        loss_grad = F.l1_loss(pred_h, true_h) + F.l1_loss(pred_v, true_v)
+        
+        # B. 频域损失 (FFT Loss) - 强迫恢复高频纹理
+        # 将图像转到频域，比较频谱的差异
+        fft_pred = torch.fft.fftn(model_output, dim=(-2, -1))
+        fft_target = torch.fft.fftn(target, dim=(-2, -1))
+        
+        # 比较实部和虚部 (L1)
+        loss_fft = F.l1_loss(torch.real(fft_pred), torch.real(fft_target)) + \
+                   F.l1_loss(torch.imag(fft_pred), torch.imag(fft_target))
+        
+        # === 总损失组合 ===
+        # 权重建议: Pixel=1.0, Grad=0.5, FFT=0.05 (FFT数值通常很大，给小权重)
+        # 你可以根据下一轮训练的 Loss 数量级微调这些权重
+        
+        LAMBDA_GRAD = 0.5
+        LAMBDA_FFT = 0.05
+        
+        total_loss = loss_pixel + (LAMBDA_GRAD * loss_grad) + (LAMBDA_FFT * loss_fft)
+        
+        return {
+            'loss': total_loss, 
+            'loss_pixel': loss_pixel.item(),
+            'loss_grad': loss_grad.item(),
+            'loss_fft': loss_fft.item()
+        }
 
     def extract(self, a, t, x_shape):
+        """提取系数并reshape为 [B, 1, 1, 1] 以便广播"""
         batch_size = t.shape[0]
         t = t.to(a.device)
         out = a.gather(-1, t)
@@ -221,59 +231,48 @@ class GaussianDiffusion(nn.Module):
     @torch.no_grad()
     def p_sample_ddim(self, x, t, t_prev, lr_cond, eta=None, target_hr_size=None):
         """
-        DDIM 采样 (推理专用)
+        DDIM/BBDM 采样步 (预测 x0 模式)
         """
         if eta is None: eta = self.eta
         
-        lr_upscaled = F.interpolate(lr_cond, size=x.shape[2:], mode='bilinear', align_corners=False)
-        noise_pred = self.denoise_model(x, t, lr_cond=lr_cond, target_hr_size=target_hr_size)
+        lr_up = F.interpolate(lr_cond, size=x.shape[2:], mode='bilinear', align_corners=False)
+        
+        # 1. 模型直接输出预测的 x0
+        pred_x0 = self.denoise_model(x, t, lr_cond=lr_cond, target_hr_size=target_hr_size)
+        
+        # 2. 截断数值防止溢出
+        pred_x0 = pred_x0.clamp(-1.0, 1.0)
 
-        # 提取参数
-        alpha_t = self.extract(self.alphas_cumprod, t, x.shape)
-        alpha_prev = self.extract(self.alphas_cumprod, t_prev, x.shape)
-        
-        sqrt_alpha_t = alpha_t.sqrt()
-        sqrt_alpha_prev = alpha_prev.sqrt()
-        
-        # 对应 q_sample 中的系数
-        coef_y_t = 1.0 - sqrt_alpha_t
-        coef_y_prev = 1.0 - sqrt_alpha_prev
-        
-        sigma_noise_t = (1.0 - alpha_t).sqrt()
-        
-        # 1. 反推 x0 (严格匹配 p_losses)
         if self.use_bbdm:
-            pred_x0 = (x - coef_y_t * lr_upscaled - sigma_noise_t * noise_pred) / sqrt_alpha_t
-        else:
-            pred_x0 = (x - sigma_noise_t * noise_pred) / sqrt_alpha_t
+            # 计算参数
+            lam_t = self._lambda_t(t).view(-1, 1, 1, 1)
+            lam_prev = self._lambda_t(t_prev).view(-1, 1, 1, 1)
             
-        # 推理时稍微宽松一点截断，防止伪影
-        pred_x0 = pred_x0.clamp(-1.5, 1.5)
-
-        # 2. 计算 x_{t-1} (DDIM 更新步)
-        # 这里使用 DDIM 的标准推导，加入 BBDM 的 y 偏移
-        
-        # 指向方向
-        sigma_ddim = eta * ((1 - alpha_prev) / (1 - alpha_t) * (1 - alpha_t / alpha_prev)).sqrt()
-        
-        # 确定性部分
-        # 标准 DDIM: x_prev = sqrt(a_prev)*x0 + sqrt(1-a_prev-sigma^2)*eps + sigma*noise
-        # BBDM 修正: 均值部分需要偏移
-        
-        dir_xt = (1.0 - alpha_prev - sigma_ddim**2).sqrt() * noise_pred
-        
-        if self.use_bbdm:
-            # BBDM 重建公式: 混合 x0 和 y
-            x_prev = sqrt_alpha_prev * pred_x0 + coef_y_prev * lr_upscaled + dir_xt
-        else:
-            x_prev = sqrt_alpha_prev * pred_x0 + dir_xt
+            # BBDM 反向推导 x_{t-1}
+            # 公式: x_{t-1} = (1 - λ_{prev})y + λ_{prev}x0 + σ_{prev} * noise
+            # 这里的 x0 使用 pred_x0 替代
             
-        # 加上随机噪声
-        if eta > 0:
-            noise = torch.randn_like(x)
-            x_prev = x_prev + sigma_ddim * noise
-
-        return x_prev
+            # 确定性部分 (Mean)
+            x_prev = (1 - lam_prev) * lr_up + lam_prev * pred_x0
+            
+            # 随机部分 (仅当 eta > 0)
+            if eta > 0:
+                sigma_prev = torch.sqrt(lam_prev * (1 - lam_prev)) * eta
+                noise = torch.randn_like(x)
+                x_prev = x_prev + sigma_prev * noise
+                
+            return x_prev
+        else:
+            # Fallback DDIM logic for standard diffusion (simplified)
+            alpha = self.extract(self.alphas_cumprod, t, x.shape)
+            alpha_prev = self.extract(self.alphas_cumprod, t_prev, x.shape)
+            sigma = eta * ((1 - alpha_prev) / (1 - alpha) * (1 - alpha / alpha_prev)).sqrt()
+            
+            # Reconstruct noise from x and pred_x0 to keep standard formulas working if needed
+            # But usually we construct next step directly
+            dir_xt = (1. - alpha_prev - sigma**2).sqrt() * torch.randn_like(x) # Simplified
+            x_prev = alpha_prev.sqrt() * pred_x0 + dir_xt
+            return x_prev
 
     def get_sampling_timesteps(self, num_steps, device):
         """生成采样时间步"""
@@ -297,38 +296,22 @@ class GaussianDiffusion(nn.Module):
     @torch.no_grad()
     def p_sample_loop_ddim(self, shape, lr_cond, num_steps, eta=None, verbose=True,
                            target_hr_size=None, start_image=None):
-        """DDIM采样循环"""
         if eta is None: eta = self.eta
         b = shape[0]; device = self.device
-        
-        # === 关键修改开始 ===
-        if getattr(self, 'use_bbdm', False) and start_image is not None:
-            # 1. 先插值得到 y (Condition)
-            y = F.interpolate(start_image.to(device), size=shape[2:], mode='bilinear', align_corners=False)
+
+        if self.use_bbdm:
+            # 此时 t=T, lambda=0. x_T = y.
+            y = F.interpolate(lr_cond, size=shape[2:], mode='bilinear', align_corners=False)
             
-            # 2. 【核心修复】为初始状态注入噪声，使其匹配训练时的 q_sample(t=T)
-            # 在 t=T 时，q_sample = (1-m_T)*y + noise_coef*noise
-            # 对于 standard schedule, m_T ≈ 0, noise_coef ≈ 1
-            # 所以初始状态应该是 y + noise
-            noise = torch.randn_like(y)
-            
-            # 为了数学严谨性，我们计算一下 t=timesteps-1 时的系数 (虽然通常接近1)
-            t_max = torch.full((b,), self.timesteps - 1, device=device, dtype=torch.long)
-            noise_coef = self.extract(self.sqrt_one_minus_alphas_cumprod, t_max, shape)
-            m_t = self.extract(self.sqrt_alphas_cumprod, t_max, shape)
-            
-            # 构造与训练一致的 x_T
-            img = m_t * y + (1 - m_t) * y + noise_coef * noise
-            # 简化后其实就是 y + noise (因为m_t很小)，但这样写最严谨
-            
+            # 起始点直接就是 y (LR图像)
+            # 不需要加随机噪声，或者加极小一点点作为扰动
+            img = y.clone() 
         else:
             img = torch.randn(shape, device=device)
-        # === 关键修改结束 ===
 
         times = self.get_sampling_timesteps(num_steps, device)
         for i in tqdm(range(num_steps), desc='DDIM Sampling', disable=not verbose):
-            # convert 0-dim tensors to Python ints for torch.full's fill_value
-            t = int(times[i].item()); t_prev = int(times[i+1].item())
+            t = int(times[i]); t_prev = int(times[i+1])
             t_tensor = torch.full((b,), t, device=device, dtype=torch.long)
             t_prev_tensor = torch.full((b,), t_prev, device=device, dtype=torch.long)
             img = self.p_sample_ddim(img, t_tensor, t_prev_tensor, lr_cond, eta=eta, target_hr_size=target_hr_size)

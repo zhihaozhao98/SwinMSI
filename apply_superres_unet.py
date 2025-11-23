@@ -236,6 +236,7 @@ def load_model(model_path, device):
             if isinstance(model_info, dict) and 'state_dict' in model_info:
                 state_dict = model_info['state_dict']
                 config = dict(model_info.get('config', {}))
+                global_norm_from_ckpt = model_info.get('global_norm', None)  # 新增读取
                 
                 # === 关键修复: 完整的参数读取逻辑 ===
                 file_log_params = None
@@ -279,6 +280,7 @@ def load_model(model_path, device):
             else:
                 state_dict = model_info if isinstance(model_info, dict) else model_info
                 config = {}
+                global_norm_from_ckpt = None
                 file_log_params = {}
 
             # 读取其他配置参数
@@ -335,6 +337,13 @@ def load_model(model_path, device):
             use_bbdm = config.get('use_bbdm', False)
             bbdm_model_mean_type = config.get('bbdm_model_mean_type', 'epsilon')
             bbdm_model_var_type = config.get('bbdm_model_var_type', 'fixed_small')
+            
+            # === 🛠️ 手动修正 Config ===
+            if use_bbdm:
+                print("🛠️ [推理修复] 检测到 BBDM 模型，正在强制修正预测目标为 pred_x0...")
+                bbdm_model_mean_type = 'pred_x0'  # 强制改掉变量
+                config['bbdm_model_mean_type'] = 'pred_x0'  # 更新配置字典
+                config['loss_type'] = 'l1'  # 确保不是 mse (虽然推理不用 loss)
             
             sd_keys = list(state_dict.keys()) if isinstance(state_dict, dict) else []
             if not use_bbdm:
@@ -469,14 +478,19 @@ def load_model(model_path, device):
 
             model = _finalize_and_report(model)
 
-            return model, norm_strategy, global_scale_factor, sr_factor, downsample_method, file_log_params
+            # === 再次确认 ===
+            if hasattr(model, 'diffusion'):
+                model.diffusion.model_mean_type = 'pred_x0'
+                model.diffusion.objective = 'pred_x0'
+
+            # === 返回增加 global_norm ===
+            return model, norm_strategy, global_scale_factor, sr_factor, downsample_method, file_log_params, global_norm_from_ckpt
             
         except Exception as e:
             print(f"加载模型时出错: {str(e)}")
             import traceback
             traceback.print_exc()
-            return None, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, DOWNSAMPLE_FACTOR, 'skip', {}
-
+            return None, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, DOWNSAMPLE_FACTOR, 'skip', {}, None
 # 新增：验证Dropout在推理阶段是否被禁用（eval模式下应禁用）
 def verify_dropout_status(model):
 
@@ -790,15 +804,19 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
             input_tensor = torch.from_numpy(channel_image.astype(np.float32)).unsqueeze(0).unsqueeze(0)
             # === Sqrt 前向归一化 ===
             if norm_strategy == 'sqrt_unified_diffusion_norm':
+                local_sqrt_max = float(np.sqrt(np.max(channel_image) + 1e-8))
+                used_sqrt_max = train_sqrt_max
+                if local_sqrt_max < 0.7 * train_sqrt_max:
+                    used_sqrt_max = max(local_sqrt_max, 0.4 * train_sqrt_max)
                 sqrts = torch.sqrt(input_tensor)
-                v = sqrts / (train_sqrt_max + 1e-8)
-                input_tensor = torch.clamp(v * 2.0 - 1.0, -1.0, 1.0).float()
-                denorm_params = ('sqrt_unified', train_sqrt_max)
+                v = sqrts / (used_sqrt_max + 1e-8)
+                input_tensor = torch.clamp(v * 2 - 1, -1, 1).float()
+                denorm_params = ('sqrt_unified', used_sqrt_max)
             # === Sqrt 前向归一化 ===
             elif norm_strategy == 'log_unified_diffusion_norm':
                 logs = torch.log(input_tensor + 1.0 + train_eps)
                 v = logs / (train_log_max + 1e-8)
-                input_tensor = torch.clamp(v * 2.0 - 1.0, -1.0, 1.0).float()
+                input_tensor = torch.clamp(v * 2 - 1, -1, 1).float()
                 denorm_params = ('log_unified', train_log_max, train_eps)
             elif norm_strategy == 'image_shared_minmax' and file_level_norm_params is not None:
                 mn, mx = file_level_norm_params
@@ -865,9 +883,34 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                         out01 = (out_norm + 1.0) * 0.5
                         out_sqrt = out01 * s_max
                         out_int = out_sqrt ** 2
-                        # === Sqrt 专用噪声门控 ===
                         threshold = (s_max ** 2) * 0.0001
                         out_int[out_int < threshold] = 0.0
+                        # === 强度校准 (Intensity Calibration) ===
+                        # 这是一个非常有效的后处理技巧
+                        # 我们知道 LR 的总能量，HR 的总能量应该约为 LR * Upscale^2
+                        # 使用 batch_inputs 中对应的归一化输入代替可能未绑定的局部变量 input_tensor
+                        # if batch_inputs[ci] is not None:
+                        #     input_tensor_norm = batch_inputs[ci]
+                        #     try:
+                        #         # input_tensor_norm 的形状通常为 (1,1,H,W)
+                        #         # 反归一化回 LR 强度（sqrt 域）
+                        #         lr_int = ((input_tensor_norm + 1.0) * 0.5 * s_max) ** 2
+                        #         expected_sum = lr_int.sum() * (downsample_factor ** 2)
+                        #         current_sum = out_int.sum() + 1e-6
+                                
+                        #         # 如果能量偏差过大 (>1.5倍)，则强制缩放回来
+                        #         ratio = current_sum / expected_sum
+                                
+                        #         if ratio > 1.5:
+                        #             # print(f"检测到强度溢出 (Ratio={ratio:.2f})，执行校准...")
+                        #             out_int = out_int / ratio
+                        #         elif ratio < 0.6:
+                        #             # === 新增：处理强度过低 ===
+                        #             # print(f"检测到强度偏低 (Ratio={ratio:.2f})，提升能量...")
+                        #             out_int = out_int / max(ratio, 1e-6)
+                        #     except Exception:
+                        #         # 若任何异常发生，跳过强度校准以保证稳健性
+                        #         pass
                     # === 新增 log_unified_diffusion_norm 反归一化及噪声门控 ===
                     elif tag == 'log_unified':
                         _, l_max, eps = denorm_params
@@ -1396,33 +1439,10 @@ def main():
 
         # 只加载模型一次，避免重复输出
         print(f"\n正在加载模型: {args.model}")
-        model, norm_strategy, global_scale_factor, sr_factor, downsample_method, file_log_params_trained = load_model(args.model, device)
-        
-        # === 关键修复：强制启用BBDM模式（推理时） ===
-        # 目的是确保推理过程中使用与训练相同的BBDM信号路径（如果模型包含扩散模块）
-        try:
-            if hasattr(model, 'diffusion'):
-                diff = getattr(model, 'diffusion')
-                if hasattr(diff, 'use_bbdm'):
-                    if not getattr(diff, 'use_bbdm'):
-                        print("强制启用 BBDM 模式 (diffusion.use_bbdm = True)")
-                        diff.use_bbdm = True
-                    else:
-                        print("BBDM 模式已启用 (diffusion.use_bbdm = True)")
-                elif hasattr(model, 'use_bbdm'):
-                    if not getattr(model, 'use_bbdm'):
-                        print("强制启用 BBDM 模式 (model.use_bbdm = True)")
-                        model.use_bbdm = True
-                    else:
-                        print("BBDM 模式已启用 (model.use_bbdm = True)")
-                else:
-                    print("警告：无法在模型上找到 'use_bbdm' 标志，无法强制启用BBDM。")
-            else:
-                # 可能不是扩散模型，无需启用
-                print("模型不包含扩散模块 (no model.diffusion)，跳过BBDM强制启用。")
-        except Exception as e:
-            print(f"设置BBDM标志时发生异常: {e}")
-        # ==========================
+        model, norm_strategy, global_scale_factor, sr_factor, downsample_method, file_log_params_trained, global_norm_ckpt = load_model(args.model, device)
+        # 移除强制启用 BBDM
+        if hasattr(model, 'diffusion'):
+            print(f"BBDM 标志: {model.diffusion.use_bbdm}")
         
         # 优化：只在开始时验证一次Dropout状态
         verify_dropout_status(model)
@@ -1435,8 +1455,6 @@ def main():
                 print(f"设置 use_log_domain 失败: {e}")
         # 使用模型返回的sr_factor覆盖命令行参数
         downsample_factor = sr_factor
-
-
 
         # 打印配置信息，确保只输出一次
         PATCH_SIZE_HR = PATCH_SIZE_LR * downsample_factor
@@ -1581,7 +1599,7 @@ def main():
             
             del parserIMZ, all_mzs, all_mzs_array
             gc.collect()
-            print(f"从输入文件中提取了 {len(reference_mzs)} 个唯一 m/z 值")
+            print(f"从输入文件提取了 {len(reference_mzs)} 个唯一 m/z 值")
             
             # 保存提取的m/z值，方便下次使用
             mz_save_path = args.input.replace(".imzML", "_extracted_mzs.npy")
@@ -1660,7 +1678,7 @@ def main():
             sampling_steps=args.sampling_steps,
             eta=args.eta,
             allow_norm_fallback=args.allow_norm_fallback,
-            global_norm=global_norm  # 新增
+            global_norm=global_norm  # 可能来自权重
         )
 
         # === 新增：HR数据分析 ===

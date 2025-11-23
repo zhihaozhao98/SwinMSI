@@ -1033,7 +1033,7 @@ def main():
     
     # 保存训练参数（传入所需对象）
     save_training_parameters(full_dataset=full_dataset, model=model,
-                           train_losses=train_losses, val_losses=val_losses, 
+                           train_losses=train_losses, val_losses=val_losses,
                            test_losses=test_losses)
     print("--- 脚本执行完毕 ---")
 
