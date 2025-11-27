@@ -132,16 +132,6 @@ class PureUNet(nn.Module):
         self.down4 = DownBlock(ch * mults[3], bottleneck_ch, dropout_rate)
         self.attn4 = AttentionBlock(bottleneck_ch)
         
-        # --- Bottleneck Processing ---
-        # ConditionedUNet 没有显式调用 bottleneck 层，而是直接用 down4 的输出。
-        # 为了保证网络深度，我们将 bottleneck block 的计算逻辑也放在 down4 之后，
-        # 或者，我们可以认为 down4 + attn4 已经是瓶颈层的一部分。
-        # 但为了更强的表达能力，我们保留 bottleneck 模块，并在 forward 中自行管理(如果需要)。
-        # 然而，ConditionedUNet 类的 forward 是写死的。
-        # 所以最好的办法是：把 bottleneck 的残差块整合进 down4 流程，或者在 PureUNet 内部处理。
-        # 这里为了兼容，我们只定义层，具体看 ConditionedUNet 怎么调。
-        # 既然 ConditionedUNet 只调 down4，那我们必须保证 down4 的输出就是最终的 latent code (1024)。
-        
         # 接口兼容：ConditionedUNet 会调用这个属性
         self.bottleneck_dropout = nn.Dropout(dropout_rate)
         
@@ -190,10 +180,10 @@ class PureUNet(nn.Module):
         x = self.up1(x5, x4)
         x = self.up_attn1(x)
         
-        x = self.up2(x, x4) # 注意这里可能有误，标准应为 x3，但 ConditionedUNet 逻辑为准
+        x = self.up2(x, x3)
         x = self.up_attn2(x)
         
-        x = self.up3(x, x2) # 同上
+        x = self.up3(x, x2)
         x = self.up_attn3(x)
         
         x = self.up4(x, x1)

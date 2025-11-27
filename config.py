@@ -74,7 +74,7 @@ CONV_BIAS_NO_NORM = False
 BATCH_SIZE = 1
 LEARNING_RATE = 5e-5
 NUM_EPOCHS = 500
-PATIENCE = 100
+PATIENCE = 30
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 LOSS_TYPE = 'l1'
 LOSS_DEBUG_INTERVAL = 0
@@ -95,11 +95,8 @@ BBDM_MODEL_MEAN_TYPE = 'epsilon'
 BBDM_MODEL_VAR_TYPE = 'fixed_small'
 
 # ===== 损失函数相关 =====
-LAMBDA_X0 = 1
-LAMBDA_BG = 0
-LAMBDA_TV = 0
-WARMUP_BG_TV_EPOCH_RATIO = 0.20
-LAMBDA_NOISE = 1.0
+LAMBDA_GRAD = 0.1
+LAMBDA_FFT = 0.05
 
 # ===== 梯度累积与训练优化 =====
 GRADIENT_ACCUMULATION_STEPS = 16

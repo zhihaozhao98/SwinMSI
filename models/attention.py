@@ -94,7 +94,9 @@ class FeedForward(nn.Module):
     def __init__(self, dim, dim_out=None, mult=4, glu=False, dropout=0.):
         super().__init__()
         inner_dim = int(dim * mult)
-        dim_out = default(dim_out, dim)
+        if dim_out is None:
+            dim_out = dim
+        dim_out = int(dim_out)
         project_in = nn.Sequential(
             nn.Linear(dim, inner_dim),
             nn.GELU()
@@ -199,7 +201,10 @@ class CrossAttention(nn.Module):
     def __init__(self, query_dim, context_dim=None, heads=8, dim_head=64, dropout=0.):
         super().__init__()
         inner_dim = dim_head * heads
-        context_dim = default(context_dim, query_dim)
+        tmp_context_dim = default(context_dim, query_dim)
+        if tmp_context_dim is None:
+            tmp_context_dim = query_dim
+        context_dim = int(tmp_context_dim)
 
         self.scale = dim_head ** -0.5
         self.heads = heads
@@ -227,6 +232,11 @@ class CrossAttention(nn.Module):
 
         if exists(mask):
             mask = rearrange(mask, 'b ... -> b (...)')
+            # make sure mask is a boolean tensor before applying bitwise not
+            if not isinstance(mask, torch.Tensor):
+                mask = torch.tensor(mask, dtype=torch.bool, device=sim.device)
+            else:
+                mask = mask.to(torch.bool)
             max_neg_value = -torch.finfo(sim.dtype).max
             mask = repeat(mask, 'b j -> (b h) () j', h=h)
             sim.masked_fill_(~mask, max_neg_value)

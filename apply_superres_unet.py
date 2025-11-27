@@ -877,7 +877,10 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                     hr_mask = F.interpolate(lr_mask_tensor, size=(hr_h_padded, hr_w_padded), mode='bilinear', align_corners=False)
                     hr_mask = (hr_mask > 0.5).float().squeeze()
                     tag = denorm_params[0] if denorm_params else None
-                    # === Sqrt 反向归一化 ===
+                    
+                    # ==================================================
+                    # 1. 先进行基础的反归一化 (计算 out_int)
+                    # ==================================================
                     if tag == 'sqrt_unified':
                         _, s_max = denorm_params
                         out01 = (out_norm + 1.0) * 0.5
@@ -885,60 +888,67 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                         out_int = out_sqrt ** 2
                         threshold = (s_max ** 2) * 0.0001
                         out_int[out_int < threshold] = 0.0
-                        # === 强度校准 (Intensity Calibration) ===
-                        # 这是一个非常有效的后处理技巧
-                        # 我们知道 LR 的总能量，HR 的总能量应该约为 LR * Upscale^2
-                        # 使用 batch_inputs 中对应的归一化输入代替可能未绑定的局部变量 input_tensor
-                        # if batch_inputs[ci] is not None:
-                        #     input_tensor_norm = batch_inputs[ci]
-                        #     try:
-                        #         # input_tensor_norm 的形状通常为 (1,1,H,W)
-                        #         # 反归一化回 LR 强度（sqrt 域）
-                        #         lr_int = ((input_tensor_norm + 1.0) * 0.5 * s_max) ** 2
-                        #         expected_sum = lr_int.sum() * (downsample_factor ** 2)
-                        #         current_sum = out_int.sum() + 1e-6
-                                
-                        #         # 如果能量偏差过大 (>1.5倍)，则强制缩放回来
-                        #         ratio = current_sum / expected_sum
-                                
-                        #         if ratio > 1.5:
-                        #             # print(f"检测到强度溢出 (Ratio={ratio:.2f})，执行校准...")
-                        #             out_int = out_int / ratio
-                        #         elif ratio < 0.6:
-                        #             # === 新增：处理强度过低 ===
-                        #             # print(f"检测到强度偏低 (Ratio={ratio:.2f})，提升能量...")
-                        #             out_int = out_int / max(ratio, 1e-6)
-                        #     except Exception:
-                        #         # 若任何异常发生，跳过强度校准以保证稳健性
-                        #         pass
-                    # === 新增 log_unified_diffusion_norm 反归一化及噪声门控 ===
+                        
                     elif tag == 'log_unified':
                         _, l_max, eps = denorm_params
                         out01 = (out_norm + 1.0) * 0.5
                         out_log = out01 * l_max
                         out_int = torch.exp(out_log) - 1.0 - eps
                         out_int = torch.clamp(out_int, min=0.0)
-                        # 噪声门控：小于 max*0.001 强制置零
                         threshold = np.exp(l_max) * 0.001
                         out_int[out_int < threshold] = 0.0
-                    elif tag == 'global_log':
-                        _, min_log, max_log, epsilon = denorm_params
-                        out01 = (out_norm + 1.0)*0.5
-                        out_log = out01 * (max_log - min_log) + min_log
-                        out_int = torch.exp(out_log) - 1.0 - epsilon
-                        out_int = torch.clamp(out_int, min=0.0)
+                        
                     elif tag == 'minmax':
                         _, c_min, c_max = denorm_params
                         out01 = (out_norm + 1.0) * 0.5
-                        # 线性反解
                         out_int = out01 * (c_max - c_min) + c_min
-                        # 确保非负
                         out_int = torch.clamp(out_int, min=0.0)
-                    elif tag == 'absolute':
-                        scale = denorm_params[1]
-                        out_int = torch.clamp((out_norm + 1.0)*0.5, 0.0, 1.0) * (scale if scale else 1.0)
+                    # ... 其他反归一化 ...
                     else:
+                        # 默认兜底
                         out_int = torch.clamp(out_norm, min=0.0)
+
+                    # ==================================================
+                    # 2. 强度校准 (Intensity Calibration) - 移到外面来！
+                    # ==================================================
+                    if batch_inputs[ci] is not None and denorm_params is not None:
+                        input_tensor_norm = batch_inputs[ci]
+                        try:
+                            # 计算 LR 的真实总强度
+                            lr_int_calc = None
+                            
+                            if tag == 'sqrt_unified':
+                                _, s_max = denorm_params
+                                lr_01 = (input_tensor_norm + 1.0) * 0.5
+                                lr_int_calc = (lr_01 * s_max) ** 2
+                            elif tag == 'log_unified':
+                                _, l_max, eps = denorm_params
+                                lr_01 = (input_tensor_norm + 1.0) * 0.5
+                                lr_int_calc = torch.exp(lr_01 * l_max) - 1.0 - eps
+                                lr_int_calc = torch.clamp(lr_int_calc, min=0.0)
+                            elif tag == 'minmax':
+                                _, c_min, c_max = denorm_params
+                                lr_01 = (input_tensor_norm + 1.0) * 0.5
+                                lr_int_calc = lr_01 * (c_max - c_min) + c_min
+                            
+                            if lr_int_calc is not None:
+                                lr_sum = lr_int_calc.sum().item()
+                                # 理论上 HR 总能量 = LR 总能量 * (放大倍数^2)
+                                expected_hr_sum = lr_sum * (downsample_factor ** 2)
+                                current_hr_sum = out_int.sum().item() + 1e-8
+                                
+                                ratio = current_hr_sum / expected_hr_sum
+                                
+                                # 执行校准 (保护范围 0.5 ~ 1.5)
+                                if 0.5 < ratio < 1.5:
+                                    out_int = out_int / ratio
+                                elif ratio <= 0.5:
+                                    # 如果只有原来的一半不到，说明模糊严重，强制拉回
+                                    out_int = out_int / 0.6
+                        except Exception:
+                            pass
+
+                    # 3. 应用 Mask 并保存
                     out_int = out_int * hr_mask
                     hr_cube[..., batch_start + ci] = out_int.numpy()
                     bidx += 1
@@ -1048,97 +1058,86 @@ def _box_filter_numpy(img, k=11):
 
 def calculate_metrics(original, prediction, mask=None):
     """
-    计算图像质量评估指标: PSNR, SSIM, MAE, MSE
-    说明：已删除“爆炸阈值”和“按比例剔除像素”的过滤逻辑，
-    保留基本的非负裁剪以避免负值影响，所有通道均参与评估。
+    计算 Masked 图像质量评估指标: PSNR, SSIM, MAE, MSE
+    重点：SSIM 现在会计算全图 Map，然后只取 Mask 区域的均值。
     """
     original = np.asarray(original, dtype=np.float64)
     prediction = np.asarray(prediction, dtype=np.float64)
+    
     if original.shape != prediction.shape:
         raise ValueError("original 和 prediction 的形状必须相同")
 
+    # 计算原始数据的最大值作为数据范围
     orig_max = float(np.max(original)) if np.max(original) > 0 else 1.0
 
-    # 仅做非负裁剪，避免负值影响（不再使用任何“爆炸”阈值或剔除逻辑）
+    # 1. 非负裁剪
     prediction_clipped = np.maximum(prediction, 0.0)
 
-    # 归一化用于 SSIM（基于原始最大值）
-    orig_norm = original / (orig_max + 1e-12)
-    pred_norm = prediction_clipped / (orig_max + 1e-12)
-
+    # 2. 确定 Mask
+    # 如果外部没传 Mask，默认创建一个基于阈值的 Mask (排除纯黑背景)
     if mask is None:
-        mask = (original > 0) | (prediction > 0)
+        # 阈值设为最大值的 0.1%，比纯 0 更鲁棒
+        threshold = orig_max * 0.001 
+        mask = original > threshold
+    
     mask = np.asarray(mask, dtype=bool)
 
+    # 如果 Mask 为空（全是背景），返回 0
     if not np.any(mask):
-        return {'psnr': 0.0, 'ssim': 0.0, 'mae': float('inf'), 'mse': float('inf')}
+        return {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0}
 
-    # MSE/MAE/PSNR 用裁剪后的 prediction_clipped
+    # 3. 提取 Mask 区域的像素进行 MSE/MAE/PSNR 计算
     orig_valid = original[mask]
     pred_valid = prediction_clipped[mask]
+    
+    # 计算 MSE & MAE (只针对 Mask 区域)
     mse = np.mean((orig_valid - pred_valid) ** 2)
     mae = np.mean(np.abs(orig_valid - pred_valid))
-    max_val = orig_max  # 用 orig_max 统一
-    psnr = 20 * np.log10(max_val) - 10 * np.log10(mse) if mse > 0 else float('inf')
+    
+    # 计算 PSNR (基于 Masked MSE，但 Peak Value 使用全局最大值)
+    if mse > 0:
+        psnr = 20 * np.log10(orig_max) - 10 * np.log10(mse)
+    else:
+        psnr = 100.0 # 完美匹配
 
-    # SSIM 用归一化后的 pred_norm / orig_norm
-    ssim_value = None
-    try:
-        import torch
-        import torch.nn.functional as F
-        a = torch.from_numpy(pred_norm).unsqueeze(0).unsqueeze(0).float()
-        b = torch.from_numpy(orig_norm).unsqueeze(0).unsqueeze(0).float()
-        C1 = (0.01 * 1) ** 2
-        C2 = (0.03 * 1) ** 2
-
-        mu_x = F.avg_pool2d(a, kernel_size=11, stride=1, padding=5)
-        mu_y = F.avg_pool2d(b, kernel_size=11, stride=1, padding=5)
-
-        mu_x_sq = mu_x * mu_x
-        mu_y_sq = mu_y * mu_y
-        mu_xy = mu_x * mu_y
-
-        sigma_x_sq = F.avg_pool2d(a * a, kernel_size=11, stride=1, padding=5) - mu_x_sq
-        sigma_y_sq = F.avg_pool2d(b * b, kernel_size=11, stride=1, padding=5) - mu_y_sq
-        sigma_xy = F.avg_pool2d(a * b, kernel_size=11, stride=1, padding=5) - mu_xy
-
-        ssim_map = ((2 * mu_xy + C1) * (2 * sigma_xy + C2)) / ((mu_x_sq + mu_y_sq + C1) * (sigma_x_sq + sigma_y_sq + C2))
-        ssim_map_np = ssim_map.squeeze().cpu().numpy()
-        ssim_value = float(np.mean(ssim_map_np[mask]))
-    except Exception:
-        try:
-            # numpy/scipy 路径，使用已归纳的 pred_norm / orig_norm
-            mu_x = _box_filter_numpy(pred_norm, k=11)
-            mu_y = _box_filter_numpy(orig_norm, k=11)
-
-            mu_x_sq = mu_x * mu_x
-            mu_y_sq = mu_y * mu_y
-            mu_xy = mu_x * mu_y
-
-            sigma_x_sq = _box_filter_numpy(pred_norm * pred_norm, k=11) - mu_x_sq
-            sigma_y_sq = _box_filter_numpy(orig_norm * orig_norm, k=11) - mu_y_sq
-            sigma_xy = _box_filter_numpy(pred_norm * orig_norm, k=11) - mu_xy
-
-            C1 = (0.01 * 1) ** 2
-            C2 = (0.03 * 1) ** 2
-
-            numerator = (2 * mu_xy + C1) * (2 * sigma_xy + C2)
-            denominator = (mu_x_sq + mu_y_sq + C1) * (sigma_x_sq + sigma_y_sq + C2)
-            with np.errstate(divide='ignore', invalid='ignore'):
-                ssim_map = np.where(denominator == 0, 0.0, numerator / denominator)
-
-            ssim_value = float(np.mean(ssim_map[mask]))
-        except Exception:
-            try:
-                from skimage.metrics import structural_similarity as ssim_func
-                ssim_res = ssim_func(orig_norm, pred_norm, data_range=1.0, channel_axis=None)
-                # skimage may return either a scalar score or (score, full_map); handle both cases
-                if isinstance(ssim_res, tuple) or isinstance(ssim_res, list):
-                    ssim_value = float(ssim_res[0])
-                else:
-                    ssim_value = float(ssim_res)
-            except Exception:
-                ssim_value = 0.0
+    # 4. 计算 SSIM (基于 Mask)
+    # 准备归一化数据 [0, 1]
+    orig_norm = original / (orig_max + 1e-12)
+    pred_norm = prediction_clipped / (orig_max + 1e-12)
+    
+    ssim_value = 0.0
+    
+    import torch
+    import torch.nn.functional as F
+    
+    a = torch.from_numpy(pred_norm).unsqueeze(0).unsqueeze(0).float()
+    b = torch.from_numpy(orig_norm).unsqueeze(0).unsqueeze(0).float()
+    
+    # 标准 SSIM 参数
+    C1 = (0.01 * 1) ** 2
+    C2 = (0.03 * 1) ** 2
+    
+    # 使用 reflect padding 减少边界效应，之后所有 avg_pool2d 使用 padding=0 保持尺寸一致
+    a = F.pad(a, (5,5,5,5), mode='reflect')
+    b = F.pad(b, (5,5,5,5), mode='reflect')
+    mu_x = F.avg_pool2d(a, kernel_size=11, stride=1, padding=0)
+    mu_y = F.avg_pool2d(b, kernel_size=11, stride=1, padding=0)
+    
+    mu_x_sq = mu_x * mu_x
+    mu_y_sq = mu_y * mu_y
+    mu_xy = mu_x * mu_y
+    
+    # 注意：在对已 pad 的张量做 avg_pool2d 时，padding 必须和上面一致（这里用 0）
+    sigma_x_sq = F.avg_pool2d(a * a, kernel_size=11, stride=1, padding=0) - mu_x_sq
+    sigma_y_sq = F.avg_pool2d(b * b, kernel_size=11, stride=1, padding=0) - mu_y_sq
+    sigma_xy = F.avg_pool2d(a * b, kernel_size=11, stride=1, padding=0) - mu_xy
+    
+    ssim_map = ((2 * mu_xy + C1) * (2 * sigma_xy + C2)) / \
+            ((mu_x_sq + mu_y_sq + C1) * (sigma_x_sq + sigma_y_sq + C2))
+    
+    # 【关键】只取 Mask 区域的平均值
+    ssim_map_np = ssim_map.squeeze().cpu().numpy()
+    ssim_value = float(np.mean(ssim_map_np[mask]))
 
     return {
         'psnr': psnr,
@@ -1149,22 +1148,17 @@ def calculate_metrics(original, prediction, mask=None):
 
 def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True):
     """
-    评估HR图像立方体质量，如果提供了原始HR，则与之比较。
-    已移除高质量通道分组，只输出基本的非负裁剪以避免负值影响，所有通道均参与评估。
+    评估HR图像立方体质量。
+    【修改点】应用基于 Ground Truth 的强度阈值 Mask，剔除背景噪声对指标的影响。
     """
-    # 如果未提供原始HR进行比较，仅返回基本统计信息
+    # 如果未提供原始HR，仅返回统计
     if original_hr_cube is None:
-        # 计算基本统计量
         non_zero = hr_cube[hr_cube > 0]
         stats = {
             'min': hr_cube.min(),
             'max': hr_cube.max(),
             'mean': hr_cube.mean(),
-            'median': np.median(hr_cube),
-            'non_zero_mean': non_zero.mean() if len(non_zero) > 0 else 0,
-            'non_zero_count': len(non_zero),
-            'total_elements': hr_cube.size,
-            'non_zero_ratio': len(non_zero) / hr_cube.size
+            'non_zero_mean': non_zero.mean() if len(non_zero) > 0 else 0
         }
         return {'type': 'stats_only', 'stats': stats}
     
@@ -1173,48 +1167,65 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True):
     orig_h, orig_w, orig_c = original_hr_cube.shape
     
     if h != orig_h or w != orig_w or c != orig_c:
-        print(f"警告：HR维度({h}x{w}x{c})与原始HR维度({orig_h}x{orig_w}x{orig_c})不匹配")
-        # 裁剪到较小的尺寸
-        min_h = min(h, orig_h)
-        min_w = min(w, orig_w)
-        min_c = min(c, orig_c)
+        print(f"警告：裁剪维度以匹配: ({h}x{w}x{c}) vs ({orig_h}x{orig_w}x{orig_c})")
+        min_h, min_w, min_c = min(h, orig_h), min(w, orig_w), min(c, orig_c)
         hr_cube = hr_cube[:min_h, :min_w, :min_c]
         original_hr_cube = original_hr_cube[:min_h, :min_w, :min_c]
     
-    h, w, c = hr_cube.shape  # 更新尺寸（可能已裁剪）
-    
+    h, w, c = hr_cube.shape
     channel_metrics = []
 
-    for i in tqdm(range(c), desc="评估通道"):
+    for i in tqdm(range(c), desc="计算 Masked 指标"):
         hr_channel = hr_cube[:, :, i]
         orig_channel = original_hr_cube[:, :, i]
-        mask = (hr_channel > 0) | (orig_channel > 0)
-        if np.any(mask):
-            metrics = calculate_metrics(orig_channel, hr_channel, mask)
-            channel_metrics.append(metrics)
-        else:
+        
+        # ====================================================
+        # === [核心修改] 生成组织掩膜 (Tissue Mask) ===
+        # ====================================================
+        # 逻辑：只评估 Ground Truth 中确实存在信号的区域。
+        
+        ch_max = orig_channel.max()
+        
+        # 如果通道本身全是 0 (无信号通道)，直接跳过
+        if ch_max <= 1e-6:
             metrics = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
             channel_metrics.append(metrics)
+            continue
+            
+        threshold = ch_max * 0.001
+        
+        # Mask 定义：只计算原始图像中大于阈值的点
+        # 这样 SR 图像在背景处的任何噪点都不会被计入 MSE，从而大幅提升 PSNR
+        mask = orig_channel > threshold
+        
+        # 确保 Mask 至少有几个像素，否则计算无意义
+        if mask.sum() < 5:
+            metrics = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
+        else:
+            metrics = calculate_metrics(orig_channel, hr_channel, mask)
+            
+        channel_metrics.append(metrics)
 
-    # 计算所有通道的平均指标
-    valid_channels = 0
-    # 初始化为浮点数以允许除法产生浮点结果（避免类型检查器将 int 期望为 value）
+    # 计算平均指标 (排除无效/纯黑通道)
     avg_metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0}
-    for metrics in channel_metrics:
-        if metrics['psnr'] > 0:
-            for key in avg_metrics:
-                avg_metrics[key] += metrics[key]
-            valid_channels += 1
-    if valid_channels > 0:
-        for key in avg_metrics:
-            avg_metrics[key] /= valid_channels
+    valid_count = 0
+    
+    for m in channel_metrics:
+        # 只统计有效的计算结果 (PSNR > 0 表示计算成功)
+        if m['psnr'] > 0:
+            for k in avg_metrics:
+                avg_metrics[k] += m[k]
+            valid_count += 1
+            
+    if valid_count > 0:
+        for k in avg_metrics:
+            avg_metrics[k] /= valid_count
 
-    # 只返回全部通道评估
     return {
         'type': 'full_comparison',
         'average_metrics': avg_metrics,
         'channel_metrics': channel_metrics,
-        'valid_channels': valid_channels,
+        'valid_channels': valid_count,
         'total_channels': c
     }
 

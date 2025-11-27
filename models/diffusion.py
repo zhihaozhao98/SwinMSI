@@ -9,10 +9,8 @@ from config import (
     DIFFUSION_CLIP_EACH_STEP,
     DIFFUSION_FINAL_CLIP_RANGE,
     AUTO_CROP_TO_REF,
-    LAMBDA_X0, LAMBDA_BG, LAMBDA_TV,
-    LAMBDA_NOISE,
+    LAMBDA_GRAD, LAMBDA_FFT,
     DIFFUSION_ETA, DIFFUSION_SAMPLING_STEPS,
-    LOSS_TYPE  # 新增导入
 )
 
 class GaussianDiffusion(nn.Module):
@@ -88,7 +86,10 @@ class GaussianDiffusion(nn.Module):
         if self.use_bbdm:
             self.model_mean_type = 'pred_x0'
             self.objective = 'pred_x0'
-            print("⚠️ [强制修正] BBDM 模式下，强制将预测目标设定为: pred_x0")
+
+        # === 新增：初始化归一化 Buffer (即使不训练，也先占位) ===
+        self.register_buffer('global_sqrt_max', torch.tensor(1.0))
+        self.register_buffer('global_max_intensity', torch.tensor(1.0))
 
     @property
     def device(self):
@@ -168,13 +169,6 @@ class GaussianDiffusion(nn.Module):
         # 比较实部和虚部 (L1)
         loss_fft = F.l1_loss(torch.real(fft_pred), torch.real(fft_target)) + \
                    F.l1_loss(torch.imag(fft_pred), torch.imag(fft_target))
-        
-        # === 总损失组合 ===
-        # 权重建议: Pixel=1.0, Grad=0.5, FFT=0.05 (FFT数值通常很大，给小权重)
-        # 你可以根据下一轮训练的 Loss 数量级微调这些权重
-        
-        LAMBDA_GRAD = 0.5
-        LAMBDA_FFT = 0.05
         
         total_loss = loss_pixel + (LAMBDA_GRAD * loss_grad) + (LAMBDA_FFT * loss_fft)
         
@@ -400,18 +394,14 @@ class ConditionedUNet(nn.Module):
             nn.LeakyReLU(0.2, inplace=True),
             nn.Conv2d(64, 64, 3, 1, 1),
             nn.LeakyReLU(0.2, inplace=True),
-            # 这里的 upscale_factor 必须是 4
             nn.Conv2d(64, 64 * (upscale_factor ** 2), 3, 1, 1),
             nn.PixelShuffle(upscale_factor), 
-            nn.Conv2d(64, 1, 3, 1, 1) 
+            nn.Conv2d(64, 1, 3, 1, 1)
         )
 
-        # 2. 强制禁用 sr_head (输出层不进行放大，因为是 Diffusion)
-        # 我们手动把类的属性设为 1，这样 _build_sr_head 就会返回 Identity
         self.upscale_factor = 1 
         print(f"[ConditionedUNet] LR编码器放大倍数: {upscale_factor}x (PixelShuffle), SR输出头放大倍数: 1x (Identity)")
 
-        # 时间嵌入和投影部分保持不变
         self.time_mlp = nn.Sequential(
             SinusoidalPositionEmbeddings(time_embedding_dim),
             nn.Linear(time_embedding_dim, time_embedding_dim),

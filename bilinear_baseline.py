@@ -138,7 +138,12 @@ def calculate_metrics(original, prediction, mask=None):
         except Exception:
             try:
                 from skimage.metrics import structural_similarity as ssim_func
-                ssim_value = float(ssim_func(orig_norm, pred_norm, data_range=1.0, channel_axis=None))
+                res = ssim_func(orig_norm, pred_norm, data_range=1.0, channel_axis=None)
+                # skimage may return either a scalar score or (score, diff); handle both
+                if isinstance(res, tuple) or (hasattr(res, "__len__") and not isinstance(res, (float, np.floating))):
+                    ssim_value = float(res[0])
+                else:
+                    ssim_value = float(res)
             except Exception:
                 ssim_value = 0.0
 
@@ -160,7 +165,7 @@ def evaluate_hr_cube(hr_cube, original_hr_cube):
         mask = (pred > 0) | (orig > 0)
         metrics = calculate_metrics(orig, pred, mask)
         channel_metrics.append(metrics)
-    avg = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
+    avg = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0}
     valid = 0
     for m in channel_metrics:
         if m['psnr'] > 0:
@@ -225,7 +230,13 @@ def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path, method=
     print(f"坐标映射: (0,0)->({min_x},{min_y}) , ({w-1},{h-1})->({min_x+w-1},{min_y+h-1})")
 
 # ================= 双线性插值核心 =================
-def bilinear_upsample(lr_cube, scale_factor, device='cpu', channel_batch=8, method='bilinear'):
+def bilinear_upsample(lr_cube, scale_factor, device=None, channel_batch=8, method='bilinear'):
+    # 允许传入 str ('cpu'/'cuda') 或 torch.device；统一为 torch.device 使用
+    if isinstance(device, str):
+        device = torch.device(device if (device == 'cuda' and torch.cuda.is_available()) else 'cpu')
+    elif device is None:
+        device = torch.device('cpu')
+
     H, W, C = lr_cube.shape
     outH, outW = H * scale_factor, W * scale_factor
     hr_cube = np.zeros((outH, outW, C), dtype=np.float32)

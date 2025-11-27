@@ -368,6 +368,34 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
         
         val_losses.append(avg_val_loss)
 
+        # =====================================================
+        # === [关键修复] 将归一化参数注册进模型 state_dict ===
+        # =====================================================
+        train_dataset_obj = train_dataloader.dataset
+        while hasattr(train_dataset_obj, 'dataset'):
+            train_dataset_obj = train_dataset_obj.dataset
+        
+        g_max = getattr(train_dataset_obj, 'global_max_intensity', 1.0)
+        g_min = getattr(train_dataset_obj, 'global_min_intensity', 0.0)
+        log_params = getattr(train_dataset_obj, 'global_log_params', {'min_log':0.0,'max_log':1.0,'eps':1e-8})
+        global_sqrt_max = float(np.sqrt(g_max))
+
+        try:
+            # 使用 register_buffer 确保它们被视为模型的一部分
+            if not hasattr(model.diffusion, 'global_sqrt_max'):
+                model.diffusion.register_buffer('global_sqrt_max', torch.tensor(global_sqrt_max))
+            else:
+                model.diffusion.global_sqrt_max.fill_(global_sqrt_max)
+            
+            if not hasattr(model.diffusion, 'global_max_intensity'):
+                model.diffusion.register_buffer('global_max_intensity', torch.tensor(g_max))
+            else:
+                model.diffusion.global_max_intensity.fill_(g_max)
+            # print(f"已将归一化参数注入模型权重: sqrt_max={global_sqrt_max:.2f}")
+        except Exception as e:
+            print(f"注入归一化参数失败: {e}")
+        # =====================================================
+
         # 应用学习率调度器（使用验证损失）
         if scheduler is not None and not (torch.isnan(torch.tensor(avg_val_loss)) or torch.isinf(torch.tensor(avg_val_loss))):
             try:
@@ -459,23 +487,6 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
                 train_dataset_obj = train_dataset_obj.dataset
             
             file_log_params_to_save = getattr(train_dataset_obj, 'file_log_params', {})
-
-            # === 新增：详细诊断信息 ===
-            # if file_log_params_to_save:
-            #     print(f"✓ 成功获取 {len(file_log_params_to_save)} 个文件的归一化参数")
-            #     sample_keys = list(file_log_params_to_save.keys())[:3]
-            #     print(f"  键示例:")
-            #     for key in sample_keys:
-            #         val = file_log_params_to_save[key]
-            #         print(f"    • {os.path.basename(key)}: min_log={val[0]:.3f}, max_log={val[1]:.3f}")
-            # else:
-            #     print("⚠️  警告: file_log_params 为空，检查数据集对象...")
-            #     print(f"    数据集类型: {type(train_dataset_obj).__name__}")
-            #     print(f"    是否有 file_log_params 属性: {hasattr(train_dataset_obj, 'file_log_params')}")
-            #     if hasattr(train_dataset_obj, 'file_log_params'):
-            #         actual_params = train_dataset_obj.file_log_params
-            #         print(f"    实际参数数量: {len(actual_params) if actual_params else 0}")
-            # ===============================================
 
             model_info = {
                 'state_dict': model.state_dict(),
@@ -927,6 +938,34 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
         
         val_losses.append(avg_val_loss)
 
+        # =====================================================
+        # === [关键修复] 将归一化参数注册进模型 state_dict ===
+        # =====================================================
+        train_dataset_obj = train_dataloader.dataset
+        while hasattr(train_dataset_obj, 'dataset'):
+            train_dataset_obj = train_dataset_obj.dataset
+        
+        g_max = getattr(train_dataset_obj, 'global_max_intensity', 1.0)
+        g_min = getattr(train_dataset_obj, 'global_min_intensity', 0.0)
+        log_params = getattr(train_dataset_obj, 'global_log_params', {'min_log':0.0,'max_log':1.0,'eps':1e-8})
+        global_sqrt_max = float(np.sqrt(g_max))
+
+        try:
+            # 使用 register_buffer 确保它们被视为模型的一部分
+            if not hasattr(model.diffusion, 'global_sqrt_max'):
+                model.diffusion.register_buffer('global_sqrt_max', torch.tensor(global_sqrt_max))
+            else:
+                model.diffusion.global_sqrt_max.fill_(global_sqrt_max)
+            
+            if not hasattr(model.diffusion, 'global_max_intensity'):
+                model.diffusion.register_buffer('global_max_intensity', torch.tensor(g_max))
+            else:
+                model.diffusion.global_max_intensity.fill_(g_max)
+            # print(f"已将归一化参数注入模型权重: sqrt_max={global_sqrt_max:.2f}")
+        except Exception as e:
+            print(f"注入归一化参数失败: {e}")
+        # =====================================================
+
         # 应用学习率调度器（使用验证损失）
         if scheduler is not None and not (torch.isnan(torch.tensor(avg_val_loss)) or torch.isinf(torch.tensor(avg_val_loss))):
             try:
@@ -998,6 +1037,7 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
                 train_dataset_obj = train_dataloader.dataset
                 while hasattr(train_dataset_obj, 'dataset'):
                     train_dataset_obj = train_dataset_obj.dataset
+
                 g_max = getattr(train_dataset_obj, 'global_max_intensity', 1.0)
                 g_min = getattr(train_dataset_obj, 'global_min_intensity', 0.0)
                 log_params = getattr(train_dataset_obj, 'global_log_params', {'min_log':0.0,'max_log':1.0,'eps':1e-8})
