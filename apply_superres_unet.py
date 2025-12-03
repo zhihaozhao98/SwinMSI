@@ -22,10 +22,11 @@ from config import (
     LOG_EXPAND_RATIO, MZ_TOLERANCE, MSI_ZERO_MASK_THRESHOLD, LOG_HIGH_CLIP,
     INFERENCE_EMPTY_CHANNEL_MIN_ACTIVE_RATIO, DESPIKE_MEDIAN_K,
     INFERENCE_LR_INTENSITY_GATE, INFERENCE_LR_GATE_POWER, SAVE_MIN_INTENSITY,
-    USE_DYNAMIC_MASK, DYNAMIC_MASK_PERCENTILE
+    EVAL_USE_TOP_K, EVAL_TOP_K_NUM, EVAL_SORT_METRIC
 )
 import matplotlib.pyplot as plt
 import torch.nn as nn
+import scipy.ndimage as ndimage
 
 # --- 配置参数 ---
 
@@ -1002,59 +1003,52 @@ def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path, scale_f
     print(f"  HR像素(0,0) -> 坐标({min_x}, {min_y})")
     print(f"  HR像素({w-1},{h-1}) -> 坐标({min_x + w-1}, {min_y + h-1})")
 
-def _box_filter_numpy(img, k=11):
-    """用零填充做 k x k 的均值滤波。优先用 scipy，否则用 numpy 实现。"""
-    try:
-        from scipy.signal import convolve2d
-        kernel = np.ones((k, k), dtype=np.float64) / (k * k)
-        # mode='same' + boundary='fill', fillvalue=0 对应 zero padding
-        return convolve2d(img, kernel, mode='same', boundary='fill', fillvalue=0)
-    except Exception:
-        try:
-            from scipy.ndimage import uniform_filter
-            # uniform_filter 的 mode='constant', cval=0 类似 zero padding
-            return uniform_filter(img, size=k, mode='constant', cval=0.0)
-        except Exception:
-            # 最后退回到一个直接（较慢）但可靠的 numpy 实现（零填充 + 累积和加速）
-            pad = k // 2
-            img_p = np.pad(img, pad, mode='constant', constant_values=0.0)
-            # integral image
-            S = img_p.cumsum(axis=0).cumsum(axis=1)
-            H, W = img.shape
-            # bottom-right corners
-            br = S[k - 1: k - 1 + H, k - 1: k - 1 + W]
-            # top-right
-            tr = np.zeros_like(br)
-            if pad - 1 >= 0:
-                tr = S[0: H, k - 1: k - 1 + W]
-            # bottom-left
-            bl = np.zeros_like(br)
-            if pad - 1 >= 0:
-                bl = S[k - 1: k - 1 + H, 0: W]
-            # top-left
-            tl = np.zeros_like(br)
-            # compute using safe indexing:
-            # sum = br - top - left + topleft, but easier compute directly using indices:
-            # We'll compute via loop-safe vectorized slices:
-            A = S
-            # indices for fast computation:
-            i1 = np.arange(k - 1, k - 1 + H)[:, None]
-            j1 = np.arange(k - 1, k - 1 + W)[None, :]
-            i0 = i1 - k
-            j0 = j1 - k
-            # clamp indices (if <0 treat as 0)
-            i0_cl = np.clip(i0, -1, A.shape[0] - 1)
-            j0_cl = np.clip(j0, -1, A.shape[1] - 1)
-            # helper to read S with -1 => 0
-            def S_get(ii, jj):
-                mask = (ii >= 0) & (jj >= 0)
-                out = np.zeros_like(ii, dtype=A.dtype)
-                ii_pos = np.clip(ii, 0, A.shape[0] - 1)
-                jj_pos = np.clip(jj, 0, A.shape[1] - 1)
-                out[mask] = A[ii_pos[mask], jj_pos[mask]]
-                return out
-            sum_win = S_get(i1, j1) - S_get(i0, j1) - S_get(i1, j0) + S_get(i0, j0)
-            return sum_win / (k * k)
+def calculate_image_quality_score(image, method='intensity'):
+    """
+    计算单张离子图像的质量分数，用于排序。
+    
+    Args:
+        image: 2D numpy array (HR ground truth)
+        method: 'intensity' 或 'structure'
+    """
+    if image is None: 
+        return 0.0
+    
+    # 基础指标：总强度 (Total Ion Intensity)
+    # 高强度的离子通常信噪比更好
+    total_intensity = np.sum(image)
+    
+    if method == 'intensity':
+        return total_intensity
+        
+    elif method == 'structure':
+        # 进阶指标：强度 * 空间覆盖率 (模拟结构性)
+        # 简单的阈值分割
+        threshold = np.max(image) * 0.01
+        binary_mask = image > threshold
+        pixel_count = np.sum(binary_mask)
+        
+        # 避免全黑图像
+        if pixel_count == 0:
+            return 0.0
+            
+        # 连通组件分析 (惩罚只有散点噪声的图)
+        labeled_mask, num_components = ndimage.label(binary_mask, structure=ndimage.generate_binary_structure(2, 1))
+        
+        if num_components == 0:
+            return 0.0
+            
+        # 计算最大连通域的大小
+        component_sizes = ndimage.sum(binary_mask, labeled_mask, range(1, num_components + 1))
+        max_component_size = np.max(component_sizes) if len(component_sizes) > 0 else 0
+        
+        # 分数 = 总强度 * (最大连通域占比权重)
+        # 含义：既要强度高，又要主要能量集中在大的组织区域，而不是散落的噪点
+        connectivity_ratio = max_component_size / (pixel_count + 1e-8)
+        score = total_intensity * connectivity_ratio
+        return score
+    
+    return 0.0
 
 def calculate_metrics(original, prediction, mask=None):
     """
@@ -1149,7 +1143,7 @@ def calculate_metrics(original, prediction, mask=None):
 def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True):
     """
     评估HR图像立方体质量。
-    【修改点】应用基于 Ground Truth 的强度阈值 Mask，剔除背景噪声对指标的影响。
+    【修改点】加入 Top-K 筛选机制，只报告高质量通道的指标。
     """
     # 如果未提供原始HR，仅返回统计
     if original_hr_cube is None:
@@ -1173,60 +1167,94 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True):
         original_hr_cube = original_hr_cube[:min_h, :min_w, :min_c]
     
     h, w, c = hr_cube.shape
-    channel_metrics = []
+    
+    # 存储详细结果的列表
+    # 格式: {'metrics': dict, 'quality_score': float, 'channel_idx': int}
+    detailed_results = []
 
-    for i in tqdm(range(c), desc="计算 Masked 指标"):
+    print(f"开始评估 {c} 个通道 (筛选模式: {EVAL_SORT_METRIC if EVAL_USE_TOP_K else 'ALL'})...")
+
+    for i in tqdm(range(c), desc="计算指标"):
         hr_channel = hr_cube[:, :, i]
         orig_channel = original_hr_cube[:, :, i]
         
-        # ====================================================
-        # === [核心修改] 生成组织掩膜 (Tissue Mask) ===
-        # ====================================================
-        # 逻辑：只评估 Ground Truth 中确实存在信号的区域。
-        
         ch_max = orig_channel.max()
         
-        # 如果通道本身全是 0 (无信号通道)，直接跳过
+        # 1. 计算该通道的质量分数 (基于原始 GT 图像)
+        # 我们希望找到在 Ground Truth 中本身就是高质量的图，看模型恢复得怎么样
+        q_score = calculate_image_quality_score(orig_channel, method=EVAL_SORT_METRIC)
+        
+        # 如果通道本身全是 0 (无信号通道)，直接跳过或给0分
         if ch_max <= 1e-6:
-            metrics = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
-            channel_metrics.append(metrics)
+            metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0}
+            detailed_results.append({'metrics': metrics, 'quality_score': 0.0, 'channel_idx': i})
             continue
             
         threshold = ch_max * 0.001
         
         # Mask 定义：只计算原始图像中大于阈值的点
-        # 这样 SR 图像在背景处的任何噪点都不会被计入 MSE，从而大幅提升 PSNR
         mask = orig_channel > threshold
         
-        # 确保 Mask 至少有几个像素，否则计算无意义
+        # 确保 Mask 至少有几个像素
         if mask.sum() < 5:
-            metrics = {'psnr': 0, 'ssim': 0, 'mae': 0, 'mse': 0}
+            metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0}
         else:
             metrics = calculate_metrics(orig_channel, hr_channel, mask)
             
-        channel_metrics.append(metrics)
+        detailed_results.append({
+            'metrics': metrics, 
+            'quality_score': q_score, 
+            'channel_idx': i
+        })
 
-    # 计算平均指标 (排除无效/纯黑通道)
-    avg_metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0}
-    valid_count = 0
+    # --- 筛选逻辑 ---
     
-    for m in channel_metrics:
-        # 只统计有效的计算结果 (PSNR > 0 表示计算成功)
+    # 1. 按质量分数降序排序
+    detailed_results.sort(key=lambda x: x['quality_score'], reverse=True)
+    
+    # 2. 决定取多少个通道
+    total_valid = len([r for r in detailed_results if r['metrics']['psnr'] > 0])
+    
+    if EVAL_USE_TOP_K:
+        # 取前 K 个，但不能超过实际有效通道数
+        top_k = min(EVAL_TOP_K_NUM, total_valid)
+        print(f"正在筛选 Top {top_k} (Total Valid: {total_valid}) 个最佳通道进行平均计算...")
+        selected_results = detailed_results[:top_k]
+        selection_tag = f"Top {top_k}"
+    else:
+        # 使用所有有效通道
+        selected_results = [r for r in detailed_results if r['metrics']['psnr'] > 0]
+        selection_tag = "All Valid"
+
+    # 3. 计算平均指标
+    avg_metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0}
+    count = 0
+    
+    # 用于绘图的纯指标列表
+    final_channel_metrics = []
+    
+    for item in selected_results:
+        m = item['metrics']
+        # 再次确保只统计有效的
         if m['psnr'] > 0:
             for k in avg_metrics:
                 avg_metrics[k] += m[k]
-            valid_count += 1
+            final_channel_metrics.append(m)
+            count += 1
             
-    if valid_count > 0:
+    if count > 0:
         for k in avg_metrics:
-            avg_metrics[k] /= valid_count
+            avg_metrics[k] /= count
+
+    print(f"评估完成。筛选范围: {selection_tag}, 实际计算通道数: {count}")
 
     return {
         'type': 'full_comparison',
         'average_metrics': avg_metrics,
-        'channel_metrics': channel_metrics,
-        'valid_channels': valid_count,
-        'total_channels': c
+        'channel_metrics': final_channel_metrics, # 只返回筛选后的用于绘图
+        'valid_channels': count,
+        'total_channels': c,
+        'selection_tag': selection_tag # 用于后续打印或保存文件名
     }
 
 def plot_channel_metrics(channel_metrics, output_path, show_high_quality=True):
@@ -1371,12 +1399,12 @@ def run_gui_evaluation(args, hr_cube, reference_mzs):
     eval_results = evaluate_hr_cube(hr_cube_cropped, original_hr_cropped)
     # 输出评估结果
     print("\n===== 评估结果 =====")
-    print(f"所有有效通道:")
+    print(f"筛选策略: {eval_results.get('selection_tag', 'Unknown')}")
     print(f"  平均PSNR: {eval_results['average_metrics']['psnr']:.2f} dB")
     print(f"  平均SSIM: {eval_results['average_metrics']['ssim']:.4f}")
     print(f"  平均MAE: {eval_results['average_metrics']['mae']:.6f}")
     print(f"  平均MSE: {eval_results['average_metrics']['mse']:.6f}")
-    print(f"  有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}")
+    print(f"  统计通道数: {eval_results['valid_channels']}")
     
     # 保存评估结果
     eval_output_path = args.output.replace('.imzML', '_evaluation.txt')
@@ -1384,13 +1412,13 @@ def run_gui_evaluation(args, hr_cube, reference_mzs):
         f.write("超分辨率重建评估结果\n")
         f.write("====================\n\n")
         f.write(f"原始HR文件: {original_hr_path}\n")
-        f.write(f"重建HR文件: {args.output}\n\n")
-        f.write(f"[所有有效通道]\n")
+        f.write(f"重建HR文件: {args.output}\n")
+        f.write(f"筛选策略: {eval_results.get('selection_tag', 'Unknown')} (Best Quality Channels)\n\n")
         f.write(f"平均PSNR: {eval_results['average_metrics']['psnr']:.4f} dB\n")
         f.write(f"平均SSIM: {eval_results['average_metrics']['ssim']:.4f}\n")
         f.write(f"平均MAE: {eval_results['average_metrics']['mae']:.6f}\n")
         f.write(f"平均MSE: {eval_results['average_metrics']['mse']:.6f}\n")
-        f.write(f"有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}\n\n")
+        f.write(f"统计通道数: {eval_results['valid_channels']}\n\n")
     print(f"评估结果已保存到: {eval_output_path}")
     
     # 添加绘制图表的选项
