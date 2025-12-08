@@ -1,5 +1,7 @@
 import numpy as np
 from scipy import ndimage
+from config import (PATCH_LR_MIN_NONZERO_RATIO, PATCH_LR_MIN_INTENSITY_THRESHOLD,
+                    PATCH_LR_MAX_INTENSITY_THRESHOLD, PATCH_MIN_CONNECTED_COMPONENT_SIZE, PATCH_MIN_MAX_COMPONENT_RATIO)
 
 def patch_has_sufficient_data(patch, min_nonzero_ratio, min_intensity_threshold, max_intensity_threshold, 
                               min_connected_component_size=50, connectivity=1, min_max_component_ratio=0.1):
@@ -22,13 +24,19 @@ def patch_has_sufficient_data(patch, min_nonzero_ratio, min_intensity_threshold,
     if np.isnan(patch).any() or np.isinf(patch).any():
         return False
     
-    # 强度筛选
-    nonzero_ratio = np.sum(patch > min_intensity_threshold) / patch.size
+    # 强度筛选: 支持最大阈值(如果为0或None则视为无上界)
+    if max_intensity_threshold is not None and max_intensity_threshold > 0:
+        # 只计算处于 (min_intensity_threshold, max_intensity_threshold] 的像素
+        mask = (patch > min_intensity_threshold) & (patch <= max_intensity_threshold)
+    else:
+        # 只计算大于 min_intensity_threshold 的像素
+        mask = (patch > min_intensity_threshold)
+    nonzero_ratio = np.sum(mask) / patch.size
     if nonzero_ratio < min_nonzero_ratio:
         return False
     
     # 连通性筛选：检查是否有足够大的连通组件
-    binary_mask = (patch > min_intensity_threshold).astype(int)
+    binary_mask = mask.astype(int)
     labeled_mask, num_components = ndimage.label(binary_mask, structure=ndimage.generate_binary_structure(2, connectivity))
     component_sizes = ndimage.sum(binary_mask, labeled_mask, range(1, num_components + 1))
     
@@ -36,7 +44,7 @@ def patch_has_sufficient_data(patch, min_nonzero_ratio, min_intensity_threshold,
     if len(component_sizes) == 0 or np.max(component_sizes) < min_connected_component_size:
         return False
     
-    # 新增：检查最大连通组件占信号比例
+    # 检查最大连通组件占信号比例
     total_signal_pixels = np.sum(binary_mask)
     if total_signal_pixels == 0:
         return False

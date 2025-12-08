@@ -6,6 +6,10 @@ IMZML_FOLDER = r"D:\metaspace data\test\4倍skip\1-peak picking"
 BASE_FOLDER = r"D:\metaspace data\test\4倍skip\1-peak picking"
 REF_MZ_FILE = r"D:/metaspace data/test/4倍skip/1-peak picking/4.1-get_reference_spectrum/cmz.npy"
 
+# IMZML_FOLDER = r"D:\metaspace data\all\1-peak picking"
+# BASE_FOLDER = r"D:\metaspace data\all\1-peak picking"
+# REF_MZ_FILE = r"D:\metaspace data\all\1-peak picking\4.1-get_reference_spectrum\cmz.npy"
+
 DOWNSAMPLED_FOLDERS = {
     2: {'average': os.path.join(BASE_FOLDER, "downsampled-2-average"), 'skip': os.path.join(BASE_FOLDER, "downsampled-2-skip")},
     4: {'average': os.path.join(BASE_FOLDER, "downsampled-4-average"), 'skip': os.path.join(BASE_FOLDER, "downsampled-4-skip")},
@@ -42,12 +46,19 @@ RANDOM_SEED = 42
 MZ_TOLERANCE = 0.05
 
 # ===== Patch筛选相关阈值 =====
-PATCH_HR_MIN_NONZERO_RATIO = 0.01
-PATCH_HR_MIN_INTENSITY_THRESHOLD = 0.0
-PATCH_HR_MAX_INTENSITY_THRESHOLD = 0
+# 新增：筛选模式
+# 'absolute': 绝对强度阈值 (例如 100, 适用于已知底噪的情况)
+# 'relative_image': 相对强度阈值 (相对于当前整张图像最大值的比例, 例如 0.01 表示 1%)
+PATCH_FILTER_MODE = 'absolute'
+
+PATCH_HR_MIN_NONZERO_RATIO = 0.01       # Patch中至少有 1% 的像素需要超过强度阈值
+PATCH_HR_MIN_INTENSITY_THRESHOLD = 0 # 强度阈值 (若模式为 relative_image，则指 1% Max)
+PATCH_HR_MAX_INTENSITY_THRESHOLD = 0    # 0 表示无上限
 PATCH_LR_MIN_NONZERO_RATIO = 0.01
-PATCH_LR_MIN_INTENSITY_THRESHOLD = 0.0
+PATCH_LR_MIN_INTENSITY_THRESHOLD = 0
 PATCH_LR_MAX_INTENSITY_THRESHOLD = 0
+PATCH_MIN_CONNECTED_COMPONENT_SIZE = 50
+PATCH_MIN_MAX_COMPONENT_RATIO = 0.1
 
 # ===== 归一化与掩码相关 =====
 NORM_STRATEGY = 'sqrt_unified_diffusion_norm'
@@ -58,6 +69,13 @@ DYNAMIC_MASK_PERCENTILE = 5
 LOG_EXPAND_RATIO = 0.0
 LOG_HIGH_CLIP = 99.5
 DESPIKE_MEDIAN_K = 3
+
+# ===== 数据增强 =====
+ENABLE_AUGMENTATION = False      # 总开关
+AUGMENTATION_PROB = 0.5         # 强度增强概率(如果开启)
+AUGMENTATION_ROTATION = True    # 启用随机旋转
+AUGMENTATION_FLIP = True        # 启用随机翻转
+AUGMENTATION_INTENSITY = True  # 启用强度抖动(默认关闭，以免影响定量准确性)
 
 # ===== 推理相关 =====
 INFERENCE_EMPTY_CHANNEL_MIN_ACTIVE_RATIO = 0.0
@@ -73,21 +91,21 @@ CONV_BIAS_WITH_NORM = False
 CONV_BIAS_NO_NORM = False
 BATCH_SIZE = 1
 LEARNING_RATE = 5e-5
-NUM_EPOCHS = 500
+NUM_EPOCHS = 300
 PATIENCE = 30
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 LOSS_TYPE = 'l1'
 LOSS_DEBUG_INTERVAL = 0
-DROPOUT_RATE = 0.0
+DROPOUT_RATE = 0.25
 # === 新增：Checkpoint 间隔（单位：epoch） ===
-CHECKPOINT_INTERVAL = 50
+CHECKPOINT_INTERVAL = 0
 
 # ===== 扩散模型相关 =====
 USE_DIFFUSION = True
 DIFFUSION_TIMESTEPS = 1000
 DIFFUSION_BETA_SCHEDULE = "cosine"
 DIFFUSION_SAMPLING_STEPS = 250
-DIFFUSION_ETA = 0
+DIFFUSION_ETA = 0.0
 DIFFUSION_CLIP_EACH_STEP = False
 DIFFUSION_FINAL_CLIP_RANGE = (-1.0, 1.0)
 USE_BBDM = True
@@ -95,8 +113,9 @@ BBDM_MODEL_MEAN_TYPE = 'epsilon'
 BBDM_MODEL_VAR_TYPE = 'fixed_small'
 
 # ===== 损失函数相关 =====
-LAMBDA_GRAD = 0.1
-LAMBDA_FFT = 0.05
+LAMBDA_GRAD = 0.5
+LAMBDA_FFT = 0.5
+LAMBDA_TV = 0.0
 
 # ===== 梯度累积与训练优化 =====
 GRADIENT_ACCUMULATION_STEPS = 16
@@ -208,10 +227,12 @@ def update_stage_config(stage, downsample_method=None):
 
 def update_patch_filter_config(
     hr_min_nonzero_ratio=None, hr_min_intensity_threshold=None, hr_max_intensity_threshold=None,
-    lr_min_nonzero_ratio=None, lr_min_intensity_threshold=None, lr_max_intensity_threshold=None
+    lr_min_nonzero_ratio=None, lr_min_intensity_threshold=None, lr_max_intensity_threshold=None,
+    min_connected_component_size=None, min_max_component_ratio=None
 ):
     global PATCH_HR_MIN_NONZERO_RATIO, PATCH_HR_MIN_INTENSITY_THRESHOLD, PATCH_HR_MAX_INTENSITY_THRESHOLD
     global PATCH_LR_MIN_NONZERO_RATIO, PATCH_LR_MIN_INTENSITY_THRESHOLD, PATCH_LR_MAX_INTENSITY_THRESHOLD
+    global PATCH_MIN_CONNECTED_COMPONENT_SIZE, PATCH_MIN_MAX_COMPONENT_RATIO
     if hr_min_nonzero_ratio is not None:
         PATCH_HR_MIN_NONZERO_RATIO = hr_min_nonzero_ratio
     if hr_min_intensity_threshold is not None:
@@ -224,5 +245,12 @@ def update_patch_filter_config(
         PATCH_LR_MIN_INTENSITY_THRESHOLD = lr_min_intensity_threshold
     if lr_max_intensity_threshold is not None:
         PATCH_LR_MAX_INTENSITY_THRESHOLD = lr_max_intensity_threshold
+    if min_connected_component_size is not None:
+        PATCH_MIN_CONNECTED_COMPONENT_SIZE = min_connected_component_size
+    if min_max_component_ratio is not None:
+        PATCH_MIN_MAX_COMPONENT_RATIO = min_max_component_ratio
+    
+    print(f"当前筛选模式: {PATCH_FILTER_MODE}")
     print(f"已更新HR patch筛选阈值: min_nonzero_ratio={PATCH_HR_MIN_NONZERO_RATIO}, min_intensity_threshold={PATCH_HR_MIN_INTENSITY_THRESHOLD}, max_intensity_threshold={PATCH_HR_MAX_INTENSITY_THRESHOLD}")
     print(f"已更新LR patch筛选阈值: min_nonzero_ratio={PATCH_LR_MIN_NONZERO_RATIO}, min_intensity_threshold={PATCH_LR_MIN_INTENSITY_THRESHOLD}, max_intensity_threshold={PATCH_LR_MAX_INTENSITY_THRESHOLD}")
+    print(f"连通性阈值: min_connected_component_size={PATCH_MIN_CONNECTED_COMPONENT_SIZE}, min_max_component_ratio={PATCH_MIN_MAX_COMPONENT_RATIO}")

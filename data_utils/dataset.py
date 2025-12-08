@@ -11,9 +11,17 @@ from .imzml_processing import load_imzml_to_cube, adjust_dimensions_for_superres
 from config import (
     PATCH_HR_MIN_NONZERO_RATIO, PATCH_HR_MIN_INTENSITY_THRESHOLD, PATCH_HR_MAX_INTENSITY_THRESHOLD,
     PATCH_LR_MIN_NONZERO_RATIO, PATCH_LR_MIN_INTENSITY_THRESHOLD, PATCH_LR_MAX_INTENSITY_THRESHOLD,
+    PATCH_FILTER_MODE,      # 新增导入
     LOG_HIGH_CLIP,          # 新增
     LOG_EXPAND_RATIO,       # 新增
-    MSI_ZERO_MASK_THRESHOLD # 新增
+    MSI_ZERO_MASK_THRESHOLD, # 新增
+    ENABLE_AUGMENTATION,    # 新增
+    AUGMENTATION_PROB,      # 新增
+    AUGMENTATION_ROTATION,  # 新增
+    AUGMENTATION_FLIP,      # 新增
+    AUGMENTATION_INTENSITY,
+    PATCH_MIN_CONNECTED_COMPONENT_SIZE,
+    PATCH_MIN_MAX_COMPONENT_RATIO
 )
 from .patch_operations import patch_has_sufficient_data
 import json
@@ -77,7 +85,8 @@ class MSIPatchDatasetOverlapping(Dataset):
                  lr_pad_multiple=16, hr_pad_multiple=None,
                  manual_filter=False,
                  use_whole_image=True,
-                 auto_split=True):
+                 auto_split=True,
+                 enable_augmentation=ENABLE_AUGMENTATION): # 新增参数
         
         self.global_scale_factor = global_scale_factor        
         self.file_pairs = file_pairs
@@ -128,6 +137,8 @@ class MSIPatchDatasetOverlapping(Dataset):
         self.train_indices = []
         self.val_indices = []
         self.test_indices = []
+        self.train_indices_set = set() # 新增：用于快速查找训练样本
+        self.enable_augmentation = enable_augmentation # 新增
         self.file_log_params = {}  # 存储每个文件的归一化参数 {file_path: (min, max)}
         
         # === 新增：存储按文件过滤的参考m/z ===
@@ -195,6 +206,7 @@ class MSIPatchDatasetOverlapping(Dataset):
             'per_file_filtered_mzs': self.per_file_filtered_mzs,
             'file_log_params': file_params,  # 使用验证后的参数
             'config': {
+                'enable_augmentation': self.enable_augmentation, # 保存增强配置
                 'norm_strategy': self.norm_strategy,
                 'patch_size_lr': self.patch_size_lr,
                 'patch_size_hr': self.patch_size_hr,
@@ -288,6 +300,10 @@ class MSIPatchDatasetOverlapping(Dataset):
             self.train_indices = loaded_data['train_indices']
             self.val_indices = loaded_data['val_indices']
             self.test_indices = loaded_data['test_indices']
+            
+            # 新增：重建训练集索引集合，用于增强判断
+            self.train_indices_set = set(self.train_indices)
+
             self.image_norm_params = loaded_data['image_norm_params']
             self.channel_norm_params = loaded_data['channel_norm_params']
             self.patch_source_info = loaded_data['patch_source_info']
@@ -398,6 +414,9 @@ class MSIPatchDatasetOverlapping(Dataset):
         self.train_indices = indices[:train_end_idx]
         self.val_indices = indices[train_end_idx:val_end_idx]
         self.test_indices = indices[val_end_idx:]
+
+        # 新增：创建集合用于快速查找
+        self.train_indices_set = set(self.train_indices)
 
         print(f"数据集已划分: "
               f"训练集 {len(self.train_indices)} 个样本 ({self.train_ratio*100:.1f}%), "
@@ -512,6 +531,31 @@ class MSIPatchDatasetOverlapping(Dataset):
             lr_cube = adjusted_lr_cube
             hr_cube = adjusted_hr_cube
 
+            # === 新增：根据筛选模式计算当前文件的阈值 ===
+            if PATCH_FILTER_MODE == 'relative_image':
+                # 计算当前图像的全局最大值
+                hr_max = np.max(hr_cube) if hr_cube.size > 0 else 1.0
+                lr_max = np.max(lr_cube) if lr_cube.size > 0 else 1.0
+                
+                # 计算相对阈值 (例如 0.01 * Max)
+                curr_hr_min_thr = hr_max * PATCH_HR_MIN_INTENSITY_THRESHOLD
+                curr_lr_min_thr = lr_max * PATCH_LR_MIN_INTENSITY_THRESHOLD
+                
+                # 处理最大阈值 (通常为0表示不限制)
+                curr_hr_max_thr = hr_max * PATCH_HR_MAX_INTENSITY_THRESHOLD if PATCH_HR_MAX_INTENSITY_THRESHOLD > 0 else 0
+                curr_lr_max_thr = lr_max * PATCH_LR_MAX_INTENSITY_THRESHOLD if PATCH_LR_MAX_INTENSITY_THRESHOLD > 0 else 0
+                
+                print(f"  [筛选阈值] 模式: relative_image")
+                print(f"    HR Max: {hr_max:.2e} -> Min Thr: {curr_hr_min_thr:.2e}")
+                print(f"    LR Max: {lr_max:.2e} -> Min Thr: {curr_lr_min_thr:.2e}")
+            else:
+                # 绝对模式，直接使用配置值
+                curr_hr_min_thr = PATCH_HR_MIN_INTENSITY_THRESHOLD
+                curr_lr_min_thr = PATCH_LR_MIN_INTENSITY_THRESHOLD
+                curr_hr_max_thr = PATCH_HR_MAX_INTENSITY_THRESHOLD
+                curr_lr_max_thr = PATCH_LR_MAX_INTENSITY_THRESHOLD
+            # ==========================================
+
             # 统计信息
             file_valid_patches = 0
             file_skipped_hr = 0
@@ -528,14 +572,18 @@ class MSIPatchDatasetOverlapping(Dataset):
                     hr_valid = patch_has_sufficient_data(
                         hr_channel,
                         PATCH_HR_MIN_NONZERO_RATIO,
-                        PATCH_HR_MIN_INTENSITY_THRESHOLD,
-                        PATCH_HR_MAX_INTENSITY_THRESHOLD
+                        curr_hr_min_thr,
+                        curr_hr_max_thr,
+                        min_connected_component_size=PATCH_MIN_CONNECTED_COMPONENT_SIZE,
+                        min_max_component_ratio=PATCH_MIN_MAX_COMPONENT_RATIO
                     )
                     lr_valid = patch_has_sufficient_data(
                         lr_channel,
                         PATCH_LR_MIN_NONZERO_RATIO,
-                        PATCH_LR_MIN_INTENSITY_THRESHOLD,
-                        PATCH_LR_MAX_INTENSITY_THRESHOLD
+                        curr_lr_min_thr,
+                        curr_lr_max_thr,
+                        min_connected_component_size=PATCH_MIN_CONNECTED_COMPONENT_SIZE,
+                        min_max_component_ratio=PATCH_MIN_MAX_COMPONENT_RATIO
                     )
                     
                     if not hr_valid:
@@ -589,14 +637,18 @@ class MSIPatchDatasetOverlapping(Dataset):
                             hr_valid = patch_has_sufficient_data(
                                 hr_patch,
                                 PATCH_HR_MIN_NONZERO_RATIO,
-                                PATCH_HR_MIN_INTENSITY_THRESHOLD,
-                                PATCH_HR_MAX_INTENSITY_THRESHOLD
+                                curr_hr_min_thr,
+                                curr_hr_max_thr,
+                                min_connected_component_size=PATCH_MIN_CONNECTED_COMPONENT_SIZE,
+                                min_max_component_ratio=PATCH_MIN_MAX_COMPONENT_RATIO
                             )
                             lr_valid = patch_has_sufficient_data(
                                 lr_patch,
                                 PATCH_LR_MIN_NONZERO_RATIO,
-                                PATCH_LR_MIN_INTENSITY_THRESHOLD,
-                                PATCH_LR_MAX_INTENSITY_THRESHOLD
+                                curr_lr_min_thr,
+                                curr_lr_max_thr,
+                                min_connected_component_size=PATCH_MIN_CONNECTED_COMPONENT_SIZE,
+                                min_max_component_ratio=PATCH_MIN_MAX_COMPONENT_RATIO
                             )
                             
                             if not hr_valid:
@@ -814,6 +866,40 @@ class MSIPatchDatasetOverlapping(Dataset):
         except Exception as e:
             print(f"写入全局归一化 JSON 失败: {e}")
 
+    def _augment_pair(self, lr, hr):
+        """对LR和HR patch对进行同步数据增强"""
+        # 确保是numpy数组
+        if not isinstance(lr, np.ndarray): lr = np.array(lr)
+        if not isinstance(hr, np.ndarray): hr = np.array(hr)
+        
+        # 1. 几何变换 (Flip & Rotate)
+        if AUGMENTATION_FLIP:
+            # 水平翻转 (50%概率)
+            if random.random() < 0.5:
+                lr = np.flip(lr, axis=1)
+                hr = np.flip(hr, axis=1)
+            # 垂直翻转 (50%概率)
+            if random.random() < 0.5:
+                lr = np.flip(lr, axis=0)
+                hr = np.flip(hr, axis=0)
+        
+        if AUGMENTATION_ROTATION:
+            # 随机旋转 0, 90, 180, 270 度
+            k = random.randint(0, 3)
+            if k > 0:
+                lr = np.rot90(lr, k)
+                hr = np.rot90(hr, k)
+        
+        # 2. 强度变换 (Intensity) - 仅在启用时应用
+        if AUGMENTATION_INTENSITY and random.random() < AUGMENTATION_PROB:
+            # 随机对比度/缩放 (0.9 ~ 1.1)
+            alpha = random.uniform(0.9, 1.1)
+            lr = lr * alpha
+            hr = hr * alpha # 保持LR/HR比例一致
+        
+        # 确保内存连续，避免torch转换报错
+        return np.ascontiguousarray(lr), np.ascontiguousarray(hr)
+
     def __getitem__(self, idx):
         """获取数据集中的一项，并应用数据增强"""
         # 确保索引有效
@@ -823,6 +909,12 @@ class MSIPatchDatasetOverlapping(Dataset):
         # 获取原始patch
         lr_patch = self.lr_patches[idx]
         hr_patch = self.hr_patches[idx]
+
+        # === 新增：数据增强 ===
+        # 仅对训练集数据应用增强，且根据配置决定
+        if self.enable_augmentation and (idx in self.train_indices_set):
+            lr_patch, hr_patch = self._augment_pair(lr_patch, hr_patch)
+        # ====================
 
         # === 统一构造为 [C,H,W] 的张量 ===
         if isinstance(lr_patch, np.ndarray):
@@ -1171,56 +1263,6 @@ class MSIPatchDatasetOverlapping(Dataset):
                     else:
                         lr_tensor = torch.zeros_like(lr_tensor)
         
-        # elif self.norm_strategy == 'mixed':
-        #     # 混合归一化 (结合通道级和图像级归一化)
-        #     if idx < len(self.patch_source_info):
-        #         hr_path = self.patch_source_info[idx][0]
-        #         lr_path = self.patch_source_info[idx][1]
-                
-        #         if hr_path in self.image_norm_params and hr_path in self.channel_norm_params:
-        #             # HR图像混合归一化
-        #             hr_img_min, hr_img_max = self.image_norm_params[hr_path]
-                    
-        #             # 获取通道级归一化参数
-        #             # 由于patch是单通道的，我们使用通道0的参数
-        #             # 或者从patch_source_info中获取对应的通道索引(如果存储了)
-        #             channel_idx = 0  # 默认使用通道0
-        #             if len(self.patch_source_info[idx]) > 2:
-        #                 # 如果patch_source_info中存储了通道索引，则使用它
-        #                 channel_idx = self.patch_source_info[idx][2]
-                        
-        #             # 从通道级参数字典中获取min和max
-        #             hr_channel_params = self.channel_norm_params[hr_path]
-        #             hr_min, hr_max = hr_channel_params[channel_idx]
-                    
-        #             # 通道级归一化
-        #             hr_normalized_channel = (hr_tensor - hr_min) / (hr_max - hr_min + 1e-8)
-                    
-        #             # 图像级归一化
-        #             hr_normalized_global = (hr_tensor - hr_img_min) / (hr_img_max - hr_img_min + 1e-8)
-                    
-        #             # 混合α=0.85 (更偏向通道级)
-        #             alpha = 0.85
-        #             hr_tensor = alpha * hr_normalized_channel + (1 - alpha) * hr_normalized_global
-
-        #     # 添加LR图像混合归一化
-        #     if lr_path in self.image_norm_params and lr_path in self.channel_norm_params:
-        #         # LR图像混合归一化
-        #         lr_img_min, lr_img_max = self.image_norm_params[lr_path]
-                
-        #         # 获取LR通道级归一化参数
-        #         lr_channel_params = self.channel_norm_params[lr_path]
-        #         lr_min, lr_max = lr_channel_params[channel_idx]
-                
-        #         # 通道级归一化
-        #         lr_normalized_channel = (lr_tensor - lr_min) / (lr_max - lr_min + 1e-8)
-                
-        #         # 图像级归一化
-        #         lr_normalized_global = (lr_tensor - lr_img_min) / (lr_img_max - lr_img_min + 1e-8)
-                
-        #         # 混合归归一化，使用相同的alpha值保持一致性
-        #         lr_tensor = alpha * lr_normalized_channel + (1 - alpha) * lr_normalized_global
-        
         elif self.norm_strategy == 'batch':
             # 批次级归一化将在DataLoader的collate_fn中应用
             # 这里我们只返回未归一化的数据
@@ -1442,31 +1484,3 @@ def log_batch_norm_collate(batch):
     hr_min, hr_max = hr_batch.min(), hr_batch.max()
     if hr_max > hr_min: hr_batch = (hr_batch - hr_min) / (hr_max - hr_min + 1e-8)
     return {'lr': lr_batch, 'hr': hr_batch, 'meta': metas}
-def augment_image(image, augment_prob=0.5):
-    """图像增强函数，对输入图像进行随机变换"""
-    # 随机水平翻转
-    if random.random() < augment_prob:
-        image = np.flip(image, axis=1).copy()
-    
-    # 随机垂直翻转
-    if random.random() < augment_prob:
-        image = np.flip(image, axis=0).copy()
-    
-    # 随机旋转90度
-    if random.random() < augment_prob:
-        image = np.rot90(image, k=1, axes=(0, 1)).copy()
-    
-    # 随机调整对比度
-    if random.random() < augment_prob:
-        alpha = random.uniform(0.8, 1.2)
-        image = image * alpha
-        image = np.clip(image, 0, 255)  # 确保像素值在合理范围内
-    
-    # 随机添加噪声
-    # 减少噪声增强概率和幅度
-    if random.random() > 0.95:  # 降低到5%概率
-        noise_level = random.uniform(0.00001, 0.0001)  # 极小噪声水平
-        noise = np.random.normal(0, noise_level, image.shape)
-        image = image + noise
-    
-    return image

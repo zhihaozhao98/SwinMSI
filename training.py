@@ -5,6 +5,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 import os
+import json
 from losses import compute_loss
 # === 关键修改：导入缺失的配置变量 ===
 from config import (
@@ -521,16 +522,17 @@ def train_model(model, train_dataloader, val_dataloader, optimizer, num_epochs, 
             }
             
             torch.save(model_info, best_model_path)
-            print(f"✓ 最佳模型已保存到 {best_model_path}")
-            
-            # === 新增：保存后验证 ===
-            # saved_data = torch.load(best_model_path, map_location='cpu')
-            # saved_params = saved_data.get('file_log_params', {})
-            # config_params = saved_data.get('config', {}).get('file_log_params', {})
-            # print(f"验证保存结果:")
-            # print(f"  顶层 file_log_params 数量: {len(saved_params)}")
-            # print(f"  config 中 file_log_params 数量: {len(config_params)}")
-            # ===============================================
+            print(f"✓ 最佳模型已保存到 {best_model_path} (Val Loss: {best_val_loss:.6f})")
+            print(f"  - 保存归一化参数: linear_max={g_max:.2f}, log_max={log_params.get('max_log',1.0):.2f}, sqrt_max={global_sqrt_max:.2f}")
+
+            # === 新增：同时保存为 JSON 文件，方便推理时读取 ===
+            try:
+                json_path = os.path.join(RESULTS_FOLDER, "global_norm_params.json")
+                with open(json_path, 'w') as f:
+                    json.dump(global_norm_data, f, indent=4)
+                print(f"✓ 全局归一化参数已同步保存到 JSON: {json_path}")
+            except Exception as e:
+                print(f"保存 JSON 失败: {e}")
 
         else:
             patience_counter += 1
@@ -1149,6 +1151,15 @@ def train_diffusion_model(model, train_dataloader, val_dataloader, optimizer, nu
             torch.save(model_info, best_model_path)
             print(f"✓ 最佳模型已保存到 {best_model_path} (Val Loss: {best_val_loss:.6f})")
             print(f"  - 保存归一化参数: linear_max={g_max:.2f}, log_max={log_params.get('max_log',1.0):.2f}, sqrt_max={global_sqrt_max:.2f}")
+
+            # === 新增：同时保存为 JSON 文件，方便推理时读取 ===
+            try:
+                json_path = os.path.join(RESULTS_FOLDER, "global_norm_params.json")
+                with open(json_path, 'w') as f:
+                    json.dump(global_norm_data, f, indent=4)
+                print(f"✓ 全局归一化参数已同步保存到 JSON: {json_path}")
+            except Exception as e:
+                print(f"保存 JSON 失败: {e}")
         else:
             patience_counter += 1
             print(f"验证损失未改善。耐心值: {patience_counter}/{patience}")

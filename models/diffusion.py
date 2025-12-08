@@ -9,7 +9,7 @@ from config import (
     DIFFUSION_CLIP_EACH_STEP,
     DIFFUSION_FINAL_CLIP_RANGE,
     AUTO_CROP_TO_REF,
-    LAMBDA_GRAD, LAMBDA_FFT,
+    LAMBDA_GRAD, LAMBDA_FFT, LAMBDA_TV,
     DIFFUSION_ETA, DIFFUSION_SAMPLING_STEPS,
 )
 
@@ -140,7 +140,7 @@ class GaussianDiffusion(nn.Module):
         # 3. 模型预测 (预测 x0)
         model_output = self.denoise_model(x_noisy, t, lr_cond=lr_cond, target_hr_size=x_start.shape[-2:])
         
-        # 4. 基础像素损失 (L1) - 保持整体结构
+        # 4. 基础像素损失
         target = x_start
         loss_pixel = F.l1_loss(model_output, target)
         
@@ -157,11 +157,20 @@ class GaussianDiffusion(nn.Module):
             
         pred_h, pred_v = gradient(model_output)
         true_h, true_v = gradient(target)
-        
-        # 梯度的 L1 Loss
         loss_grad = F.l1_loss(pred_h, true_h) + F.l1_loss(pred_v, true_v)
         
-        # B. 频域损失 (FFT Loss) - 强迫恢复高频纹理
+        def compute_tv_loss(img):
+            """
+            简易版 TV Loss，稳定且有效
+            """
+            h_variation = torch.mean(torch.abs(img[:, :, :-1, :] - img[:, :, 1:, :]))
+            w_variation = torch.mean(torch.abs(img[:, :, :, :-1] - img[:, :, :, 1:]))
+            return h_variation + w_variation
+
+        # B. TV Loss (新增：平滑去网格)
+        loss_tv = compute_tv_loss(model_output) # 调用上面定义的新函数
+
+        # C. 频域损失 (FFT Loss) - 强迫恢复高频纹理
         # 将图像转到频域，比较频谱的差异
         fft_pred = torch.fft.fftn(model_output, dim=(-2, -1))
         fft_target = torch.fft.fftn(target, dim=(-2, -1))
@@ -169,14 +178,28 @@ class GaussianDiffusion(nn.Module):
         # 比较实部和虚部 (L1)
         loss_fft = F.l1_loss(torch.real(fft_pred), torch.real(fft_target)) + \
                    F.l1_loss(torch.imag(fft_pred), torch.imag(fft_target))
-        
-        total_loss = loss_pixel + (LAMBDA_GRAD * loss_grad) + (LAMBDA_FFT * loss_fft)
+
+        # C. FFT Loss：轻权重恢复高频，不主导外观
+        # loss_fft = torch.tensor(0.0, device=self.device)
+        # if LAMBDA_FFT > 0:
+        #     fft_pred = torch.fft.fftn(model_output, dim=(-2, -1))
+        #     fft_target = torch.fft.fftn(target, dim=(-2, -1))
+        #     # 仅约束幅度，减少相位带来的不稳定
+        #     loss_fft = F.l1_loss(torch.abs(fft_pred), torch.abs(fft_target))
+
+        # === 组合 Loss ===
+        # 现在的策略：主要是 L1 保证准确，微弱的 Grad 保证轮廓，TV 保证平滑
+        total_loss = loss_pixel + \
+                     (LAMBDA_GRAD * loss_grad) + \
+                     (LAMBDA_FFT * loss_fft) + \
+                     (LAMBDA_TV * loss_tv)
         
         return {
             'loss': total_loss, 
             'loss_pixel': loss_pixel.item(),
             'loss_grad': loss_grad.item(),
-            'loss_fft': loss_fft.item()
+            'loss_fft': loss_fft.item(),
+            'loss_tv': loss_tv.item()
         }
 
     def extract(self, a, t, x_shape):
@@ -204,7 +227,7 @@ class GaussianDiffusion(nn.Module):
         # 4. 反推 x0 (这里目前是标准 DDPM 逻辑)
         pred_x0 = sqrt_recip_cum * (x - sqrt_one_minus * noise_pred)
         # === 🚩【恢复 Clamp】===
-        pred_x0 = torch.clamp(pred_x0, -1.0, 1.0)
+        pred_x0 = torch.clamp(pred_x0, DIFFUSION_FINAL_CLIP_RANGE[0], DIFFUSION_FINAL_CLIP_RANGE[1])
         
         # 5. 计算后验均值
         model_mean = (
@@ -219,7 +242,8 @@ class GaussianDiffusion(nn.Module):
             x_prev = model_mean + torch.sqrt(var_t) * noise
         else:
             x_prev = model_mean
-            
+        if DIFFUSION_CLIP_EACH_STEP:
+            x_prev = torch.clamp(x_prev, DIFFUSION_FINAL_CLIP_RANGE[0], DIFFUSION_FINAL_CLIP_RANGE[1])
         return x_prev
 
     @torch.no_grad()
@@ -235,7 +259,7 @@ class GaussianDiffusion(nn.Module):
         pred_x0 = self.denoise_model(x, t, lr_cond=lr_cond, target_hr_size=target_hr_size)
         
         # 2. 截断数值防止溢出
-        pred_x0 = pred_x0.clamp(-1.0, 1.0)
+        pred_x0 = pred_x0.clamp(DIFFUSION_FINAL_CLIP_RANGE[0], DIFFUSION_FINAL_CLIP_RANGE[1])
 
         if self.use_bbdm:
             # 计算参数
@@ -254,7 +278,8 @@ class GaussianDiffusion(nn.Module):
                 sigma_prev = torch.sqrt(lam_prev * (1 - lam_prev)) * eta
                 noise = torch.randn_like(x)
                 x_prev = x_prev + sigma_prev * noise
-                
+            if DIFFUSION_CLIP_EACH_STEP:
+                x_prev = torch.clamp(x_prev, DIFFUSION_FINAL_CLIP_RANGE[0], DIFFUSION_FINAL_CLIP_RANGE[1])
             return x_prev
         else:
             # Fallback DDIM logic for standard diffusion (simplified)

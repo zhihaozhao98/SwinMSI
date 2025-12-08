@@ -268,9 +268,6 @@ def load_model(model_path, device):
                     file_log_params = {}
                 
                 else:
-                    print("⚠️  模型权重中未找到任何归一化参数")
-                    print("   此模型可能是使用旧版本训练代码生成的")
-                    print("   解决方案同上")
                     file_log_params = {}
                 
                 # 同步其他BBDM参数
@@ -300,8 +297,6 @@ def load_model(model_path, device):
                     if isinstance(params, tuple) and len(params) == 3:
                         min_log, max_log, eps = params
                         print(f"    • {os.path.basename(key)}: [{min_log:.3f}, {max_log:.3f}]")
-            else:
-                print("  ⚠️  无可用的归一化参数")
 
             patch_size_lr = config.get('patch_size_lr', PATCH_SIZE_LR)
             patch_size_hr = config.get('patch_size_hr', PATCH_SIZE_LR * sr_factor)
@@ -768,7 +763,7 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
         print(f"[Log Norm] 使用 Global Log Max: {train_log_max:.2f}")
 
     # === 新增 Sqrt 归一化参数读取 ===
-    MANUAL_TRAIN_MAX = 1485.04
+    MANUAL_TRAIN_MAX = 1550.465
     train_log_max = 1.0
     train_eps = 1e-8
     train_sqrt_max = 1.0
@@ -1355,7 +1350,7 @@ def run_gui_evaluation(args, hr_cube, reference_mzs):
             root.destroy()
             return
     except MemoryError:
-        print("内存不足: 无法加载原始HR文件")
+        print("内存不足: 无法加载原始高分辨率文件")
         messagebox.showerror("内存错误", "系统内存不足，无法加载原始高分辨率文件。\n\n建议:\n1. 关闭其他程序\n2. 增加系统内存\n3. 减少参考m/z数量")
         root.destroy()
         return
@@ -1514,9 +1509,44 @@ def main():
         print(f"  - 扩散随机因子eta: {args.eta if args.eta is not None else DIFFUSION_ETA}")
         print(f"=====================\n")
 
-        # === 新增：读取训练阶段的全局归一化参数（若存在） ===
-        global_norm = load_global_norm_json()
-        # ================================================
+        # === 逻辑优化：归一化参数加载 (合并模式) ===
+        # 1. 以模型权重中的参数为基础 (如果存在)
+        global_norm = global_norm_ckpt if global_norm_ckpt is not None else {}
+        if global_norm_ckpt is not None:
+            print("✓ 已从模型权重加载基础归一化参数")
+
+        # 2. 尝试加载外部 JSON
+        # 策略优化：优先查找模型所在目录，其次查找当前工作目录
+        json_norm = None
+        if args.model:
+            model_dir = os.path.dirname(args.model)
+            json_path_model = os.path.join(model_dir, "global_norm_params.json")
+            json_norm = load_global_norm_json(json_path_model)
+            if json_norm:
+                print(f"✓ 从模型目录加载 JSON: {json_path_model}")
+
+        if json_norm is None:
+            # 回退查找当前目录
+            json_norm = load_global_norm_json("global_norm_params.json")
+            if json_norm:
+                print(f"✓ 从当前目录加载 JSON: global_norm_params.json")
+        
+        # 3. 合并逻辑：外部 JSON 补充/覆盖模型权重
+        #    关键点：如果 JSON 是旧的（只有 linear/log），它不会清除模型权重里的 sqrt_unified
+        if json_norm:
+            print("✓ 合并外部 JSON 参数")
+            for k, v in json_norm.items():
+                global_norm[k] = v
+        
+        # 4. 最终检查
+        if not global_norm:
+            global_norm = None
+            print("⚠️ 未找到任何全局归一化参数 (JSON缺失且模型权重中未保存)")
+        else:
+            keys = list(global_norm.keys())
+            print(f"✓ 最终生效的归一化参数键: {keys}")
+            if 'sqrt_unified' in global_norm:
+                print(f"  - Sqrt Max: {global_norm['sqrt_unified'].get('global_sqrt_max', 'N/A'):.4f}")
 
         # 修改加载参考m/z的逻辑，优化内存清理
         if not args.ref_mz:

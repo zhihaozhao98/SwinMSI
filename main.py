@@ -141,12 +141,21 @@ def parse_args():
     return parser.parse_args()
 
 def save_training_parameters(save_path=None, full_dataset=None, model=None, 
-                            train_losses=None, val_losses=None, test_losses=None):
-    """收集并保存所有训练相关的超参数到CSV文件"""
+                            train_losses=None, val_losses=None, test_losses=None,
+                            loss_type=None, use_mask=None, mask_threshold=None,
+                            no_perceptual=None, light_perceptual=None, use_amp=None,
+                            lambda_grad=None, lambda_fft=None, lambda_tv=None):
+    """收集并保存所有训练相关的超参数到CSV文件，包括损失函数相关参数"""
     if save_path is None:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         save_path = os.path.join(RESULTS_FOLDER, f"training_parameters_{timestamp}.csv")
     
+    # === 导入 config 里的损失参数 ===
+    from config import (
+        LOSS_TYPE, LAMBDA_GRAD, LAMBDA_FFT, LAMBDA_TV,
+        DISABLE_PERCEPTUAL_LOSS, USE_LIGHTWEIGHT_PERCEPTUAL, USE_AUTO_MIXED_PRECISION
+    )
+
     # 收集所有可配置参数
     parameters = {
         # 基础路径配置
@@ -196,6 +205,23 @@ def save_training_parameters(save_path=None, full_dataset=None, model=None,
         "PATCH_LR_MIN_INTENSITY_THRESHOLD": PATCH_LR_MIN_INTENSITY_THRESHOLD,
         "PATCH_LR_MAX_INTENSITY_THRESHOLD": PATCH_LR_MAX_INTENSITY_THRESHOLD,
         
+        # ===== 损失函数相关参数 =====
+        "LAMBDA_GRAD": LAMBDA_GRAD,
+        "LAMBDA_FFT": LAMBDA_FFT,
+        "LAMBDA_TV": LAMBDA_TV,
+        "DISABLE_PERCEPTUAL_LOSS": DISABLE_PERCEPTUAL_LOSS,
+        "USE_LIGHTWEIGHT_PERCEPTUAL": USE_LIGHTWEIGHT_PERCEPTUAL,
+        "USE_AUTO_MIXED_PRECISION": USE_AUTO_MIXED_PRECISION,
+        # 训练时传入的损失相关参数（优先覆盖）
+        "TRAIN_LOSS_TYPE": loss_type if loss_type is not None else LOSS_TYPE,
+        "TRAIN_USE_MASK": use_mask,
+        "TRAIN_MASK_THRESHOLD": mask_threshold,
+        "TRAIN_NO_PERCEPTUAL": no_perceptual,
+        "TRAIN_LIGHT_PERCEPTUAL": light_perceptual,
+        "TRAIN_USE_AMP": use_amp,
+        "TRAIN_LAMBDA_GRAD": lambda_grad if lambda_grad is not None else LAMBDA_GRAD,
+        "TRAIN_LAMBDA_FFT": lambda_fft if lambda_fft is not None else LAMBDA_FFT,
+        "TRAIN_LAMBDA_TV": lambda_tv if lambda_tv is not None else LAMBDA_TV,
         # 时间戳
         "RUN_TIMESTAMP": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     }
@@ -331,11 +357,9 @@ def create_model():
             dropout_rate=DROPOUT_RATE,
             timesteps=DIFFUSION_TIMESTEPS,
             beta_schedule=DIFFUSION_BETA_SCHEDULE,
-            # === 关键修复：传入BBDM配置 ===
             use_bbdm=USE_BBDM,
             model_mean_type=BBDM_MODEL_MEAN_TYPE,
             model_var_type=BBDM_MODEL_VAR_TYPE
-            # ==============================
         )
     return model
 
@@ -999,18 +1023,14 @@ def main():
     
     # 训练模型
     optimizer = optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
-    
     try:
         if USE_DIFFUSION:
-            # === 关键：传入 global_max_log ===
             train_losses, val_losses, test_losses = train_diffusion_model(
                 model, train_dataloader, val_dataloader, optimizer, NUM_EPOCHS, DEVICE, test_dataloader,
                 loss_type=LOSS_TYPE, use_mask=USE_MASK, mask_threshold=MASK_THRESHOLD,
                 no_perceptual=NO_PERCEPTUAL, light_perceptual=LIGHT_PERCEPTUAL,
                 use_amp=USE_AMP, scaler=scaler, debug=args.debug,
-                # 关键：从数据集获取全局归一化参数
                 global_max_log=getattr(full_dataset, 'global_max_log', None))
-            # ===================================
         else:
             train_losses, val_losses, test_losses = train_model(
                 model, train_dataloader, val_dataloader, optimizer, NUM_EPOCHS, DEVICE, test_dataloader,
@@ -1031,10 +1051,15 @@ def main():
     loss_plot_path = os.path.join(RESULTS_FOLDER, f"training_loss_curves_x{CURRENT_STAGE}.png")
     plot_loss_curves(train_losses, val_losses, test_losses, loss_plot_path)
     
-    # 保存训练参数（传入所需对象）
-    save_training_parameters(full_dataset=full_dataset, model=model,
-                           train_losses=train_losses, val_losses=val_losses,
-                           test_losses=test_losses)
+    # 保存训练参数（传入损失相关参数）
+    save_training_parameters(
+        full_dataset=full_dataset, model=model,
+        train_losses=train_losses, val_losses=val_losses,
+        test_losses=test_losses,
+        loss_type=LOSS_TYPE, use_mask=USE_MASK, mask_threshold=MASK_THRESHOLD,
+        no_perceptual=NO_PERCEPTUAL, light_perceptual=LIGHT_PERCEPTUAL, use_amp=USE_AMP,
+        lambda_grad=None, lambda_fft=None, lambda_tv=None
+    )
     print("--- 脚本执行完毕 ---")
 
 if __name__ == '__main__':
