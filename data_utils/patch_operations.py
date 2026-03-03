@@ -4,7 +4,7 @@ from config import (PATCH_LR_MIN_NONZERO_RATIO, PATCH_LR_MIN_INTENSITY_THRESHOLD
                     PATCH_LR_MAX_INTENSITY_THRESHOLD, PATCH_MIN_CONNECTED_COMPONENT_SIZE, PATCH_MIN_MAX_COMPONENT_RATIO)
 
 def patch_has_sufficient_data(patch, min_nonzero_ratio, min_intensity_threshold, max_intensity_threshold, 
-                              min_connected_component_size=50, connectivity=1, min_max_component_ratio=0.1):
+                              min_connected_component_size=50, connectivity=1, min_max_component_ratio=0.3):
     """
     判断patch是否有效：基于非零比例、强度和连通性。
     
@@ -15,7 +15,7 @@ def patch_has_sufficient_data(patch, min_nonzero_ratio, min_intensity_threshold,
         max_intensity_threshold: 最大强度阈值
         min_connected_component_size: 最小连通组件大小（像素数）
         connectivity: 连通性（1=4连通，2=8连通）
-        min_max_component_ratio: 最大连通组件占总信号像素的最小比例（默认0.1，即10%）
+        min_max_component_ratio: 最大连通组件占总信号像素的最小比例（默认0.3，即30%）
     
     返回: bool
     """

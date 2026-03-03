@@ -60,66 +60,74 @@ def pair_files(lr_folder, hr_folder, lr_suffix):
     print(f"找到 {len(file_pairs)} 对HR/LR文件对，跳过了 {skipped_files} 个找不到匹配的LR文件。")
     return file_pairs
 
+def prepare_reference_mzs(reference_mzs, mz_tolerance=0.05):
+    """
+    将参考 m/z 做一次性去重/聚类，保证全流程 HR/LR/不同文件使用同一套通道定义。
+    返回: np.ndarray(float32), 已排序
+    """
+    ref = np.asarray(reference_mzs, dtype=np.float64)
+    ref = ref[np.isfinite(ref)]
+    if ref.size == 0:
+        return np.array([], dtype=np.float32)
+
+    ref = np.sort(ref)
+
+    # 用 DBSCAN 把“距离<=mz_tolerance”的点合并为一个通道
+    from sklearn.cluster import DBSCAN
+    clustering = DBSCAN(eps=float(mz_tolerance), min_samples=1).fit(ref.reshape(-1, 1))
+
+    out = []
+    for label in np.unique(clustering.labels_):
+        pts = ref[clustering.labels_ == label]
+        out.append(float(np.mean(pts)))
+    out = np.array(out, dtype=np.float32)
+    out.sort()
+    return out
+
 def load_imzml_to_cube(imzml_path, reference_mzs, mz_tolerance=0.05):
-    """加载imzML文件到3D数据立方体（增强调试版本）"""
+    """加载imzML文件到3D数据立方体（修复：通道定义不再在函数内变化）"""
     try:
         parser = ImzMLParser(imzml_path)
         coordinates = parser.coordinates
-        
-        # === 新增：数据统计 ===
+
         print(f"\n=== 加载文件: {os.path.basename(imzml_path)} ===")
-        sample_intensities = []
-        # =====================
-        
+
         # 获取图像尺寸
         max_x = max(coord[0] for coord in coordinates)
         min_x = min(coord[0] for coord in coordinates)
         max_y = max(coord[1] for coord in coordinates)
         min_y = min(coord[1] for coord in coordinates)
-        
+
         width = max_x - min_x + 1
         height = max_y - min_y + 1
-        num_channels = len(reference_mzs)
-        
-        # 初始化立方体
+
+        reference_mzs = np.asarray(reference_mzs, dtype=np.float32)
+        num_channels = int(reference_mzs.size)
+
         cube = np.zeros((height, width, num_channels), dtype=np.float32)
-        
-        # 使用DBSCAN聚类参考m/z
-        from sklearn.cluster import DBSCAN
-        ref_mzs_sorted = np.sort(reference_mzs)
-        clustering = DBSCAN(eps=mz_tolerance, min_samples=1).fit(ref_mzs_sorted.reshape(-1, 1))
-        
-        unique_labels = np.unique(clustering.labels_)
-        clustered_ref_mzs = []
-        for label in unique_labels:
-            if label != -1:
-                cluster_points = ref_mzs_sorted[clustering.labels_ == label]
-                clustered_ref_mzs.append(np.mean(cluster_points))
-        
-        reference_mzs = np.array(clustered_ref_mzs)
-        
+
+        sample_intensities = []
+
         # 填充立方体
-        for idx, (x, y, z) in enumerate(tqdm(coordinates, desc=f"Loading {os.path.basename(imzml_path)}")):
+        for idx, coord in enumerate(tqdm(coordinates, desc=f"Loading {os.path.basename(imzml_path)}")):
+            # 兼容 (x,y) 与 (x,y,z)
+            if len(coord) == 2:
+                x, y = coord
+            else:
+                x, y, _z = coord
+
             mzs, intensities = parser.getspectrum(idx)
-            
-            # === 新增：采样光谱强度 ===
-            if idx < 100 and len(intensities) > 0:  # 采样前100个光谱
+
+            if idx < 100 and len(intensities) > 0:
                 sample_intensities.extend(intensities[intensities > 0][:100])
-            # =========================
-            
+
+            # 逐参考 m/z 匹配（保持你原逻辑：取 max）
             for ref_idx, ref_mz in enumerate(reference_mzs):
                 mask = np.abs(mzs - ref_mz) <= mz_tolerance
                 if np.any(mask):
-                    # === 关键检查：是否错误累加 ===
-                    matched_intensities = intensities[mask]
-                    # 正确：取最大值或平均值
-                    value = np.max(matched_intensities)  # 或 np.mean(matched_intensities)
-                    # 错误示例：cube[...] += value (会导致重复累加)
-                    # ===============================
-                    
-                    cube[y - min_y, x - min_x, ref_idx] = value
-        
-        # === 新增：输出统计信息 ===
+                    cube[y - min_y, x - min_x, ref_idx] = np.max(intensities[mask])
+
+        # 统计信息（保留）
         if sample_intensities:
             sample_array = np.array(sample_intensities)
             print(f"  采样光谱统计 (前100个):")
@@ -128,19 +136,18 @@ def load_imzml_to_cube(imzml_path, reference_mzs, mz_tolerance=0.05):
             print(f"    - 平均值: {sample_array.mean():.2e}")
             print(f"    - 中位数: {np.median(sample_array):.2e}")
             print(f"    - 99%分位: {np.percentile(sample_array, 99):.2e}")
-        
+
         cube_non_zero = cube[cube > 0]
-        if len(cube_non_zero) > 0:
+        if cube_non_zero.size > 0:
             print(f"  立方体统计:")
-            print(f"    - 非零值数量: {len(cube_non_zero):,}")
+            print(f"    - 非零值数量: {cube_non_zero.size:,}")
             print(f"    - 最小值: {cube_non_zero.min():.2e}")
             print(f"    - 最大值: {cube_non_zero.max():.2e}")
             print(f"    - 平均值: {cube_non_zero.mean():.2e}")
             print(f"    - 中位数: {np.median(cube_non_zero):.2e}")
-        # ==========================
-        
+
         return cube, height, width
-        
+
     except Exception as e:
         print(f"加载imzML文件时出错: {e}")
         import traceback

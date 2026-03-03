@@ -4,14 +4,77 @@ import torch.nn.functional as F
 import numpy as np
 from tqdm import tqdm
 import math
-# 新增导入
+
+# 从 config 导入配置，保持灵活性
 from config import (
     DIFFUSION_CLIP_EACH_STEP,
     DIFFUSION_FINAL_CLIP_RANGE,
     AUTO_CROP_TO_REF,
-    LAMBDA_GRAD, LAMBDA_FFT, LAMBDA_TV,
-    DIFFUSION_ETA, DIFFUSION_SAMPLING_STEPS,
+    LAMBDA_GRAD, 
+    LAMBDA_FFT, 
+    LAMBDA_TV, 
+    LAMBDA_DS,
+    LAMBDA_X0,
+    LAMBDA_NOISE,
+    DIFFUSION_ETA, 
+    DIFFUSION_SAMPLING_STEPS,
+    USE_BBDM,
+    NORM_STRATEGY,
+    # [新增] DS loss 退化一致性参数
+    DS_PSF_KERNEL_SIZE,
+    DS_PSF_SIGMA,
+    DS_DOWNSAMPLE_MODE,
+    DS_DOWNSAMPLE_ALIGN_CORNERS,
+    # [新增] loss mask 配置
+    LOSS_MASK_LR01_THRESHOLD,
+    LOSS_MASK_BLUR_KERNEL_SIZE,
+    LOSS_MASK_BLUR_SIGMA,
+    LAMBDA_BG,
+    DIFFUSION_LOSS_EVAL_NOISE_SEED,
+    DIFFUSION_LOSS_MODE,
 )
+
+def _get_group_num(channels: int, num_groups: int = 32) -> int:
+    if channels % num_groups == 0:
+        return num_groups
+    for g in (16, 8, 4, 2, 1):
+        if channels % g == 0:
+            return g
+    return 1
+
+def _infer_dropout_p(module: nn.Module) -> float:
+    for m in module.modules():
+        if isinstance(m, nn.Dropout):
+            return float(m.p)
+    return 0.0
+
+class _IncResBlock(nn.Module):
+    """
+    避免 circular import：在 diffusion.py 内提供一个“ResBlock 等价入口块”
+    让 base_unet.inc 能从 65ch 开始吃条件特征。
+    """
+    def __init__(self, in_channels: int, out_channels: int, dropout_p: float = 0.0):
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.out_channels = int(out_channels)
+
+        self.in_layers = nn.Sequential(
+            nn.GroupNorm(num_groups=_get_group_num(self.in_channels), num_channels=self.in_channels, eps=1e-6, affine=True),
+            nn.SiLU(),
+            nn.Conv2d(self.in_channels, self.out_channels, 3, padding=1),
+        )
+        self.out_layers = nn.Sequential(
+            nn.GroupNorm(num_groups=_get_group_num(self.out_channels), num_channels=self.out_channels, eps=1e-6, affine=True),
+            nn.SiLU(),
+            nn.Dropout(p=float(dropout_p)),
+            nn.Conv2d(self.out_channels, self.out_channels, 3, padding=1),
+        )
+        self.skip = nn.Conv2d(self.in_channels, self.out_channels, 1) if self.in_channels != self.out_channels else nn.Identity()
+
+    def forward(self, x):
+        h = self.in_layers(x)
+        h = self.out_layers(h)
+        return self.skip(x) + h
 
 class GaussianDiffusion(nn.Module):
     """
@@ -28,7 +91,7 @@ class GaussianDiffusion(nn.Module):
         beta_end=2e-2,
         # === 新增BBDM参数 ===
         use_bbdm=False,
-        model_mean_type='epsilon',
+        model_mean_type='pred_x0',
         model_var_type='fixed_small'
         # ===================
     ):
@@ -124,83 +187,211 @@ class GaussianDiffusion(nn.Module):
         v_grad = torch.abs(img[:, :, :-1, :] - img[:, :, 1:, :])
         return h_grad, v_grad
 
+    def _gaussian_blur2d_constant(self, x, kernel_size: int, sigma: float):
+        """
+        Constant(0) padding 的 Gaussian blur，更贴近 scipy.ndimage.gaussian_filter(mode='constant').
+        x: [B,C,H,W]
+        """
+        k = int(kernel_size)
+        if k <= 1:
+            return x
+        if (k % 2) == 0:
+            k = k + 1
+        s = float(sigma)
+        if s <= 0:
+            return x
+
+        # 1D kernel
+        half = k // 2
+        t = torch.arange(-half, half + 1, device=x.device, dtype=x.dtype)
+        g = torch.exp(-0.5 * (t / s) ** 2)
+        g = g / (g.sum() + 1e-12)
+
+        # separable: horiz then vert
+        B, C, H, W = x.shape
+        pad = (half, half, half, half)
+        x_pad = F.pad(x, pad, mode="constant", value=0.0)
+
+        g_h = g.view(1, 1, 1, k).repeat(C, 1, 1, 1)
+        g_v = g.view(1, 1, k, 1).repeat(C, 1, 1, 1)
+
+        y = F.conv2d(x_pad, g_h, bias=None, stride=1, padding=0, groups=C)
+        y = F.conv2d(y, g_v, bias=None, stride=1, padding=0, groups=C)
+        return y
+
     def p_losses(self, x_start, t, lr_cond, noise=None, loss_type_override=None, **kwargs):
         """
         训练损失函数 - 增强版 (解决模糊问题)
         """
+        deterministic_eval = bool(kwargs.get('deterministic_eval', False))
+        noise_seed = int(kwargs.get('noise_seed', DIFFUSION_LOSS_EVAL_NOISE_SEED))
+
         if noise is None:
-            noise = torch.randn_like(x_start)
-            
-        # 1. 生成 LR 上采样作为条件 y (BBDM 终点)
-        lr_upscaled = F.interpolate(lr_cond, size=x_start.shape[2:], mode='bilinear', align_corners=False)
-        
-        # 2. 加噪得到 x_t (BBDM 混合状态)
+            if deterministic_eval:
+                generator = torch.Generator(device=x_start.device)
+                generator.manual_seed(noise_seed)
+                noise = torch.randn(
+                    x_start.shape,
+                    generator=generator,
+                    device=x_start.device,
+                    dtype=x_start.dtype,
+                )
+            else:
+                noise = torch.randn_like(x_start)
+
+        # ✅ BBDM 条件 y：用 bicubic（更贴近 zoom(order=3)）
+        lr_upscaled = F.interpolate(lr_cond, size=x_start.shape[2:], mode='bicubic', align_corners=False)
+
         x_noisy = self.q_sample(x_start, t, noise=noise, y=lr_upscaled)
-        
-        # 3. 模型预测 (预测 x0)
         model_output = self.denoise_model(x_noisy, t, lr_cond=lr_cond, target_hr_size=x_start.shape[-2:])
-        
-        # 4. 基础像素损失
+
         target = x_start
-        loss_pixel = F.l1_loss(model_output, target)
-        
-        # ============================================================
-        # === 新增：抗模糊损失项 (Anti-Blur Losses) ===
-        # ============================================================
-        
-        # A. 梯度损失 (Gradient Loss) - 强迫边缘锐利
-        # 计算 x (水平) 和 y (垂直) 方向的梯度
-        def gradient(img):
-            h_grad = torch.abs(img[:, :, :, :-1] - img[:, :, :, 1:])
-            v_grad = torch.abs(img[:, :, :-1, :] - img[:, :, 1:, :])
-            return h_grad, v_grad
-            
-        pred_h, pred_v = gradient(model_output)
-        true_h, true_v = gradient(target)
-        loss_grad = F.l1_loss(pred_h, true_h) + F.l1_loss(pred_v, true_v)
-        
-        def compute_tv_loss(img):
-            """
-            简易版 TV Loss，稳定且有效
-            """
-            h_variation = torch.mean(torch.abs(img[:, :, :-1, :] - img[:, :, 1:, :]))
-            w_variation = torch.mean(torch.abs(img[:, :, :, :-1] - img[:, :, :, 1:]))
-            return h_variation + w_variation
 
-        # B. TV Loss (新增：平滑去网格)
-        loss_tv = compute_tv_loss(model_output) # 调用上面定义的新函数
+        # === Run16 稳态分支：纯 MSE（保留其余路径以便回退对比） ===
+        if str(DIFFUSION_LOSS_MODE).lower() == 'pure_mse':
+            pred = torch.clamp(model_output, DIFFUSION_FINAL_CLIP_RANGE[0], DIFFUSION_FINAL_CLIP_RANGE[1])
+            loss_mse = F.mse_loss(pred, target)
+            return {
+                'loss': loss_mse,
+                'loss_pixel': float(loss_mse.detach().item()),
+                'loss_fg': 0.0,
+                'loss_bg': 0.0,
+                'loss_grad': 0.0,
+                'loss_fft': 0.0,
+                'loss_tv': 0.0,
+                'loss_ds': 0.0
+            }
 
-        # C. 频域损失 (FFT Loss) - 强迫恢复高频纹理
-        # 将图像转到频域，比较频谱的差异
-        fft_pred = torch.fft.fftn(model_output, dim=(-2, -1))
-        fft_target = torch.fft.fftn(target, dim=(-2, -1))
+        # 统一映射到 [0,1]
+        pred01 = torch.clamp((model_output + 1.0) * 0.5, 0.0, 1.0)
+        tgt01  = torch.clamp((target + 1.0) * 0.5, 0.0, 1.0)
+        lr01   = torch.clamp((lr_cond + 1.0) * 0.5, 0.0, 1.0)
+
+        threshold = float(LOSS_MASK_LR01_THRESHOLD) 
         
-        # 比较实部和虚部 (L1)
-        loss_fft = F.l1_loss(torch.real(fft_pred), torch.real(fft_target)) + \
-                   F.l1_loss(torch.imag(fft_pred), torch.imag(fft_target))
-
-        # C. FFT Loss：轻权重恢复高频，不主导外观
-        # loss_fft = torch.tensor(0.0, device=self.device)
-        # if LAMBDA_FFT > 0:
-        #     fft_pred = torch.fft.fftn(model_output, dim=(-2, -1))
-        #     fft_target = torch.fft.fftn(target, dim=(-2, -1))
-        #     # 仅约束幅度，减少相位带来的不稳定
-        #     loss_fft = F.l1_loss(torch.abs(fft_pred), torch.abs(fft_target))
-
-        # === 组合 Loss ===
-        # 现在的策略：主要是 L1 保证准确，微弱的 Grad 保证轮廓，TV 保证平滑
-        total_loss = loss_pixel + \
-                     (LAMBDA_GRAD * loss_grad) + \
-                     (LAMBDA_FFT * loss_fft) + \
-                     (LAMBDA_TV * loss_tv)
+        # 1. 找出 LR 中的前景
+        lr_mask_base = (lr01 > threshold).float()
+        lr_mask_up = F.interpolate(lr_mask_base, size=pred01.shape[-2:], mode='nearest')
         
-        return {
-            'loss': total_loss, 
+        # 2. 找出 HR (Target) 中的前景
+        hr_mask_base = (tgt01 > threshold).float()
+        
+        # 3. 取并集！(只要 LR 放大后有信号，或者真实 HR 有信号，都算前景)
+        combined_mask = torch.max(lr_mask_up, hr_mask_base)
+        
+        # 4. 软化边缘 (保留你的 Gaussian Blur 逻辑，这很好)
+        hr_mask = self._gaussian_blur2d_constant(
+            combined_mask,
+            kernel_size=int(LOSS_MASK_BLUR_KERNEL_SIZE),
+            sigma=float(LOSS_MASK_BLUR_SIGMA)
+        ).clamp(0.0, 1.0)
+
+        def masked_l1(a, b, m, eps=1e-8):
+            return (torch.abs(a - b) * m).sum() / (m.sum() + eps)
+
+        # ✅ 像素损失：前景为主 + 背景弱约束
+        loss_fg = masked_l1(model_output, target, hr_mask)
+        bg_mask = (1.0 - hr_mask)
+        loss_bg = masked_l1(model_output, target, bg_mask)
+
+        # 背景权重从 config 读取（原硬编码 0.01 导致边缘线框伪影）
+        loss_pixel = loss_fg + (LAMBDA_BG * loss_bg)
+
+        # 2) DS 计算：仅当权重 > 0 时计算，节省显存与算力
+        if LAMBDA_DS > 0:
+            sr_blurred = self._gaussian_blur2d_constant(
+                pred01,
+                kernel_size=int(DS_PSF_KERNEL_SIZE),
+                sigma=float(DS_PSF_SIGMA)
+            )
+            sr_downsampled01 = F.interpolate(
+                sr_blurred,
+                size=lr01.shape[-2:],
+                mode=str(DS_DOWNSAMPLE_MODE),
+                align_corners=bool(DS_DOWNSAMPLE_ALIGN_CORNERS) if str(DS_DOWNSAMPLE_MODE) in ("bilinear", "bicubic", "trilinear") else None
+            )
+            loss_ds = masked_l1(sr_downsampled01, lr01, lr_mask_base)
+        else:
+            loss_ds = torch.zeros((), device=target.device, dtype=target.dtype)
+
+        # 3) Grad：梯度张量会缩一格，mask 也要对齐
+        def gradient(img01):
+            h = torch.abs(img01[:, :, :, :-1] - img01[:, :, :, 1:])
+            v = torch.abs(img01[:, :, :-1, :] - img01[:, :, 1:, :])
+            return h, v
+
+        pred_h, pred_v = gradient(pred01)
+        true_h, true_v = gradient(tgt01)
+        mask_h = hr_mask[:, :, :, :-1] * hr_mask[:, :, :, 1:]
+        mask_v = hr_mask[:, :, :-1, :] * hr_mask[:, :, 1:, :]
+        loss_grad = masked_l1(pred_h, true_h, mask_h) + masked_l1(pred_v, true_v, mask_v)
+
+        # 4) FFT：用软 mask 抑制背景主导
+        fft_pred = torch.fft.fftn(pred01 * hr_mask, dim=(-2, -1))
+        fft_tgt  = torch.fft.fftn(tgt01  * hr_mask, dim=(-2, -1))
+        loss_fft = F.l1_loss(torch.abs(fft_pred), torch.abs(fft_tgt))
+
+        # TV：仅当权重 > 0 时计算，避免 LAMBDA_TV=0 时白白浪费 GPU 算力
+        if LAMBDA_TV > 0:
+            def compute_tv_loss_masked(img, mask, eps=1e-8):
+                mask_h = mask[:, :, :-1, :] * mask[:, :, 1:, :]
+                mask_v = mask[:, :, :, :-1] * mask[:, :, :, 1:]
+                h_var = (torch.abs(img[:, :, :-1, :] - img[:, :, 1:, :]) * mask_h).sum() / (mask_h.sum() + eps)
+                w_var = (torch.abs(img[:, :, :, :-1] - img[:, :, :, 1:]) * mask_v).sum() / (mask_v.sum() + eps)
+                return h_var + w_var
+            loss_tv = compute_tv_loss_masked(model_output, hr_mask)
+        else:
+            loss_tv = torch.tensor(0.0, device=model_output.device)
+
+        # === 新增：动态权重调度 (Time-dependent Weighting) ===
+        # T = self.timesteps (1000)
+        # t 是当前时间步 (0~999), t越小越接近 HR
+        
+        # 归一化时间 t_norm: 0 (HR) -> 1 (LR)
+        t_norm = t.float() / self.timesteps
+        t_norm = t_norm.clamp(0.0, 1.0)
+
+        # 1. DS 权重：在噪声大时(LR端)最重要，接近HR时减弱，防止抑制细节
+        # 调度：1.0 -> 0.2
+        w_ds_dynamic = 0.2 + 0.8 * t_norm 
+        
+        # 2. 细节权重 (Grad/FFT)：在接近HR时最重要，噪声大时没意义
+        # 调度：1.0 -> 0.1
+        w_detail_dynamic = 1.0 - 0.9 * t_norm
+
+        # 应用动态权重
+        # 注意：这里乘上 config 里的基础系数
+        cur_lambda_ds   = LAMBDA_DS   * w_ds_dynamic
+        cur_lambda_grad = LAMBDA_GRAD * w_detail_dynamic
+        cur_lambda_fft  = LAMBDA_FFT  * w_detail_dynamic
+        
+        # 计算总 Loss (DS项要取平均，因为它是个向量)
+        # 注意：w_ds_dynamic 是一个 [Batch] 大小的向量，masked_l1 返回的是标量，
+        # 所以这里用 mean() 来取平均权重
+        total_loss = (LAMBDA_X0 * loss_pixel) + \
+                     (cur_lambda_grad.mean() * loss_grad) + \
+                     (cur_lambda_fft.mean() * loss_fft)
+
+        # [修复] TV 和 DS 之前只计算了但没有加入 total_loss
+        if LAMBDA_TV > 0:
+            total_loss = total_loss + (LAMBDA_TV * loss_tv)
+        if LAMBDA_DS > 0:
+            total_loss = total_loss + (cur_lambda_ds.mean() * loss_ds)
+
+        # 只返回实际启用的损失项，避免日志输出冗余的 =0.000000
+        result = {
+            'loss': total_loss,
             'loss_pixel': loss_pixel.item(),
+            'loss_fg': loss_fg.item(),
+            'loss_bg': loss_bg.item(),
             'loss_grad': loss_grad.item(),
             'loss_fft': loss_fft.item(),
-            'loss_tv': loss_tv.item()
         }
+        if LAMBDA_TV > 0:
+            result['loss_tv'] = loss_tv.item()
+        if LAMBDA_DS > 0:
+            result['loss_ds'] = loss_ds.item()
+        return result
 
     def extract(self, a, t, x_shape):
         """提取系数并reshape为 [B, 1, 1, 1] 以便广播"""
@@ -215,27 +406,21 @@ class GaussianDiffusion(nn.Module):
         DDPM采样 (标准反向过程)
         """
         # 1. 准备 BBDM 所需的 y (虽然标准 DDPM 公式不用，但为了兼容性保留或用于后续扩展)
-        lr_upscaled = F.interpolate(lr_cond, size=x.shape[2:], mode='bilinear', align_corners=False)
+        lr_upscaled = F.interpolate(lr_cond, size=x.shape[2:], mode='bicubic', align_corners=False)
         
-        # 2. 预测噪声 (✅ 关键修改: 传入 lr_cond 用于 PixelShuffle)
-        noise_pred = self.denoise_model(x, t, lr_cond=lr_cond, target_hr_size=target_hr_size)
-        
-        # 3. 提取系数
-        sqrt_one_minus = self.extract(self.sqrt_one_minus_alphas_cumprod, t, x.shape)
-        sqrt_recip_cum = self.extract(self.sqrt_recip_alphas_cumprod, t, x.shape)
-        
-        # 4. 反推 x0 (这里目前是标准 DDPM 逻辑)
-        pred_x0 = sqrt_recip_cum * (x - sqrt_one_minus * noise_pred)
-        # === 🚩【恢复 Clamp】===
+        # 2. 由于训练目标是 pred_x0，这里直接把模型输出视为 x0 预测
+        pred_x0 = self.denoise_model(x, t, lr_cond=lr_cond, target_hr_size=target_hr_size)
+
+        # 3. 截断数值防止溢出
         pred_x0 = torch.clamp(pred_x0, DIFFUSION_FINAL_CLIP_RANGE[0], DIFFUSION_FINAL_CLIP_RANGE[1])
         
-        # 5. 计算后验均值
+        # 4. 计算后验均值
         model_mean = (
             self.extract(self.posterior_mean_coef1, t, x.shape) * pred_x0 +
             self.extract(self.posterior_mean_coef2, t, x.shape) * x
         )
         
-        # 6. 加入随机项 (Langevin 动力学)
+        # 5. 加入随机项 (Langevin 动力学)
         if t_index > 0:
             var_t = self.extract(self.posterior_variance, t, x.shape)
             noise = torch.randn_like(x)
@@ -253,7 +438,7 @@ class GaussianDiffusion(nn.Module):
         """
         if eta is None: eta = self.eta
         
-        lr_up = F.interpolate(lr_cond, size=x.shape[2:], mode='bilinear', align_corners=False)
+        lr_up = F.interpolate(lr_cond, size=x.shape[2:], mode='bicubic', align_corners=False)
         
         # 1. 模型直接输出预测的 x0
         pred_x0 = self.denoise_model(x, t, lr_cond=lr_cond, target_hr_size=target_hr_size)
@@ -319,12 +504,9 @@ class GaussianDiffusion(nn.Module):
         b = shape[0]; device = self.device
 
         if self.use_bbdm:
-            # 此时 t=T, lambda=0. x_T = y.
-            y = F.interpolate(lr_cond, size=shape[2:], mode='bilinear', align_corners=False)
-            
-            # 起始点直接就是 y (LR图像)
-            # 不需要加随机噪声，或者加极小一点点作为扰动
-            img = y.clone() 
+            # ✅ 用 bicubic 作为 y
+            y = F.interpolate(lr_cond, size=shape[2:], mode='bicubic', align_corners=False)
+            img = start_image.clone() if start_image is not None else y.clone()
         else:
             img = torch.randn(shape, device=device)
 
@@ -368,7 +550,7 @@ class GaussianDiffusion(nn.Module):
             if sampler == 'ddpm':
                 print("BBDM不支持ddpm，切换到ddim")
                 sampler = 'ddim'
-            start_image = F.interpolate(lr_norm, size=target_hr_size, mode='bilinear', align_corners=False)
+            start_image = F.interpolate(lr_norm, size=target_hr_size, mode='bicubic', align_corners=False)
             hr_norm = self.p_sample_loop_ddim(
                 hr_shape, lr_norm, num_sampling_steps, eta=eta,
                 verbose=verbose, target_hr_size=target_hr_size, start_image=start_image
@@ -408,97 +590,122 @@ class SinusoidalPositionEmbeddings(nn.Module):
         return embeddings
 
 class ConditionedUNet(nn.Module):
-    def __init__(self, base_unet, time_embedding_dim=256, upscale_factor=4): 
-        # 注意：这里的 upscale_factor 专门用于 lr_encoder
+    def __init__(self, base_unet, time_embedding_dim=256, upscale_factor=4):
         super().__init__()
         self.base_unet = base_unet
-        
-        # 1. 构建 LR 编码器 (使用传入的 4倍)
+        self.upscale_factor = 1  # UNet 主体等尺输出（HR resolution）
+
+        # ============================================================
+        # 【重大修改】LR 编码器：Resize (bicubic) + Conv，输出 64 通道，避免 PixelShuffle 棋盘格 & 1ch 瓶颈
+        # ============================================================
         self.lr_encoder = nn.Sequential(
-            nn.Conv2d(1, 64, 3, 1, 1), 
+            nn.Conv2d(1, 64, 3, 1, 1),
             nn.LeakyReLU(0.2, inplace=True),
             nn.Conv2d(64, 64, 3, 1, 1),
             nn.LeakyReLU(0.2, inplace=True),
-            nn.Conv2d(64, 64 * (upscale_factor ** 2), 3, 1, 1),
-            nn.PixelShuffle(upscale_factor), 
-            nn.Conv2d(64, 1, 3, 1, 1)
+            nn.Conv2d(64, 64, 3, 1, 1),
         )
 
-        self.upscale_factor = 1 
-        print(f"[ConditionedUNet] LR编码器放大倍数: {upscale_factor}x (PixelShuffle), SR输出头放大倍数: 1x (Identity)")
+        # ===== 核心修复：替换 base_unet.inc，使其直接接收 65ch（不再 adapter 压缩）=====
+        old_inc = getattr(self.base_unet, "inc", None)
+        old_in = int(getattr(old_inc, "in_channels", 2)) if old_inc is not None else 2
+        old_out = int(getattr(old_inc, "out_channels", 32)) if old_inc is not None else 32
+        drop_p = _infer_dropout_p(old_inc) if old_inc is not None else 0.0
 
+        self.base_unet.inc = _IncResBlock(in_channels=65, out_channels=old_out, dropout_p=drop_p)
+        print(f"[ConditionedUNet] BaseUNet入口层改造: {old_in}ch -> 65ch (out={old_out}, dropout={drop_p})；已移除 input_adapter 瓶颈")
+        # =====================================================================
+
+        # 时间嵌入 MLP（保持）
         self.time_mlp = nn.Sequential(
             SinusoidalPositionEmbeddings(time_embedding_dim),
             nn.Linear(time_embedding_dim, time_embedding_dim),
             nn.GELU(),
             nn.Linear(time_embedding_dim, time_embedding_dim)
         )
-        self.time_projections = nn.ModuleDict({
-            'down1': nn.Linear(time_embedding_dim, 64), 'down2': nn.Linear(time_embedding_dim, 128),
-            'down3': nn.Linear(time_embedding_dim, 256), 'down4': nn.Linear(time_embedding_dim, 512),
-            'bottleneck': nn.Linear(time_embedding_dim, 1024), 'up1': nn.Linear(time_embedding_dim, 512),
-            'up2': nn.Linear(time_embedding_dim, 256), 'up3': nn.Linear(time_embedding_dim, 128),
-            'up4': nn.Linear(time_embedding_dim, 64)
-        })
-        self.sr_head = self._build_sr_head()
+        
+        # 动态获取各层通道数，适配不同宽度的 UNet (如 32 vs 64 起始通道)
+        c_inc = self._get_out_channels(self.base_unet.inc)
+        c_down1 = self._get_out_channels(base_unet.down1)
+        c_down2 = self._get_out_channels(base_unet.down2)
+        c_down3 = self._get_out_channels(base_unet.down3)
+        c_down4 = self._get_out_channels(base_unet.down4)
+        c_up1 = self._get_out_channels(base_unet.up1)
+        c_up2 = self._get_out_channels(base_unet.up2)
+        c_up3 = self._get_out_channels(base_unet.up3)
+        c_up4 = self._get_out_channels(base_unet.up4)
 
-    def _build_sr_head(self):
-        if self.upscale_factor == 1:
-            return nn.Identity()
-        layers = []
-        factor = int(self.upscale_factor)
-        in_ch = 64
-        while factor > 1:
-            layers += [
-                nn.Conv2d(in_ch, 4 * in_ch, kernel_size=3, padding=1, bias=True),
-                nn.PixelShuffle(2),
-                nn.SiLU(inplace=True),
-            ]
-            factor //= 2
-        return nn.Sequential(*layers)
+        self.time_projections = nn.ModuleDict({
+            'down1': nn.Linear(time_embedding_dim, c_inc),
+            'down2': nn.Linear(time_embedding_dim, c_down1),
+            'down3': nn.Linear(time_embedding_dim, c_down2),
+            'down4': nn.Linear(time_embedding_dim, c_down3),
+            'bottleneck': nn.Linear(time_embedding_dim, c_down4),
+            'up1': nn.Linear(time_embedding_dim, c_up1),
+            'up2': nn.Linear(time_embedding_dim, c_up2),
+            'up3': nn.Linear(time_embedding_dim, c_up3),
+            'up4': nn.Linear(time_embedding_dim, c_up4)
+        })
+        
+        self.sr_head = nn.Identity()
+
+    def _get_out_channels(self, module):
+        """辅助函数：动态获取模块的输出通道数"""
+        # 遍历寻找最后一个 Conv2d
+        for m in reversed(list(module.modules())):
+            if isinstance(m, nn.Conv2d):
+                return m.out_channels
+        # 如果没有 Conv2d，尝试寻找 Linear
+        for m in reversed(list(module.modules())):
+            if isinstance(m, nn.Linear):
+                return m.out_features
+        # 默认回退
+        raise ValueError(f"无法自动确定模块 {type(module).__name__} 的输出通道数，请检查模型结构")
 
     def forward(self, x, t, lr_cond, target_hr_size=None):
-        lr_feature = self.lr_encoder(lr_cond)
-        t_emb = self.time_mlp(t)
-        if lr_feature.shape[-2:] != x.shape[-2:]:
-             lr_feature = F.interpolate(lr_feature, size=x.shape[-2:], mode='bilinear')
+        # 1) Resize: LR -> HR (bicubic，避免棋盘格)
+        lr_up = F.interpolate(lr_cond, size=x.shape[-2:], mode='bicubic', align_corners=False)
 
-        # 2. 拼接条件
+        # 2) LR特征: 1ch -> 64ch
+        lr_feature = self.lr_encoder(lr_up)
+
+        # 3) 直接拼接成 65ch（不再 input_adapter）
         model_input = torch.cat([x, lr_feature], dim=1)
-        # U-Net 编码器
-        x1 = self.base_unet.inc(model_input); x1 = x1 + self.time_projections['down1'](t_emb)[:, :, None, None]
-        x2 = self.base_unet.down1(x1);  x2 = x2 + self.time_projections['down2'](t_emb)[:, :, None, None]
-        x3 = self.base_unet.down2(x2);  x3 = x3 + self.time_projections['down3'](t_emb)[:, :, None, None]
-        x4 = self.base_unet.down3(x3);  x4 = x4 + self.time_projections['down4'](t_emb)[:, :, None, None]
-        x5 = self.base_unet.down4(x4);  x5 = x5 + self.time_projections['bottleneck'](t_emb)[:, :, None, None]
+
+        # 4) 时间嵌入 + UNet（base_unet.inc 已经能吃 65ch）
+        t_emb = self.time_mlp(t)
+
+        x1 = self.base_unet.inc(model_input)
+        x1 = x1 + self.time_projections['down1'](t_emb)[:, :, None, None]
+
+        x2 = self.base_unet.down1(x1)
+        x2 = x2 + self.time_projections['down2'](t_emb)[:, :, None, None]
+
+        x3 = self.base_unet.down2(x2)
+        x3 = x3 + self.time_projections['down3'](t_emb)[:, :, None, None]
+
+        x4 = self.base_unet.down3(x3)
+        x4 = x4 + self.time_projections['down4'](t_emb)[:, :, None, None]
+
+        x5 = self.base_unet.down4(x4)
+        x5 = x5 + self.time_projections['bottleneck'](t_emb)[:, :, None, None]
         x5 = self.base_unet.bottleneck_dropout(x5)
 
-        # U-Net 解码器
         x = self.base_unet.up1(x5, x4)
         x = x + self.time_projections['up1'](t_emb)[:, :, None, None]
+
         x = self.base_unet.up2(x, x3)
         x = x + self.time_projections['up2'](t_emb)[:, :, None, None]
+
         x = self.base_unet.up3(x, x2)
         x = x + self.time_projections['up3'](t_emb)[:, :, None, None]
+
         x = self.base_unet.up4(x, x1)
         x = x + self.time_projections['up4'](t_emb)[:, :, None, None]
-        
-        # 输出层
-        x = self.sr_head(x)
-        out = self.base_unet.final_head(x)
-        
-        # 尺寸对齐
+
+        # 6) 输出（残差叠加）
+        out_res = self.base_unet.final_head(self.sr_head(x))
+        out = lr_up + out_res
         if target_hr_size is not None and out.shape[-2:] != target_hr_size:
             out = F.interpolate(out, size=target_hr_size, mode='bilinear', align_corners=False)
-            
         return out
-
-    def update_sr_factor(self, new_factor):
-        """
-        更新超分辨率因子并重建上采样头
-        """
-        new_factor = int(new_factor)
-        if new_factor != self.upscale_factor:
-            self.upscale_factor = new_factor
-            self.sr_head = self._build_sr_head()
-        return self
