@@ -28,6 +28,7 @@ from config import (
     SAVE_RELATIVE_MIN_INTENSITY_RATIO, SAVE_TOP_K_PER_PIXEL,
     ENABLE_INTENSITY_CALIBRATION, INTENSITY_CALIBRATION_MODE,
     EVAL_SORT_METRIC, EVAL_USE_TOP_K, EVAL_TOP_K_NUM,
+    EVAL_PROTOCOL, EVAL_MOSR_HOTSPOT_PERCENTILE,
     # === 新增：量纲对齐配置 ===
     ENABLE_AUTO_INTENSITY_ALIGNMENT,
     AUTO_INTENSITY_ALIGN_THRESHOLD,
@@ -68,6 +69,81 @@ import torch.nn as nn
 import scipy.ndimage as ndimage
 import csv  # 新增 import
 
+# ================= LPIPS 懒加载单例 =================
+_lpips_model = None
+_lpips_available = None
+_lpips_error_message = ""
+_niqe_error_message = ""
+_METRIC_WARN_MAX = 5
+_metric_warn_count = {"LPIPS": 0, "NIQE": 0}
+
+
+def _warn_metric_runtime(metric_name, message):
+    """打印有限次数的指标运行时警告，避免日志刷屏。"""
+    current = _metric_warn_count.get(metric_name, 0)
+    if current < _METRIC_WARN_MAX:
+        print(f"[{metric_name}] {message}")
+        if current == _METRIC_WARN_MAX - 1:
+            print(f"[{metric_name}] 后续同类警告将省略")
+    _metric_warn_count[metric_name] = current + 1
+
+
+def _prepare_metric_tensor(img_01, min_size=32, to_minus_one_to_one=False):
+    """将 2D [0,1] 图像转为 (1,3,H,W)，必要时上采样到最小尺寸。"""
+    arr = np.clip(np.asarray(img_01, dtype=np.float32), 0.0, 1.0)
+    t = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0).float()
+    h, w = int(t.shape[-2]), int(t.shape[-1])
+    if h < min_size or w < min_size:
+        new_h = max(min_size, h)
+        new_w = max(min_size, w)
+        t = F.interpolate(t, size=(new_h, new_w), mode='bilinear', align_corners=False)
+    t = t.expand(-1, 3, -1, -1)
+    if to_minus_one_to_one:
+        t = t * 2.0 - 1.0
+    return t
+
+def _get_lpips_model(device='cpu'):
+    """懒加载 LPIPS 模型（VGG），全局只加载一次。"""
+    global _lpips_model, _lpips_available, _lpips_error_message
+    if _lpips_available is not None:
+        return _lpips_model, _lpips_available
+    try:
+        import lpips
+        _lpips_model = lpips.LPIPS(net='vgg', verbose=False)
+        _lpips_model = _lpips_model.to(device)
+        _lpips_model.eval()
+        _lpips_available = True
+        _lpips_error_message = ""
+        print("LPIPS (VGG) 模型加载成功")
+    except Exception as e:
+        _lpips_available = False
+        _lpips_model = None
+        _lpips_error_message = str(e)
+        print(f"LPIPS 不可用 (pip install lpips 可启用): {e}")
+    return _lpips_model, _lpips_available
+
+# ================= NIQE 懒加载单例 =================
+_niqe_model = None
+_niqe_available = None
+
+def _get_niqe_model(device='cpu'):
+    """懒加载 NIQE 无参考图像质量评估器（pyiqa），全局只加载一次。"""
+    global _niqe_model, _niqe_available, _niqe_error_message
+    if _niqe_available is not None:
+        return _niqe_model, _niqe_available
+    try:
+        import pyiqa
+        _niqe_model = pyiqa.create_metric('niqe', device=device)
+        _niqe_available = True
+        _niqe_error_message = ""
+        print("NIQE (pyiqa) 模型加载成功")
+    except Exception as e:
+        _niqe_available = False
+        _niqe_model = None
+        _niqe_error_message = str(e)
+        print(f"NIQE 不可用 (pip install pyiqa 可启用): {e}")
+    return _niqe_model, _niqe_available
+
 # --- 配置参数 ---
 OVERLAP_FACTOR = 0.75  # 修改: 增加重叠率以获得更好的融合效果 (建议 0.5 或 0.75)
 # === [修改] 使用 config 中的开关，而不是脚本内硬编码 ===
@@ -106,7 +182,7 @@ def save_evaluation_csv(channel_metrics, reference_mzs, output_path, suffix=None
     
     try:
         with open(csv_path, 'w', newline='') as csvfile:
-            fieldnames = ['Channel Index', 'm/z', 'PSNR', 'SSIM', 'MAE', 'MSE', 'Quality Score']
+            fieldnames = ['Channel Index', 'm/z', 'PSNR', 'SSIM', 'PCC', 'LPIPS', 'NIQE', 'MAE', 'MSE', 'Quality Score']
             writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
 
             writer.writeheader()
@@ -114,12 +190,17 @@ def save_evaluation_csv(channel_metrics, reference_mzs, output_path, suffix=None
                 idx = item.get('channel_idx')
                 # 确保 idx 有效
                 mz_val = reference_mzs[idx] if idx is not None and idx < len(reference_mzs) else 0.0
+                lpips_val = item.get('lpips', -1.0)
+                niqe_val = item.get('niqe', -1.0)
                 
                 writer.writerow({
                     'Channel Index': idx,
                     'm/z': f"{mz_val:.4f}",
                     'PSNR': f"{item['psnr']:.4f}",
                     'SSIM': f"{item['ssim']:.4f}",
+                    'PCC': f"{item.get('pcc', 0):.4f}",
+                    'LPIPS': f"{lpips_val:.4f}" if lpips_val >= 0 else 'N/A',
+                    'NIQE': f"{niqe_val:.4f}" if niqe_val >= 0 else 'N/A',
                     'MAE': f"{item['mae']:.6f}",
                     'MSE': f"{item['mse']:.6f}",
                     'Quality Score': f"{item.get('quality_score', 0):.4f}"
@@ -129,12 +210,53 @@ def save_evaluation_csv(channel_metrics, reference_mzs, output_path, suffix=None
         print(f"保存 CSV 失败: {e}")
 
 def print_eval_summary(title, eval_results):
+    m = eval_results['average_metrics']
     print(f"{title}:")
-    print(f"  平均PSNR: {eval_results['average_metrics']['psnr']:.2f} dB")
-    print(f"  平均SSIM: {eval_results['average_metrics']['ssim']:.4f}")
-    print(f"  平均MAE: {eval_results['average_metrics']['mae']:.6f}")
-    print(f"  平均MSE: {eval_results['average_metrics']['mse']:.6f}")
+    print(f"  平均PSNR: {m['psnr']:.2f} dB")
+    print(f"  平均SSIM: {m['ssim']:.4f}")
+    print(f"  平均PCC:  {m.get('pcc', 0):.4f}")
+    lpv = m.get('lpips', -1.0)
+    if lpv >= 0:
+        print(f"  平均LPIPS: {lpv:.4f}")
+    else:
+        print("  平均LPIPS: N/A")
+        if _lpips_error_message:
+            print(f"    └─ LPIPS不可用原因: {_lpips_error_message}")
+    nqv = m.get('niqe', -1.0)
+    if nqv >= 0:
+        print(f"  平均NIQE:  {nqv:.4f}")
+    else:
+        print("  平均NIQE:  N/A")
+        if _niqe_error_message:
+            print(f"    └─ NIQE不可用原因: {_niqe_error_message}")
+    print(f"  平均MAE: {m['mae']:.6f}")
+    print(f"  平均MSE: {m['mse']:.6f}")
     print(f"  有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}")
+
+def _write_eval_block_to_file(fh, tag, ev):
+    """将评估结果块写入文件句柄"""
+    ma = ev['average_metrics']
+    fh.write(f"[{tag}]\n")
+    fh.write(f"平均PSNR: {ma['psnr']:.4f} dB\n")
+    fh.write(f"平均SSIM: {ma['ssim']:.4f}\n")
+    fh.write(f"平均PCC:  {ma.get('pcc', 0):.4f}\n")
+    lpv = ma.get('lpips', -1.0)
+    if lpv >= 0:
+        fh.write(f"平均LPIPS: {lpv:.4f}\n")
+    else:
+        fh.write("平均LPIPS: N/A\n")
+        if _lpips_error_message:
+            fh.write(f"LPIPS不可用原因: {_lpips_error_message}\n")
+    nqv = ma.get('niqe', -1.0)
+    if nqv >= 0:
+        fh.write(f"平均NIQE:  {nqv:.4f}\n")
+    else:
+        fh.write("平均NIQE:  N/A\n")
+        if _niqe_error_message:
+            fh.write(f"NIQE不可用原因: {_niqe_error_message}\n")
+    fh.write(f"平均MAE: {ma['mae']:.6f}\n")
+    fh.write(f"平均MSE: {ma['mse']:.6f}\n")
+    fh.write(f"有效通道数: {ev['valid_channels']}/{ev['total_channels']}\n\n")
 
 def write_dual_eval_report(eval_output_path, source_path, output_path, eval_all, eval_top):
     with open(eval_output_path, 'w') as f:
@@ -143,19 +265,8 @@ def write_dual_eval_report(eval_output_path, source_path, output_path, eval_all,
         f.write(f"原始HR文件: {source_path}\n")
         f.write(f"重建HR文件: {output_path}\n\n")
 
-        f.write("[All Valid]\n")
-        f.write(f"平均PSNR: {eval_all['average_metrics']['psnr']:.4f} dB\n")
-        f.write(f"平均SSIM: {eval_all['average_metrics']['ssim']:.4f}\n")
-        f.write(f"平均MAE: {eval_all['average_metrics']['mae']:.6f}\n")
-        f.write(f"平均MSE: {eval_all['average_metrics']['mse']:.6f}\n")
-        f.write(f"有效通道数: {eval_all['valid_channels']}/{eval_all['total_channels']}\n\n")
-
-        f.write(f"[Top-K: {eval_top['selection_tag']}]\n")
-        f.write(f"平均PSNR: {eval_top['average_metrics']['psnr']:.4f} dB\n")
-        f.write(f"平均SSIM: {eval_top['average_metrics']['ssim']:.4f}\n")
-        f.write(f"平均MAE: {eval_top['average_metrics']['mae']:.6f}\n")
-        f.write(f"平均MSE: {eval_top['average_metrics']['mse']:.6f}\n")
-        f.write(f"有效通道数: {eval_top['valid_channels']}/{eval_top['total_channels']}\n")
+        _write_eval_block_to_file(f, "All Valid", eval_all)
+        _write_eval_block_to_file(f, f"Top-K: {eval_top['selection_tag']}", eval_top)
 
 # --- 其他函数和主程序 ---
 def parse_args():
@@ -179,6 +290,8 @@ def parse_args():
                         help='覆盖扩散采样步数（默认使用配置 DIFFUSION_SAMPLING_STEPS）')
     parser.add_argument('--eta', type=float, default=None,
                         help='覆盖DDIM的eta（默认使用配置 DIFFUSION_ETA）')
+    parser.add_argument('--sampler', type=str, default='ddim', choices=['ddim', 'ddpm', 'direct'],
+                        help='采样模式：ddim(默认), ddpm, direct(单步直接预测,诊断用)')
     parser.add_argument('--allow_norm_fallback', action='store_true',
                         help='当模型权重缺少 file_log_params 时，允许回退使用当前LR数据估计的log范围')
     parser.add_argument('--eval_ref', type=str, default=None,
@@ -397,6 +510,9 @@ def load_model(model_path, device):
                 for key in ['use_bbdm', 'bbdm_model_mean_type', 'bbdm_model_var_type']:
                     if key not in config and key in model_info:
                         config[key] = model_info[key]
+                # 同步像素残差开关（兼容旧ckpt把该键存到顶层）
+                if 'use_pixel_residual' not in config and 'use_pixel_residual' in model_info:
+                    config['use_pixel_residual'] = model_info['use_pixel_residual']
                 # ===============================================
             else:
                 state_dict = model_info if isinstance(model_info, dict) else model_info
@@ -437,6 +553,7 @@ def load_model(model_path, device):
             model_config = config.get('model_config', {})
             uses_groupnorm = model_config.get('uses_groupnorm', True)
             stable_for_small_batch = model_config.get('stable_for_small_batch', True)
+            use_pixel_residual = bool(config.get('use_pixel_residual', False))
 
             # 新增：读取/推断 dropout_rate，并用于构建模型，避免层索引错位
             sd_keys = list(state_dict.keys()) if isinstance(state_dict, dict) else []
@@ -494,6 +611,7 @@ def load_model(model_path, device):
             print(f"  - 下采样方法: {downsample_method}")
             print(f"  - 使用GroupNorm: {uses_groupnorm}")
             print(f"  - 小batch优化: {stable_for_small_batch}")
+            print(f"  - 像素残差连接(use_pixel_residual): {use_pixel_residual}")
             if 'epoch' in config: print(f"  - 训练轮次: {config['epoch']}")
             if 'val_loss' in config: print(f"  - 验证损失: {config['val_loss']:.6f}")
             if 'loss_type' in config: print(f"  - 损失类型: {loss_type}")
@@ -520,6 +638,16 @@ def load_model(model_path, device):
                 k.startswith('diffusion.') or k.startswith('conditioned_unet.')
                 for k in sd_keys
             )
+
+            # ✅ SwinIR 权重特征键检测：layers.*.residual_group.blocks.*、conv_after_body
+            is_swinir_model = any(
+                k.startswith('conv_after_body') or 'residual_group.blocks' in k
+                for k in sd_keys
+            ) and any(k.startswith('conv_first') for k in sd_keys)
+            if is_swinir_model:
+                _embed_dim_w = state_dict.get('conv_first.weight', None)
+                _is_classical = (_embed_dim_w is not None and _embed_dim_w.shape[0] >= 180)
+                print(f"ℹ️  检测到 SwinIR 权重 (Classical={_is_classical})")
 
             # ✅ 临时修复：Skip 模式强制使用 UNet (Input=1, Output=1)
             if downsample_method == 'skip':
@@ -571,6 +699,26 @@ def load_model(model_path, device):
                         model_var_type=bbdm_model_var_type,
                         cond_channels=cond_channels
                     )
+                elif is_swinir_model:
+                    # ============ SwinIR 推理路径 ============
+                    from models.swinir import swinir_lightweight_x4, swinir_classical_x4
+                    _swin_img_size = int(config.get('patch_size_lr', 64))
+                    if _is_classical:
+                        print(f"选择模型: SwinIR-Classical (in_ch={cond_channels}, img_size={_swin_img_size}, use_input_residual={use_pixel_residual})")
+                        m = swinir_classical_x4(
+                            in_chans=cond_channels,
+                            img_size=_swin_img_size,
+                            use_input_residual=use_pixel_residual,
+                            drop_rate=float(dropout_rate),
+                        )
+                    else:
+                        print(f"选择模型: SwinIR-Lightweight (in_ch={cond_channels}, img_size={_swin_img_size}, use_input_residual={use_pixel_residual})")
+                        m = swinir_lightweight_x4(
+                            in_chans=cond_channels,
+                            img_size=_swin_img_size,
+                            use_input_residual=use_pixel_residual,
+                            drop_rate=float(dropout_rate),
+                        )
                 elif progressive:
                     print(f"选择模型: UNet_4x_Progressive (Input channels={cond_channels})")
                     m = UNet_4x_Progressive(
@@ -1009,11 +1157,13 @@ def apply_model_to_image(
             model.diffusion.sampling_steps = sampling_steps_use
     else:
         sampling_steps_use, eta_use = None, None
-        print(f"检测到标准UNet模型，使用直接前向推理") 
+        print(f"检测到标准回归模型(UNet/SwinIR)，使用直接前向推理") 
     
     # 收集采样参数
+    # 从 config 中获取 sampler 类型，支持 'direct' 模式（单步直接预测，诊断用）
+    _sampler_mode = getattr(apply_model_to_image, '_sampler_override', 'ddim')
     sampling_kwargs = {
-        'sampler': 'ddim',
+        'sampler': _sampler_mode,
         'num_sampling_steps': sampling_steps_use,
         'eta': eta_use,
         'verbose': False
@@ -1208,6 +1358,11 @@ def apply_model_to_image(
         print(f"[推理归一化] joint_scale: 将使用逐通道 MinMax 归一化到 [0, 1] (匹配训练逻辑)")
 
     CHANNEL_BATCH_SIZE = INFERENCE_CHANNEL_BATCH_SIZE
+    _auto_psf_gate_env = str(os.environ.get('MSI_ENABLE_PSF_AUTO_GATE', '0')).strip().lower()
+    auto_psf_gate_opt_in = _auto_psf_gate_env in ('1', 'true', 'yes', 'on')
+    if str(downsample_method).strip().lower() == 'psf':
+        print(f"[PSF Auto Gate] enabled={auto_psf_gate_opt_in} (set MSI_ENABLE_PSF_AUTO_GATE=1 to enable)")
+    auto_psf_gate_debug_count = 0
 
     for batch_start in tqdm(range(0, c, INFERENCE_CHANNEL_BATCH_SIZE), desc=f"处理通道批次(Weighted Fusion)", position=0):
         batch_end = min(batch_start + INFERENCE_CHANNEL_BATCH_SIZE, c)
@@ -1264,7 +1419,8 @@ def apply_model_to_image(
                 # 计算当前通道的鲁棒最大值（与训练口径统一：pctl）
                 vals = channel_image[channel_image > MSI_ZERO_MASK_THRESHOLD]
                 if vals.size > 0:
-                    local_max = float(np.percentile(vals, float(CHANNEL_SQRT_HIGH_CLIP)))
+                    clip_val = min(float(CHANNEL_SQRT_HIGH_CLIP), 99.99)
+                    local_max = float(np.percentile(vals, clip_val))
                 else:
                     local_max = 1.0
 
@@ -1272,7 +1428,9 @@ def apply_model_to_image(
                 # 训练逻辑: max_val_lr = max(local_max, noise_floor)
                 noise_floor = float(DATASET_NOISE_FLOOR) if DATASET_NOISE_FLOOR is not None else 100.0
                 
-                final_linear_max = max(local_max, noise_floor)
+                # L1351 附近，临时改为：
+                INFERENCE_NORM_K = 1.0   # 扫描 1.0/1.3/1.6/2.0/2.5/3.0
+                final_linear_max = max(local_max, noise_floor) * INFERENCE_NORM_K
                 
                 batch_robust_maxs.append(float(final_linear_max))
 
@@ -1448,6 +1606,72 @@ def apply_model_to_image(
                         noise_threshold = float(INFERENCE_NOISE_NORM_THRESHOLD)
                         out_norm[out_norm < noise_threshold] = -1.0
 
+                    # -------------------------------------------------------------
+                    # PSF 自动兜底：当用户未显式开启任何门控时，自动做两件事：
+                    # 1) 背景偏置校正（把背景中位数往 -1 拉回）
+                    # 2) LR 引导的软门控（抑制整片底噪泛红）
+                    # 仅在 PSF 模式生效，不影响训练和其他下采样模式。
+                    # -------------------------------------------------------------
+                    auto_psf_gate_map = None
+                    auto_psf_gate_enabled = (
+                        auto_psf_gate_opt_in
+                        and
+                        str(downsample_method).strip().lower() == 'psf'
+                        and (not bool(INFERENCE_LR_INTENSITY_GATE))
+                        and (not bool(INFERENCE_USE_SOFT_MASK_IN_INTENSITY))
+                        and (not bool(INFERENCE_USE_HARD_MASK_IN_NORM))
+                    )
+
+                    if auto_psf_gate_enabled:
+                        try:
+                            lr_01 = torch.clamp((curr_lr_norm + 1.0) * 0.5, 0.0, 1.0)
+                            lr_flat = lr_01.reshape(-1)
+
+                            if lr_flat.numel() >= 64:
+                                q_bg = torch.quantile(lr_flat, 0.20)
+                                q_fg = torch.quantile(lr_flat, 0.995)
+                            else:
+                                q_bg = torch.tensor(0.05, dtype=lr_01.dtype)
+                                q_fg = torch.tensor(0.90, dtype=lr_01.dtype)
+
+                            if float(q_fg) <= float(q_bg) + 1e-6:
+                                q_fg = q_bg + 1e-3
+
+                            bg_mask_lr = (lr_01 <= q_bg).float()
+                            bg_mask_hr = torch.nn.functional.interpolate(
+                                bg_mask_lr.unsqueeze(0).unsqueeze(0),
+                                size=out_norm.shape[-2:],
+                                mode='nearest'
+                            ).squeeze().to(out_norm.device)
+
+                            bg_vals = out_norm[bg_mask_hr > 0.5]
+                            if bg_vals.numel() >= 64:
+                                bg_median = torch.median(bg_vals)
+                                shift = torch.clamp(bg_median + 1.0, min=0.0, max=1.0)
+                                out_norm = out_norm - 0.85 * shift
+                            else:
+                                shift = torch.tensor(0.0, dtype=out_norm.dtype)
+
+                            gate_lr = torch.clamp((lr_01 - q_bg) / (q_fg - q_bg + 1e-8), 0.0, 1.0)
+                            auto_psf_gate_map = torch.nn.functional.interpolate(
+                                gate_lr.unsqueeze(0).unsqueeze(0),
+                                size=out_norm.shape[-2:],
+                                mode='bilinear',
+                                align_corners=False
+                            ).squeeze().to(out_norm.device)
+                            auto_psf_gate_map = torch.pow(torch.clamp(auto_psf_gate_map, 0.0, 1.0), 0.65)
+
+                            if auto_psf_gate_debug_count < 3:
+                                print(
+                                    f"[PSF Auto Gate] q20={float(q_bg):.4f}, q99.5={float(q_fg):.4f}, "
+                                    f"norm_bg_shift={float(shift):.4f}"
+                                )
+                                auto_psf_gate_debug_count += 1
+                        except Exception as _auto_gate_err:
+                            if auto_psf_gate_debug_count < 3:
+                                print(f"[PSF Auto Gate] skipped due to: {_auto_gate_err}")
+                                auto_psf_gate_debug_count += 1
+
                     # === 反归一化 ===
                     tag = denorm_params[0] if denorm_params else None
                     out_int = torch.zeros_like(out_norm)
@@ -1527,9 +1751,46 @@ def apply_model_to_image(
                     else:
                         out_int = torch.clamp(out_norm, min=0.0)
 
-                    # ✅ 最后一刀：背景强制为 0（黑）
                     # -------------------------------------------------------------
-                    out_int = torch.where(hr_bg_mask.bool(), torch.zeros_like(out_int), out_int)
+                    # 可选：按 LR 强度进行软门控，抑制背景泛红
+                    # - INFERENCE_LR_INTENSITY_GATE: 使用连续强度门控
+                    # - INFERENCE_USE_SOFT_MASK_IN_INTENSITY: 使用前景软掩码门控
+                    # 两者默认关闭；开启后只影响推理后处理，不改训练。
+                    # -------------------------------------------------------------
+                    if bool(INFERENCE_LR_INTENSITY_GATE):
+                        if tag == 'joint_scale_01':
+                            lr_gate_01 = torch.clamp(curr_lr_norm, 0.0, 1.0)
+                        else:
+                            lr_gate_01 = torch.clamp((curr_lr_norm + 1.0) * 0.5, 0.0, 1.0)
+                        gate_map = torch.nn.functional.interpolate(
+                            lr_gate_01.unsqueeze(0).unsqueeze(0),
+                            size=out_int.shape[-2:],
+                            mode='bilinear',
+                            align_corners=False
+                        ).squeeze().to(out_int.device)
+                        gate_power = float(INFERENCE_LR_GATE_POWER) if INFERENCE_LR_GATE_POWER is not None else 1.0
+                        gate_map = torch.pow(torch.clamp(gate_map, 0.0, 1.0), max(gate_power, 1e-6))
+                        out_int = out_int * gate_map
+
+                    if bool(INFERENCE_USE_SOFT_MASK_IN_INTENSITY):
+                        soft_mask = torch.nn.functional.interpolate(
+                            (1.0 - lr_is_bg).unsqueeze(0).unsqueeze(0),
+                            size=out_int.shape[-2:],
+                            mode='bilinear',
+                            align_corners=False
+                        ).squeeze().to(out_int.device)
+                        soft_power = float(INFERENCE_SOFT_MASK_POWER) if INFERENCE_SOFT_MASK_POWER is not None else 1.0
+                        soft_mask = torch.pow(torch.clamp(soft_mask, 0.0, 1.0), max(soft_power, 1e-6))
+                        out_int = out_int * soft_mask
+
+                    # PSF 自动兜底门控（仅在 manual gate 全关闭时触发）
+                    if auto_psf_gate_map is not None:
+                        out_int = out_int * auto_psf_gate_map
+
+                    # ✅ 仅在启用硬掩码模式时才强制背景为 0，避免误删弱信号造成网格/断裂
+                    # -------------------------------------------------------------
+                    if bool(INFERENCE_USE_HARD_MASK_IN_NORM):
+                        out_int = torch.where(hr_bg_mask.bool(), torch.zeros_like(out_int), out_int)
 
                     # 赋值回立方体
                     hr_cube[..., batch_start + ci] = out_int.cpu().numpy().astype(np.float32, copy=False)
@@ -1576,6 +1837,50 @@ def apply_model_to_image(
             print("  └─ Masked Mean无效，跳过校正")
     else:
         print("  └─ 已关闭全局Masked Mean缩放(APPLY_GLOBAL_MEAN_INTENSITY_RESCALE=False)")
+
+    # =========================================================
+    # === [GAN 救火 / 诊断实验] 背景硬掩码 (Background Hard Mask) ===
+    # ---------------------------------------------------------
+    # 问题背景:
+    #   GAN 训练后 G 在 LR=0 的位置填上伪纹理 (~3e5 红色背板),
+    #   原因: 训练 patch 几乎全是组织区, D 没见过"全黑也是真实",
+    #   推理全图时 G 不敢输出 0。
+    #
+    # 该开关原理 (Data Consistency):
+    #   LR 在某像素 ≤ 阈值 (即背景) → HR 对应的 sf×sf 区域强制设为 0。
+    #   纯回归模型 (E105) 启用与否影响极小 (因为它本来就接近 0);
+    #   GAN 模型 (E120) 启用后能消除背景填充, 显著改善 PSNR/SSIM/LPIPS。
+    #
+    # 启用方式 (Windows PowerShell):  $env:MSI_ENABLE_BG_HARD_MASK = "1"
+    # 启用方式 (Windows cmd):          set MSI_ENABLE_BG_HARD_MASK=1
+    # 默认 (未设置):                   不启用, 保持原有行为
+    # =========================================================
+    import os as _os_bgmask
+    _enable_bg_hard_mask = _os_bgmask.environ.get('MSI_ENABLE_BG_HARD_MASK', '0') == '1'
+    if _enable_bg_hard_mask:
+        sf = int(downsample_factor) if downsample_factor is not None else int(DOWNSAMPLE_FACTOR)
+        # 1. 构造 LR 背景掩码 (True = 背景, 形状 [lr_h, lr_w, c])
+        lr_bg_mask = lr_cube <= float(MSI_ZERO_MASK_THRESHOLD)
+        # 2. nearest 上采样到 HR 分辨率 (sf×sf 块复制)
+        hr_bg_mask_full = np.repeat(np.repeat(lr_bg_mask, sf, axis=0), sf, axis=1)
+        # 3. 与 hr_cube 形状对齐 (hr_cube 已被裁剪到 h_orig*sf, w_orig*sf)
+        h_hr, w_hr = hr_cube.shape[0], hr_cube.shape[1]
+        hr_bg_mask = hr_bg_mask_full[:h_hr, :w_hr, :]
+        # 4. 统计并应用
+        n_bg_pixels = int(hr_bg_mask.sum())
+        n_total_pixels = hr_bg_mask.size
+        bg_ratio = 100.0 * n_bg_pixels / max(1, n_total_pixels)
+        # SR 输出在背景位置上的平均强度 (诊断用, 反映 G 是否填充了背景)
+        sr_bg_vals = hr_cube[hr_bg_mask]
+        sr_bg_mean = float(sr_bg_vals.mean()) if sr_bg_vals.size > 0 else 0.0
+        sr_bg_max = float(sr_bg_vals.max()) if sr_bg_vals.size > 0 else 0.0
+        print(f"[BG-Hard-Mask] ✓ 启用: LR≤{MSI_ZERO_MASK_THRESHOLD} → SR=0")
+        print(f"  └─ 被置零像素: {bg_ratio:.2f}% ({n_bg_pixels:,} / {n_total_pixels:,})")
+        print(f"  └─ 置零前 SR 在背景区均值: {sr_bg_mean:.4e}, 最大: {sr_bg_max:.4e}")
+        print(f"  └─ (若该均值远大于 0, 说明 G 在背景区填充了伪信号 → GAN 失败模式)")
+        hr_cube = np.where(hr_bg_mask, hr_cube.dtype.type(0), hr_cube)
+    else:
+        print("[BG-Hard-Mask] 未启用 (PowerShell 启用: $env:MSI_ENABLE_BG_HARD_MASK=\"1\")")
 
     # === [新增] 物理一致性回填 (Data Consistency for Skip) ===
     # Skip 退化下，LR 的观测点位于 HR 的 (y*s, x*s)。这里强制注入，消除规则格点的“模糊/偏差”。
@@ -1728,92 +2033,153 @@ def calculate_image_quality_score(image, method='intensity'):
 
 def calculate_metrics(original, prediction, mask=None):
     """
-    计算 Masked 图像质量评估指标: PSNR, SSIM, MAE, MSE
-    重点：SSIM 现在会计算全图 Map，然后只取 Mask 区域的均值。
+    根据配置计算图像质量指标。
+    - legacy_masked: 原有 masked 评估口径
+    - mosr: MOSR/BasicSR 口径（全图 + p分位热点移除 + 255域PSNR/SSIM）
     """
+    global _lpips_error_message, _niqe_error_message
     original = np.asarray(original, dtype=np.float64)
     prediction = np.asarray(prediction, dtype=np.float64)
-    
+
     if original.shape != prediction.shape:
         raise ValueError("original 和 prediction 的形状必须相同")
 
-    # 计算原始数据的最大值作为数据范围
-    orig_max = float(np.max(original)) if np.max(original) > 0 else 1.0
+    protocol = str(EVAL_PROTOCOL).strip().lower()
+    if protocol == 'mosr':
+        import cv2
 
-    # 1. 非负裁剪
-    prediction_clipped = np.maximum(prediction, 0.0)
+        pctl = float(EVAL_MOSR_HOTSPOT_PERCENTILE)
+        pctl = max(0.0, min(100.0, pctl))
+        p_high = float(np.percentile(original, pctl))
 
-    # 2. 确定 Mask
-    # 如果外部没传 Mask，默认创建一个基于阈值的 Mask (排除纯黑背景)
-    if mask is None:
-        # 阈值设为最大值的 0.1%，比纯 0 更鲁棒
-        threshold = orig_max * 0.001 
-        mask = original > threshold
-    
-    mask = np.asarray(mask, dtype=bool)
+        if p_high <= 1e-12:
+            img_orig_255 = np.zeros_like(original, dtype=np.float64)
+            img_pred_255 = np.zeros_like(prediction, dtype=np.float64)
+        else:
+            img_orig_255 = np.clip(original / p_high * 255.0, 0.0, 255.0)
+            img_pred_255 = np.clip(prediction / p_high * 255.0, 0.0, 255.0)
 
-    # 如果 Mask 为空（全是背景），返回 0
-    if not np.any(mask):
-        return {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse':  0.0}
+        mse = np.mean((img_orig_255 - img_pred_255) ** 2)
+        mae = np.mean(np.abs(img_orig_255 - img_pred_255))
+        psnr = float('inf') if mse == 0 else float(10.0 * np.log10(255.0 * 255.0 / mse))
 
-    # 3. 提取 Mask 区域的像素进行 MSE/MAE/PSNR 计算
-    orig_valid = original[mask]
-    pred_valid = prediction_clipped[mask]
-    
-    # 计算 MSE & MAE (只针对 Mask 区域)
-    mse = np.mean((orig_valid - pred_valid) ** 2)
-    mae = np.mean(np.abs(orig_valid - pred_valid))
-    
-    # 计算 PSNR (基于 Masked MSE，但 Peak Value 使用全局最大值)
-    if mse > 0:
-        psnr = 20 * np.log10(orig_max) - 10 * np.log10(mse)
+        c1 = (0.01 * 255) ** 2
+        c2 = (0.03 * 255) ** 2
+        kernel = cv2.getGaussianKernel(11, 1.5)
+        window = np.outer(kernel, kernel.transpose())
+        mu1 = cv2.filter2D(img_orig_255, -1, window)[5:-5, 5:-5]
+        mu2 = cv2.filter2D(img_pred_255, -1, window)[5:-5, 5:-5]
+        mu1_sq = mu1 ** 2
+        mu2_sq = mu2 ** 2
+        mu1_mu2 = mu1 * mu2
+        sigma1_sq = cv2.filter2D(img_orig_255 ** 2, -1, window)[5:-5, 5:-5] - mu1_sq
+        sigma2_sq = cv2.filter2D(img_pred_255 ** 2, -1, window)[5:-5, 5:-5] - mu2_sq
+        sigma12 = cv2.filter2D(img_orig_255 * img_pred_255, -1, window)[5:-5, 5:-5] - mu1_mu2
+        ssim_map = ((2 * mu1_mu2 + c1) * (2 * sigma12 + c2)) / ((mu1_sq + mu2_sq + c1) * (sigma1_sq + sigma2_sq + c2))
+        ssim_value = float(ssim_map.mean())
+
+        hr_flat = img_orig_255.reshape(-1)
+        sr_flat = img_pred_255.reshape(-1)
+        if np.std(hr_flat) > 1e-6 and np.std(sr_flat) > 1e-6:
+            pcc_value = float(np.corrcoef(hr_flat, sr_flat)[0, 1])
+        else:
+            pcc_value = 0.0
+        orig_norm_01 = img_orig_255 / 255.0
+        pred_norm_01 = img_pred_255 / 255.0
     else:
-        psnr = 100.0 # 完美匹配
+        orig_max = float(np.max(original)) if np.max(original) > 0 else 1.0
+        prediction_clipped = np.maximum(prediction, 0.0)
 
-    # 4. 计算 SSIM (基于 Mask)
-    # 准备归一化数据 [0, 1]
-    orig_norm = original / (orig_max + 1e-12)
-    pred_norm = prediction_clipped / (orig_max + 1e-12)
-    
-    ssim_value = 0.0
-    
-    import torch
-    import torch.nn.functional as F
-    
-    a = torch.from_numpy(pred_norm).unsqueeze(0).unsqueeze(0).float()
-    b = torch.from_numpy(orig_norm).unsqueeze(0).unsqueeze(0).float()
-    
-    # 标准 SSIM 参数
-    C1 = (0.01 * 1) ** 2
-    C2 = (0.03 * 1) ** 2    
-    # 使用 reflect padding 减少边界效应，之后所有 avg_pool2d 使用 padding=0 保持尺寸一致
-    a = F.pad(a, (5,5,5,5), mode='reflect')
-   
-    b = F.pad(b, (5,5,5,5), mode='reflect')
-    mu_x = F.avg_pool2d(a, kernel_size=11, stride=1, padding=0)
-    mu_y = F.avg_pool2d(b, kernel_size=11, stride=1, padding=0)
-    
-    mu_x_sq = mu_x * mu_x
-    mu_y_sq = mu_y * mu_y
-    mu_xy = mu_x * mu_y
-    
-    # 注意：在对已 pad 的张量做 avg_pool2d 时，padding 必须和上面一致（这里用 0）
-    sigma_x_sq = F.avg_pool2d(a * a, kernel_size=11, stride=1, padding=0) - mu_x_sq
-    sigma_y_sq = F.avg_pool2d(b * b, kernel_size=11, stride=1, padding=0) - mu_y_sq
-    sigma_xy = F.avg_pool2d(a * b, kernel_size=11, stride=1, padding=0) - mu_xy
-    
-    ssim_map = ((2 * mu_xy + C1) * (2 * sigma_xy + C2)) / \
-            ((mu_x_sq + mu_y_sq + C1) * (sigma_x_sq + sigma_y_sq + C2))
-    
-    # 【关键】只取 Mask 区域的平均值
-    ssim_map_np = ssim_map.squeeze().cpu().numpy()
-    ssim_value = float(np.mean(ssim_map_np[mask]))
+        if mask is None:
+            threshold = orig_max * 0.001
+            mask = original > threshold
+        mask = np.asarray(mask, dtype=bool)
+
+        if not np.any(mask):
+            return {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0, 'pcc': 0.0, 'lpips': -1.0, 'niqe': -1.0}
+
+        orig_valid = original[mask]
+        pred_valid = prediction_clipped[mask]
+        mse = np.mean((orig_valid - pred_valid) ** 2)
+        mae = np.mean(np.abs(orig_valid - pred_valid))
+        psnr = 20 * np.log10(orig_max) - 10 * np.log10(mse) if mse > 0 else 100.0
+
+        orig_norm_01 = original / (orig_max + 1e-12)
+        pred_norm_01 = prediction_clipped / (orig_max + 1e-12)
+        a = torch.from_numpy(pred_norm_01).unsqueeze(0).unsqueeze(0).float()
+        b = torch.from_numpy(orig_norm_01).unsqueeze(0).unsqueeze(0).float()
+        c1 = (0.01 * 1) ** 2
+        c2 = (0.03 * 1) ** 2
+        a = F.pad(a, (5, 5, 5, 5), mode='reflect')
+        b = F.pad(b, (5, 5, 5, 5), mode='reflect')
+        mu_x = F.avg_pool2d(a, kernel_size=11, stride=1, padding=0)
+        mu_y = F.avg_pool2d(b, kernel_size=11, stride=1, padding=0)
+        mu_x_sq = mu_x * mu_x
+        mu_y_sq = mu_y * mu_y
+        mu_xy = mu_x * mu_y
+        sigma_x_sq = F.avg_pool2d(a * a, kernel_size=11, stride=1, padding=0) - mu_x_sq
+        sigma_y_sq = F.avg_pool2d(b * b, kernel_size=11, stride=1, padding=0) - mu_y_sq
+        sigma_xy = F.avg_pool2d(a * b, kernel_size=11, stride=1, padding=0) - mu_xy
+        ssim_map = ((2 * mu_xy + c1) * (2 * sigma_xy + c2)) / ((mu_x_sq + mu_y_sq + c1) * (sigma_x_sq + sigma_y_sq + c2))
+        ssim_map_np = ssim_map.squeeze().cpu().numpy()
+        ssim_value = float(np.mean(ssim_map_np[mask]))
+
+        pcc_value = 0.0
+        try:
+            if len(orig_valid) > 1:
+                orig_mean = np.mean(orig_valid)
+                pred_mean = np.mean(pred_valid)
+                numerator = np.sum((orig_valid - orig_mean) * (pred_valid - pred_mean))
+                denom = np.sqrt(np.sum((orig_valid - orig_mean) ** 2) * np.sum((pred_valid - pred_mean) ** 2))
+                pcc_value = float(numerator / (denom + 1e-12))
+        except Exception:
+            pcc_value = 0.0
+
+    # === LPIPS (Learned Perceptual Image Patch Similarity) ===
+    lpips_value = -1.0  # -1 表示未计算
+    try:
+        lpips_net, lpips_ok = _get_lpips_model('cpu')
+        if lpips_ok and lpips_net is not None:
+            # LPIPS 官方输入范围为 [-1, 1]，且小图会在深层下采样时报错。
+            a_lp = _prepare_metric_tensor(pred_norm_01, min_size=32, to_minus_one_to_one=True)
+            b_lp = _prepare_metric_tensor(orig_norm_01, min_size=32, to_minus_one_to_one=True)
+            with torch.no_grad():
+                lpips_raw = float(lpips_net(a_lp, b_lp).item())
+            if np.isfinite(lpips_raw) and lpips_raw >= 0:
+                lpips_value = lpips_raw
+            else:
+                _warn_metric_runtime("LPIPS", f"计算结果无效: {lpips_raw}")
+    except Exception as e:
+        _lpips_error_message = f"运行时错误: {e}"
+        _warn_metric_runtime("LPIPS", _lpips_error_message)
+        lpips_value = -1.0
+
+    # === NIQE (Natural Image Quality Evaluator, 无参考指标，越低越好) ===
+    niqe_value = -1.0  # -1 表示未计算
+    try:
+        niqe_net, niqe_ok = _get_niqe_model('cpu')
+        if niqe_ok and niqe_net is not None:
+            # NIQE 对小图敏感，统一上采样到至少 96x96 保证可计算性。
+            pred_t = _prepare_metric_tensor(pred_norm_01, min_size=96, to_minus_one_to_one=False)
+            with torch.no_grad():
+                niqe_raw = float(niqe_net(pred_t).item())
+            if np.isfinite(niqe_raw):
+                niqe_value = niqe_raw
+            else:
+                _warn_metric_runtime("NIQE", f"计算结果无效: {niqe_raw}")
+    except Exception as e:
+        _niqe_error_message = f"运行时错误: {e}"
+        _warn_metric_runtime("NIQE", _niqe_error_message)
+        niqe_value = -1.0
 
     return {
         'psnr': psnr,
         'ssim': ssim_value,
         'mae': mae,
-        'mse': mse
+        'mse': mse,
+        'pcc': pcc_value,
+        'lpips': lpips_value,
+        'niqe': niqe_value
     }
 
 def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use_top_k=None, top_k_num=None):
@@ -1854,6 +2220,7 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
         top_k_num = int(EVAL_TOP_K_NUM)
 
     print(f"开始评估 {c} 个通道 (筛选模式: {EVAL_SORT_METRIC if use_top_k else 'ALL'})...")
+    print(f"评估协议: {EVAL_PROTOCOL} (MOSR热点分位={EVAL_MOSR_HOTSPOT_PERCENTILE})")
 
     for i in tqdm(range(c), desc="计算指标"):
 
@@ -1868,20 +2235,25 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
         
         # 如果通道本身全是 0 (无信号通道)，直接跳过或给0分
         if ch_max <= 1e-6:
-            metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse':  0.0}
+            metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse':  0.0, 'pcc': 0.0, 'lpips': -1.0, 'niqe': -1.0}
             detailed_results.append({'metrics': metrics, 'quality_score': 0.0, 'channel_idx': i})
             continue
             
-        threshold = ch_max * 0.001
-        
-        # Mask 定义：只计算原始图像中大于阈值的点
-        mask = orig_channel > threshold
-        
-        # 确保 Mask 至少有几个像素
-        if mask.sum() < 5:
-            metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0}
+        protocol = str(EVAL_PROTOCOL).strip().lower()
+        if protocol == 'mosr':
+            # MOSR 口径：全图评估，不用前景 mask 过滤像素。
+            metrics = calculate_metrics(orig_channel, hr_channel, mask=None)
         else:
-            metrics = calculate_metrics(orig_channel, hr_channel, mask)
+            threshold = ch_max * 0.001
+
+            # legacy 口径：仅在前景 mask 上计算。
+            mask = orig_channel > threshold
+
+            # 确保 Mask 至少有几个像素
+            if mask.sum() < 5:
+                metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0, 'pcc': 0.0, 'lpips': -1.0, 'niqe': -1.0}
+            else:
+                metrics = calculate_metrics(orig_channel, hr_channel, mask)
             
         detailed_results.append({
             'metrics': metrics, 
@@ -1909,8 +2281,10 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
         selection_tag = "All Valid"
 
     # 3. 计算平均指标
-    avg_metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0}
+    avg_metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0, 'pcc': 0.0, 'lpips': 0.0, 'niqe': 0.0}
     count = 0
+    lpips_count = 0  # LPIPS 有效计数
+    niqe_count = 0   # NIQE 有效计数
     
     # 用于绘图的纯指标列表
     final_channel_metrics = []
@@ -1919,8 +2293,14 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
         m = item['metrics']
         # 再次确保只统计有效的
         if m['psnr'] > 0:
-            for k in avg_metrics:
-                avg_metrics[k] += m[k]
+            for k in ('psnr', 'ssim', 'mae', 'mse', 'pcc'):
+                avg_metrics[k] += m.get(k, 0.0)
+            if m.get('lpips', -1.0) >= 0:
+                avg_metrics['lpips'] += m['lpips']
+                lpips_count += 1
+            if m.get('niqe', -1.0) >= 0:
+                avg_metrics['niqe'] += m['niqe']
+                niqe_count += 1
             
             # === 修改：保留通道索引和质量分数以便输出 CSV ===
             m_out = m.copy()
@@ -1931,8 +2311,10 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
             count += 1
             
     if count > 0:
-        for k in avg_metrics:
+        for k in ('psnr', 'ssim', 'mae', 'mse', 'pcc'):
             avg_metrics[k] /= count
+        avg_metrics['lpips'] = avg_metrics['lpips'] / lpips_count if lpips_count > 0 else -1.0
+        avg_metrics['niqe'] = avg_metrics['niqe'] / niqe_count if niqe_count > 0 else -1.0
 
     print(f"评估完成。筛选范围: {selection_tag}, 实际计算通道数: {count}")
 
@@ -1945,72 +2327,70 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
         'selection_tag': selection_tag # 用于后续打印或保存文件名
     }
 
-def plot_channel_metrics(channel_metrics, output_path, show_high_quality=True):
+def plot_channel_metrics(channel_metrics, output_path, label="All", tag=None):
     """
     绘制每个通道的评估指标小提琴图，并保存为PNG文件。
-    已移除高质量通道分组，只绘制全部通道。
+    包含: PSNR, SSIM, PCC, LPIPS(可选), MAE, MSE
     """
-    # 只绘制全部通道，不区分高质量
+    # 支持传入标签（如 All Valid / Top 50）
+    label = label or "All"
     psnr_all = [m['psnr'] for m in channel_metrics if m['psnr'] > 0]
     ssim_all = [m['ssim'] for m in channel_metrics if m['ssim'] is not None and m['ssim'] > 0]
+    pcc_all = [m.get('pcc', 0) for m in channel_metrics if m['psnr'] > 0]
+    lpips_all = [m.get('lpips', -1.0) for m in channel_metrics if m['psnr'] > 0 and m.get('lpips', -1.0) >= 0]
+    niqe_all = [m.get('niqe', -1.0) for m in channel_metrics if m['psnr'] > 0 and m.get('niqe', -1.0) >= 0]
     mae_all = [m['mae'] for m in channel_metrics if m['mae'] < float('inf')]
     mse_all = [m['mse'] for m in channel_metrics if m['mse'] < float('inf')]
 
-    fig, axes = plt.subplots(1, 4, figsize=(20, 6))
-    fig.suptitle('Channel Metrics Distribution', fontsize=16)
+    has_lpips = len(lpips_all) > 0
+    has_niqe = len(niqe_all) > 0
+    ncols = 5 + (1 if has_lpips else 0) + (1 if has_niqe else 0)
+    fig, axes = plt.subplots(1, ncols, figsize=(5 * ncols, 6))
+    if ncols == 1: axes = [axes]
+    fig.suptitle(f'Channel Metrics Distribution ({label})', fontsize=16)
 
-    # PSNR
-    ax = axes[0]
-    vplt = ax.violinplot([psnr_all], showmeans=True, showmedians=True)
-    ax.set_title('PSNR (dB)')
-    ax.set_ylabel('PSNR')
-    ax.set_xticks([1])
-    ax.set_xticklabels(['All'])
-    ax.grid(True, alpha=0.3)
-    if psnr_all:
-        ax.text(0.05, 0.95, f'Avg: {np.mean(psnr_all):.2f}dB', transform=ax.transAxes, fontsize=10, va='top')
+    def _violin(ax, data, title, ylabel, fmt='.2f'):
+        if data:
+            ax.violinplot([data], showmeans=True, showmedians=True)
+            ax.text(0.05, 0.95, f'Avg: {np.mean(data):{fmt}}', transform=ax.transAxes, fontsize=10, va='top')
+        ax.set_title(title)
+        ax.set_ylabel(ylabel)
+        ax.set_xticks([1])
+        ax.set_xticklabels([label])
+        ax.grid(True, alpha=0.3)
 
-    # SSIM
-    ax = axes[1]
-    vplt = ax.violinplot([ssim_all], showmeans=True, showmedians=True)
-   
-    ax.set_title('SSIM')
-    ax.set_ylabel('SSIM')
-    ax.set_xticks([1])
-    ax.set_xticklabels(['All'])
-    ax.grid(True, alpha=0.3)
-    if ssim_all:
-               ax.text(0.05,  0.95, f'Avg: {np.mean(ssim_all):.4f}', transform=ax.transAxes, fontsize=10, va='top')
-
-    # MAE
-    ax = axes[2]
-    vplt = ax.violinplot([mae_all], showmeans=True, showmedians=True)
-    ax.set_title('MAE')
-    ax.set_ylabel('MAE')
-    ax.set_xticks([1])
-    ax.set_xticklabels(['All'])
-    ax.grid(True, alpha=0.3)
-    if mae_all:
-        ax.text(0.05, 0.95, f'Avg: {np.mean(mae_all):.6f}', transform=ax.transAxes, fontsize=10, va='top')
-
-    # MSE
-    ax = axes[3]
-    vplt = ax.violinplot([mse_all], showmeans=True, showmedians=True)
-    ax.set_title('MSE')
-    ax.set_ylabel('MSE')
-    ax.set_xticks([1])
-    ax.set_xticklabels(['All'])
-    ax.grid(True, alpha=0.3)
-    if mse_all:
-        ax.text(0.05, 0.95, f'Avg: {np.mean(mse_all):.6f}', transform=ax.transAxes, fontsize=10, va='top')
+    idx = 0
+    _violin(axes[idx], psnr_all, 'PSNR (dB)', 'PSNR', '.2f'); idx += 1
+    _violin(axes[idx], ssim_all, 'SSIM', 'SSIM', '.4f'); idx += 1
+    _violin(axes[idx], pcc_all, 'PCC', 'PCC', '.4f'); idx += 1
+    if has_lpips:
+        _violin(axes[idx], lpips_all, 'LPIPS ↓', 'LPIPS', '.4f'); idx += 1
+    if has_niqe:
+        _violin(axes[idx], niqe_all, 'NIQE ↓', 'NIQE', '.4f'); idx += 1
+    _violin(axes[idx], mae_all, 'MAE', 'MAE', '.6f'); idx += 1
+    _violin(axes[idx], mse_all, 'MSE', 'MSE', '.6f')
 
     plt.tight_layout()
-    plot_path = output_path.replace('.imzML', '_channel_metrics.png')
+    tag_norm = None
+    if tag:
+        tag_norm = str(tag).strip().lower()
+        for ch in [' ', '-', ':', '/', '\\', '|']:
+            tag_norm = tag_norm.replace(ch, '_')
+        while '__' in tag_norm:
+            tag_norm = tag_norm.replace('__', '_')
+        tag_norm = tag_norm.strip('_')
+    suffix = f"_{tag_norm}" if tag_norm else ""
+    plot_path = output_path.replace('.imzML', f'_channel_metrics{suffix}.png')
     plt.savefig(plot_path, dpi=300, bbox_inches='tight')
     plt.close()
     print(f"通道指标分析图已保存到: {plot_path}")
     print(f"  - 通道数: {len(psnr_all)}, 平均PSNR: {np.mean(psnr_all) if psnr_all else 0:.2f}dB")
     print(f"  - 平均SSIM: {np.mean(ssim_all) if ssim_all else 0:.4f}")
+    print(f"  - 平均PCC:  {np.mean(pcc_all) if pcc_all else 0:.4f}")
+    if has_lpips:
+        print(f"  - 平均LPIPS: {np.mean(lpips_all):.4f}")
+    if has_niqe:
+        print(f"  - 平均NIQE:  {np.mean(niqe_all):.4f}")
 
 
 def _resolve_r_export_anchor(eval_ref_path):
@@ -2142,46 +2522,28 @@ def run_gui_evaluation(args, hr_cube, reference_mzs):
             print("hr_cube 不可用，跳过评估。")
             return
     # 用裁剪后的数据计算评估指标
-    eval_results = evaluate_hr_cube(hr_cube, original_hr_cube)
+    eval_all = evaluate_hr_cube(
+        hr_cube,
+        original_hr_cube,
+        use_top_k=False
+    )
+    eval_top = evaluate_hr_cube(
+        hr_cube,
+        original_hr_cube,
+        use_top_k=True,
+        top_k_num=EVAL_TOP_K_NUM
+    )
     # 输出评估结果
     print("\n===== 评估结果 =====")
-    print(f"所有有效通道:")
-    print(f"  平均PSNR: {eval_results['average_metrics']['psnr']:.2f} dB")
-    print(f"  平均SSIM: {eval_results['average_metrics']['ssim']:.4f}")
-    print(f"  平均MAE: {eval_results['average_metrics']['mae']:.6f}")
-    print(f"  平均MSE: {eval_results['average_metrics']['mse']:.6f}")
-    print(f"  有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}")
+    print_eval_summary("All Valid", eval_all)
+    print_eval_summary(f"Top-K ({eval_top['selection_tag']})", eval_top)
     
     # === 新增：保存详细 CSV ===
-    save_evaluation_csv(eval_results['channel_metrics'], reference_mzs, args.output)
+    save_evaluation_csv(eval_all['channel_metrics'], reference_mzs, args.output, suffix='all_valid')
+    save_evaluation_csv(eval_top['channel_metrics'], reference_mzs, args.output, suffix='topk')
 
     eval_output_path = args.output.replace('.imzML', '_evaluation.txt')
-    with open(eval_output_path, 'w') as f:
-        f.write("超分辨率重建评估结果\n")
-        f.write("====================\n\n")
-        f.write(f"原始HR文件: {original_hr_path}\n")
-        f.write(f"重建HR文件: {args.output}\n\n")
-        f.write(f"[所有有效通道]\n")
-        f.write(f"平均PSNR: {eval_results['average_metrics']['psnr']:.4f} dB\n")
-        f.write(f"平均SSIM: {eval_results['average_metrics']['ssim']:.4f}\n")
-        f.write(f"平均MAE: {eval_results['average_metrics']['mae']:.6f}\n")
-        f.write(f"平均MSE: {eval_results['average_metrics']['mse']:.6f}\n")
-        f.write(f"有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}\n\n")
-    print(f"评估结果已保存到: {eval_output_path}")
-    
-    # 保存评估结果
-    eval_output_path = args.output.replace('.imzML', '_evaluation.txt')
-    with open(eval_output_path, 'w') as f:
-        f.write("超分辨率重建评估结果\n")
-        f.write("====================\n\n")
-        f.write(f"原始HR文件: {original_hr_path}\n")
-        f.write(f"重建HR文件: {args.output}\n")
-        f.write(f"筛选策略: {eval_results.get('selection_tag', 'Unknown')} (Best Quality Channels)\n\n")
-        f.write(f"平均PSNR: {eval_results['average_metrics']['psnr']:.4f} dB\n")
-        f.write(f"平均SSIM: {eval_results['average_metrics']['ssim']:.4f}\n")
-        f.write(f"平均MAE: {eval_results['average_metrics']['mae']:.6f}\n")
-        f.write(f"平均MSE: {eval_results['average_metrics']['mse']:.6f}\n")
-        f.write(f"统计通道数: {eval_results['valid_channels']}\n\n")
+    write_dual_eval_report(eval_output_path, resolved_source, args.output, eval_all, eval_top)
     print(f"评估结果已保存到: {eval_output_path}")
     
     # 添加绘制图表的选项
@@ -2190,7 +2552,18 @@ def run_gui_evaluation(args, hr_cube, reference_mzs):
     
     if plot_option:
         print("正在生成通道指标小提琴图...")
-        plot_channel_metrics(eval_results['channel_metrics'], args.output)
+        plot_channel_metrics(
+            eval_all['channel_metrics'],
+            args.output,
+            label=eval_all['selection_tag'],
+            tag=eval_all['selection_tag']
+        )
+        plot_channel_metrics(
+            eval_top['channel_metrics'],
+            args.output,
+            label=eval_top['selection_tag'],
+            tag=eval_top['selection_tag']
+        )
         print("图表生成完成。")
 
 def load_global_norm_json(path="global_norm_params.json"):
@@ -2555,6 +2928,9 @@ def main():
         
         # 应用模型进行超分辨率处理
         print("应用模型生成超分辨率图像中...")
+        # 传递 sampler 模式到 apply_model_to_image（通过函数属性传递，避免改签名）
+        apply_model_to_image._sampler_override = getattr(args, 'sampler', 'ddim')
+        print(f"  采样器模式: {apply_model_to_image._sampler_override}")
         hr_cube = apply_model_to_image(
             model, lr_cube, PATCH_SIZE_LR, STEP_LR, args.batch_size, device,
             downsample_method=downsample_method,  # [fix] 关键：传入真实方法，避免永远走 skip
@@ -2824,7 +3200,18 @@ def main():
                     
                     if plot_option:
                         print("正在生成通道指标小提琴图...")
-                        plot_channel_metrics(eval_all['channel_metrics'], args.output)
+                        plot_channel_metrics(
+                            eval_all['channel_metrics'],
+                            args.output,
+                            label=eval_all['selection_tag'],
+                            tag=eval_all['selection_tag']
+                        )
+                        plot_channel_metrics(
+                            eval_top['channel_metrics'],
+                            args.output,
+                            label=eval_top['selection_tag'],
+                            tag=eval_top['selection_tag']
+                        )
                         print("图表生成完成。")
     except SystemExit as e:
         # 检查是否是用户主动退出（如在文件选择中取消）
@@ -2842,18 +3229,29 @@ def main():
     except Exception as e:
         error_msg = f"发生错误: {str(e)}"
         print(error_msg)
+        import traceback
+
+        # 始终落盘完整堆栈，避免 GUI 模式下错误信息被弹窗吞掉
+        crash_log_path = os.path.join(os.path.dirname(__file__), "apply_superres_unet_crash.log")
+        tb_text = traceback.format_exc()
+        try:
+            with open(crash_log_path, 'w', encoding='utf-8') as fh:
+                fh.write(error_msg + "\n\n")
+                fh.write(tb_text)
+            print(f"错误堆栈已保存到: {crash_log_path}")
+        except Exception as log_err:
+            print(f"写入错误日志失败: {log_err}")
         
         # 如果在GUI模式下，显示错误对话框
         if len(sys.argv) == 1:
             try:
                 root = Tk()
                 root.withdraw()
-                messagebox.showerror("错误", error_msg)
+                messagebox.showerror("错误", error_msg + f"\n\n详细堆栈见:\n{crash_log_path}")
                 root.destroy()
             except:
                 pass  # 如果显示错误对话框时也出错，就忽略
-                
-        import traceback
+
         traceback.print_exc()
 
 if __name__ == "__main__":

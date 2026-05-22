@@ -69,11 +69,13 @@ from config import (
     USE_AUTO_MIXED_PRECISION,
     USE_BBDM,  # <-- 新增：让训练端与 config 对齐
     USE_R_PROCESSED_DATA, # 新增
+    LATENT_TRAINING_PHASE,
 )
 
 from data_utils.imzml_processing import pair_files
 from data_utils.dataset import MSIPatchDatasetOverlapping, batch_norm_collate, log_batch_norm_collate
-from training import train_model, train_diffusion_model, plot_loss_curves
+from training import train_model, train_diffusion_model, plot_loss_curves, train_gan
+from models.discriminator import build_discriminator
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 from torch import nn, optim
@@ -197,8 +199,17 @@ def parse_args():
     # 新增：恢复训练参数
     parser.add_argument('--resume', type=str, default=None,
                         help='从指定检查点恢复训练 (例如: results/diffusion_superres_best_model.pth)')
+    parser.add_argument('--load_ae_only', action='store_true',
+                        help='仅加载 latent_autoencoder.* 权重（用于 diffusion_only 第二步）')
     parser.add_argument('--keep_memmap', action='store_true',
                         help='训练完成后保留 memmap 临时文件（默认会自动删除）')
+    # === GAN 训练 (2026-04-17 新增) ===
+    parser.add_argument('--gan', action='store_true',
+                        help='启用 GAN 对抗训练 (U-Net PatchGAN + hinge), 替代标准 train_model。'
+                             '强烈建议配合 --resume <v4_best_model.pth> 做 warm-start。')
+    parser.add_argument('--gan_resume_d', type=str, default=None,
+                        help='恢复判别器权重的 checkpoint 路径 (可选). 仅当 --gan 时生效。'
+                             '不指定则 D 从随机初始化开始。')
     return parser.parse_args()
 
 def save_training_parameters(save_path=None, full_dataset=None, model=None, 
@@ -357,6 +368,63 @@ def save_training_parameters(save_path=None, full_dataset=None, model=None,
     except Exception as e:
         print(f"保存训练参数时出错: {e}")
 
+def _infer_checkpoint_kind_from_path(checkpoint_path):
+    checkpoint_name = os.path.basename(str(checkpoint_path or "")).lower()
+    if "_ckpt_epoch_" in checkpoint_name:
+        return "checkpoint"
+    if "_best_model" in checkpoint_name or checkpoint_name.endswith("_best.pth"):
+        return "best"
+    if "_final" in checkpoint_name:
+        return "final"
+    return None
+
+def _extract_resume_metadata(checkpoint, checkpoint_path=None):
+    metadata = {
+        'checkpoint_kind': _infer_checkpoint_kind_from_path(checkpoint_path),
+        'saved_epoch': None,
+        'resume_next_epoch': None,
+        'latent_training_phase': None,
+    }
+    if not isinstance(checkpoint, dict):
+        return metadata
+
+    if checkpoint.get('checkpoint_kind'):
+        metadata['checkpoint_kind'] = checkpoint.get('checkpoint_kind')
+
+    saved_epoch = checkpoint.get('epoch')
+    if saved_epoch is not None:
+        try:
+            metadata['saved_epoch'] = int(saved_epoch)
+        except Exception:
+            metadata['saved_epoch'] = None
+
+    resume_next_epoch = checkpoint.get('resume_next_epoch')
+    if resume_next_epoch is not None:
+        try:
+            metadata['resume_next_epoch'] = int(resume_next_epoch)
+        except Exception:
+            metadata['resume_next_epoch'] = None
+    elif metadata['saved_epoch'] is not None:
+        metadata['resume_next_epoch'] = metadata['saved_epoch'] + 1
+
+    checkpoint_config = checkpoint.get('config') or {}
+    checkpoint_phase = checkpoint.get('latent_training_phase')
+    if checkpoint_phase is None and isinstance(checkpoint_config, dict):
+        checkpoint_phase = checkpoint_config.get('latent_training_phase')
+    if checkpoint_phase is not None:
+        metadata['latent_training_phase'] = str(checkpoint_phase).strip().lower()
+
+    return metadata
+
+def _should_restore_training_state(resume_metadata, current_phase=None):
+    current_phase = str(current_phase).strip().lower() if current_phase is not None else None
+    checkpoint_phase = resume_metadata.get('latent_training_phase')
+    if not current_phase or not checkpoint_phase:
+        return True, checkpoint_phase
+    if checkpoint_phase == current_phase:
+        return True, checkpoint_phase
+    return False, checkpoint_phase
+
 def find_pretrained_model(stage):
     """根据当前阶段自动寻找上一阶段的模型文件"""
     if stage == 2:
@@ -377,7 +445,7 @@ def find_pretrained_model(stage):
     
     return None
 
-def load_model_with_mismatch_handler(model, pretrained_path, device):
+def load_model_with_mismatch_handler(model, pretrained_path, device, allowed_prefixes=None):
     """
     加载预训练模型，处理最后一层参数可能不匹配的问题
     """
@@ -393,6 +461,15 @@ def load_model_with_mismatch_handler(model, pretrained_path, device):
     
     # 获取模型当前状态字典
     model_state_dict = model.state_dict()
+
+    # 可选：仅加载指定前缀（如 latent_autoencoder.）
+    if allowed_prefixes:
+        allowed_prefixes = tuple(str(p) for p in allowed_prefixes)
+        pretrained_weights = {
+            k: v for k, v in pretrained_weights.items()
+            if str(k).startswith(allowed_prefixes)
+        }
+        print(f"仅加载指定前缀权重: {allowed_prefixes}，筛后层数={len(pretrained_weights)}")
     
     # 筛选可用的权重（忽略尺寸不匹配的层）
     filtered_weights = {}
@@ -469,30 +546,78 @@ def create_model():
         )
     else:
         print(f"创建标准超分辨率模型: {MODEL_TYPE}")
-        from models.unet import UNet, UNet_4x_Progressive
-        if MODEL_TYPE == 'UNet_4x_Progressive':
-            model = UNet_4x_Progressive(
-                n_channels_in=1,
-                n_channels_out=1,
-                dropout_rate=DROPOUT_RATE
-            )
-        else:
-            # ✅ 关键修复：skip 模式下 dataset 已改为只喂 1 通道 bicubic_up（mask 不再作为输入通道）
-            if DOWNSAMPLE_METHOD == 'skip':
-                in_ch = 1   # <-- 原来是 2（bicubic + mask）
-                sf = 1      # skip/inpainting：不做上采样头
+
+        # ============ SwinIR backbone (推荐，为 SR 任务设计) ============
+        if MODEL_TYPE in ('SwinIR', 'SwinIR_Lightweight', 'SwinIR_Classical'):
+            from models.swinir import swinir_lightweight_x4, swinir_classical_x4
+
+            in_ch = 1
+            sf = DOWNSAMPLE_FACTOR if DOWNSAMPLE_METHOD != 'skip' else 1
+            try:
+                from config import USE_PIXEL_RESIDUAL as _USE_PIXEL_RESIDUAL
+            except Exception:
+                _USE_PIXEL_RESIDUAL = False
+            try:
+                from config import PATCH_SIZE_LR as _PATCH_LR
+                img_size = _PATCH_LR
+            except Exception:
+                img_size = 64
+
+            if sf == 1:
+                raise ValueError(
+                    "SwinIR 当前仅支持 upsample (sf>1) 模式。"
+                    "skip/inpainting 请继续使用 UNet 或重构 SwinIR 的 upsampler 分支。"
+                )
+
+            print(f"[ModelConfig] SwinIR use_input_residual={bool(_USE_PIXEL_RESIDUAL)}")
+            swin_drop_rate = float(DROPOUT_RATE)
+            print(f"[ModelConfig] SwinIR drop_rate={swin_drop_rate:.4f}")
+
+            if MODEL_TYPE == 'SwinIR_Classical':
+                print(f"[ModelConfig] SwinIR-Classical in_ch={in_ch}, upscale_factor={sf}, img_size={img_size}")
+                model = swinir_classical_x4(
+                    in_chans=in_ch,
+                    img_size=img_size,
+                    upscale=int(sf),  # ← 传入实际 SR 倍数 (修复 sf 之前只打印不传的 bug)
+                    use_input_residual=bool(_USE_PIXEL_RESIDUAL),
+                    drop_rate=swin_drop_rate,
+                )
             else:
-                in_ch = 1
-                sf = DOWNSAMPLE_FACTOR
+                print(f"[ModelConfig] SwinIR-Lightweight in_ch={in_ch}, upscale_factor={sf}, img_size={img_size}")
+                model = swinir_lightweight_x4(
+                    in_chans=in_ch,
+                    img_size=img_size,
+                    upscale=int(sf),  # ← 传入实际 SR 倍数 (修复 sf 之前只打印不传的 bug)
+                    use_input_residual=bool(_USE_PIXEL_RESIDUAL),
+                    drop_rate=swin_drop_rate,
+                )
 
-            print(f"[ModelConfig] UNet in_ch={in_ch}, upscale_factor={sf}, method={DOWNSAMPLE_METHOD}")
+        # ============ UNet backbone (legacy) ============
+        else:
+            from models.unet import UNet, UNet_4x_Progressive
+            if MODEL_TYPE == 'UNet_4x_Progressive':
+                model = UNet_4x_Progressive(
+                    n_channels_in=1,
+                    n_channels_out=1,
+                    dropout_rate=DROPOUT_RATE
+                )
+            else:
+                # ✅ 关键修复：skip 模式下 dataset 已改为只喂 1 通道 bicubic_up（mask 不再作为输入通道）
+                if DOWNSAMPLE_METHOD == 'skip':
+                    in_ch = 1   # <-- 原来是 2（bicubic + mask）
+                    sf = 1      # skip/inpainting：不做上采样头
+                else:
+                    in_ch = 1
+                    sf = DOWNSAMPLE_FACTOR
 
-            model = UNet(
-                n_channels_in=in_ch,
-                n_channels_out=1,
-                upscale_factor=sf,
-                dropout_rate=DROPOUT_RATE
-            )
+                print(f"[ModelConfig] UNet in_ch={in_ch}, upscale_factor={sf}, method={DOWNSAMPLE_METHOD}")
+
+                model = UNet(
+                    n_channels_in=in_ch,
+                    n_channels_out=1,
+                    upscale_factor=sf,
+                    dropout_rate=DROPOUT_RATE
+                )
 
     return model
 
@@ -507,7 +632,7 @@ def setup_user_interactions():
         if choice in ['1', '2']:
             break
         print("无效的选择，请输入1或2")
-    
+
     data_load_path, data_save_path = None, None
     manual_filter = False
     unfiltered_save_path = None  # ✅ 新增：保存人工筛选前的 pkl
@@ -832,6 +957,7 @@ def save_and_suggest_next_stage(model, train_losses, val_losses, test_losses, fu
         'use_bbdm': use_bbdm_flag,
         'bbdm_model_mean_type': mean_t,
         'bbdm_model_var_type': var_t,
+        'use_pixel_residual': bool(getattr(cfg_module, 'USE_PIXEL_RESIDUAL', False)),
         'file_log_params': file_log_params,
         'file_log_params_usage': 'training_record_only',
         'dataset_global_log_params': dataset_global_log,  # 新增
@@ -863,20 +989,48 @@ def save_and_suggest_next_stage(model, train_losses, val_losses, test_losses, fu
             # 写入失败时确保变量保持可检测状态
             norm_params_path = None
     
-    # 复制最佳模型(同样包含config)
+    # === 复制最佳模型到带阶段后缀的文件（不再覆盖训练中保存的 best！） ===
     best_model_path = os.path.join(RESULTS_FOLDER, f"{model_prefix}_best_model.pth")
-    torch.save({'state_dict': model.state_dict(), 'config': model_config}, best_model_path)
-    
     best_model_with_stage_path = os.path.join(RESULTS_FOLDER, f"{model_prefix}_x{CURRENT_STAGE}_best.pth")
-    try:
-        import shutil, json
-        shutil.copy2(best_model_path, best_model_with_stage_path)
-        # 同步复制JSON（仅在确实存在已写入的JSON文件时执行）
-        if file_log_params is not None and norm_params_path is not None and os.path.exists(norm_params_path):
-            shutil.copy2(norm_params_path, best_model_with_stage_path.replace('.pth', '_norm_params.json'))
-        print(f"最佳验证模型已复制到 {best_model_with_stage_path} (验证损失: {min(val_losses):.6f})")
-    except Exception as e:
-        print(f"复制最佳模型或写入归一化JSON时出错: {e}")
+    
+    if os.path.exists(best_model_path):
+        # 训练中已保存了真正的 best 权重，只需复制 + 补充 config 信息
+        print(f"✓ 检测到训练中保存的最佳模型: {best_model_path}")
+        try:
+            import json
+            # 读取训练中保存的 best，补充 model_config 后仅写入 stage 后缀副本
+            best_data = torch.load(best_model_path, map_location='cpu', weights_only=False)
+            best_data_for_stage = best_data
+            if isinstance(best_data_for_stage, dict) and 'config' not in best_data_for_stage:
+                best_data_for_stage['config'] = model_config
+                print(f"  已为 stage-best 副本补充 config 元信息（不改写原始 best）")
+            elif isinstance(best_data_for_stage, dict):
+                # 合并 model_config 到已有 config（不覆盖训练中保存的关键字段）
+                existing_cfg = best_data_for_stage.get('config', {})
+                for k, v in model_config.items():
+                    if k not in existing_cfg:
+                        existing_cfg[k] = v
+                best_data_for_stage['config'] = existing_cfg
+            # 写入带阶段后缀的版本，避免重写原始 best 导致时间戳被刷新
+            torch.save(best_data_for_stage, best_model_with_stage_path)
+            # 同步复制JSON（仅在确实存在已写入的JSON文件时执行）
+            if file_log_params is not None and norm_params_path is not None and os.path.exists(norm_params_path):
+                import shutil
+                shutil.copy2(norm_params_path, best_model_with_stage_path.replace('.pth', '_norm_params.json'))
+            best_epoch_info = best_data.get('epoch', '?')
+            best_val_info = best_data.get('val_loss', min(val_losses) if val_losses else float('inf'))
+            print(f"最佳验证模型已复制到 {best_model_with_stage_path} (来自第 {best_epoch_info} 轮, 验证损失: {best_val_info:.6f})")
+        except Exception as e:
+            print(f"复制最佳模型或写入归一化JSON时出错: {e}")
+    else:
+        # 没有找到训练中保存的 best（不应该发生），用当前模型兜底
+        print(f"⚠️ 未找到训练中保存的最佳模型，使用最终模型权重作为 best（可能不是最优）")
+        torch.save({'state_dict': model.state_dict(), 'config': model_config}, best_model_path)
+        try:
+            import shutil
+            shutil.copy2(best_model_path, best_model_with_stage_path)
+        except Exception as e:
+            print(f"复制兜底 best 模型失败: {e}")
 
     # 建议下一阶段训练(保持原有逻辑)
     if CURRENT_STAGE < 8:
@@ -890,6 +1044,9 @@ def save_and_suggest_next_stage(model, train_losses, val_losses, test_losses, fu
             print("或使用最佳验证模型:")
             print(f"python main.py --stage {next_stage} --method {DOWNSAMPLE_METHOD} --progressive --model_path \"{best_model_with_stage_path}\"")
 
+_USE_GAN_RUNTIME = False  # 由 main() 在解析 args.gan 后设置,供 print_config 读取
+
+
 def print_config():
     print(f"\n===== 训练配置 =====")
     print(f"训练阶段: {CURRENT_STAGE}倍超分辨率")
@@ -901,11 +1058,30 @@ def print_config():
         print(f"输入模式: 滑动窗口patch")
         print(f"  └─ PATCH_SIZE_LR={PATCH_SIZE_LR}, PATCH_SIZE_HR={PATCH_SIZE_HR}")
     if USE_DIFFUSION:
-        # 【修改】移除 BBDM 判断
-        print(f"模型类型: DDPM扩散模型 (Conditional)")
+        diffusion_label = "BBDM" if USE_BBDM else "DDIM"
+        print(f"模型类型: {diffusion_label}扩散模型 (Conditional)")
+        print(f"扩散损失模式: {getattr(cfg_module, 'DIFFUSION_LOSS_MODE', 'hybrid')}")
+        print(f"扩散步数: {DIFFUSION_TIMESTEPS}, 采样步数: {getattr(cfg_module, 'DIFFUSION_SAMPLING_STEPS', 'N/A')}, eta: {getattr(cfg_module, 'DIFFUSION_ETA', 'N/A')}")
+        print(f"采样器: {diffusion_label}")
+    elif _USE_GAN_RUNTIME:
+        print(f"模型类型: {MODEL_TYPE}  [+ U-Net PatchGAN 判别器]")
+        print(f"训练模式: GAN 对抗训练 (hinge loss)")
+        gan_mode = getattr(cfg_module, 'GAN_MODE', 'hinge')
+        print(f"  └─ GAN 模式: {gan_mode}")
+        print(f"  └─ 权重: L1={cfg_module.LAMBDA_L1_GAN}, VGG={cfg_module.LAMBDA_VGG_GAN}, "
+              f"ADV={cfg_module.LAMBDA_ADV}, SSIM={cfg_module.LAMBDA_SSIM_GAN}, "
+              f"DS={cfg_module.LAMBDA_DS_GAN}")
+        print(f"  └─ LR: G={cfg_module.G_LEARNING_RATE}, D={cfg_module.D_LEARNING_RATE}")
+        print(f"  └─ Warmup: 前 {cfg_module.GAN_WARMUP_EPOCHS} epoch 不启用对抗")
+        print(f"  └─ D 更新节奏: 每 {cfg_module.GAN_D_UPDATE_EVERY} 步更新一次")
+        _ema_on = bool(getattr(cfg_module, 'GAN_USE_EMA', True))
+        _ema_decay = getattr(cfg_module, 'GAN_EMA_DECAY', 0.999)
+        print(f"  └─ EMA: {'启用' if _ema_on else '关闭'}"
+              + (f" (decay={_ema_decay}, 保存 best 使用 EMA 权重)" if _ema_on else ""))
+        print(f"损失函数: gen={LOSS_TYPE} (val 监控仍用 v4 简化配方)")
     else:
-        print(f"模型类型: UNet")
-    print(f"损失函数: {LOSS_TYPE}")
+        print(f"模型类型: {MODEL_TYPE}")
+        print(f"损失函数: {LOSS_TYPE}")
     print(f"学习率: {LEARNING_RATE}")
     print(f"训练轮数: {NUM_EPOCHS}")
     print(f"批次大小: {BATCH_SIZE}")
@@ -933,11 +1109,17 @@ def main():
 
     # 解析命令行参数
     args = parse_args()
+    load_ae_only = bool(getattr(args, 'load_ae_only', False))
+
+    # 向 print_config 暴露 GAN 开关 (用于打印 GAN 专用参数段)
+    global _USE_GAN_RUNTIME
+    _USE_GAN_RUNTIME = bool(getattr(args, 'gan', False))
 
     # 更新全局配置
     if args.stage != CURRENT_STAGE or args.method != DOWNSAMPLE_METHOD:
         update_stage_config(args.stage, args.method)
-        
+        import config as cfg_module  # 修复: cfg_module 未定义, --stage 切换阶段时触发 UnboundLocalError
+
         # [新增] 同步更新本地变量，确保文件名和路径使用的是新阶段的配置
         CURRENT_STAGE = cfg_module.CURRENT_STAGE
         DOWNSAMPLE_FACTOR = cfg_module.DOWNSAMPLE_FACTOR
@@ -946,7 +1128,12 @@ def main():
         PATCH_SIZE_HR = cfg_module.PATCH_SIZE_HR
         STEP_HR = cfg_module.STEP_HR
         LR_SUFFIX = cfg_module.LR_SUFFIX
+        # 修复: training 模块 import 时已固定旧 stage 的 RESULTS_FOLDER,
+        # 不同步会导致 x2 训练把模型存进 x4 文件夹 (覆盖 x4 结果)
+        import training as _training_mod
+        _training_mod.RESULTS_FOLDER = cfg_module.RESULTS_FOLDER
         print(f"[Main] 配置已同步: Stage={CURRENT_STAGE}, Folder={RESULTS_FOLDER}")
+        print(f"[Main] training.RESULTS_FOLDER 已同步 => {_training_mod.RESULTS_FOLDER}")
 
     # 设置训练参数
     PROGRESSIVE_TRAINING = args.progressive
@@ -1025,6 +1212,10 @@ def main():
     RESUME_TEST_LOSSES = None
     RESUME_LR_HISTORY = None
 
+    RESUME_CHECKPOINT = None
+    RESUME_METADATA = {}
+    RESTORE_TRAINING_STATE = True
+
     if args.resume:
         if os.path.exists(args.resume):
             print(f"\n=== 恢复训练模式 ===")
@@ -1034,26 +1225,54 @@ def main():
             # 尝试读取检查点头部信息（epoch, optimizer, scheduler, amp_scaler）
             try:
                 checkpoint = torch.load(args.resume, map_location='cpu', weights_only=False)
-                if isinstance(checkpoint, dict):
-                    if 'epoch' in checkpoint:
-                        START_EPOCH = int(checkpoint['epoch']) + 1
-                        print(f"从第 {START_EPOCH} 轮继续训练 (上次保存于第 {checkpoint['epoch']} 轮)")
+                RESUME_CHECKPOINT = checkpoint
+                RESUME_METADATA = _extract_resume_metadata(checkpoint, args.resume)
+                if RESUME_METADATA.get('resume_next_epoch') is not None:
+                    START_EPOCH = RESUME_METADATA['resume_next_epoch']
+                    print(
+                        f"[Resume] Next epoch: {START_EPOCH} "
+                        f"(saved epoch: {RESUME_METADATA.get('saved_epoch')})"
+                    )
+
+                RESTORE_TRAINING_STATE, checkpoint_phase = _should_restore_training_state(
+                    RESUME_METADATA,
+                    LATENT_TRAINING_PHASE if USE_DIFFUSION else None
+                )
+                if not RESTORE_TRAINING_STATE:
+                    print(
+                        f"[Resume] Phase transition detected: checkpoint phase={checkpoint_phase}, "
+                        f"current phase={LATENT_TRAINING_PHASE}"
+                    )
+                    print(
+                        "[Resume] Only model weights and epoch will be restored. "
+                        "Optimizer, scheduler, AMP scaler, and histories will be reset."
+                    )
+                    # 跨阶段恢复（如 ae_only -> diffusion_only）不应沿用旧 epoch。
+                    # 否则可能从很大的起始 epoch 开始，导致实际训练轮数不足。
+                    START_EPOCH = 1
+                    SCHEDULER_STATE = None
+                    SCALER_STATE = None
+                    RESUME_TRAIN_LOSSES = None
+                    RESUME_VAL_LOSSES = None
+                    RESUME_TEST_LOSSES = None
+                    RESUME_LR_HISTORY = None
+                    print("[Resume] Cross-phase run will start from epoch 1")
+                elif isinstance(checkpoint, dict):
                     if 'scheduler' in checkpoint:
                         SCHEDULER_STATE = checkpoint['scheduler']
-                        print("✓ 从检查点读取到 Scheduler 状态")
+                        print("[Resume] Scheduler state loaded from checkpoint")
                     if 'amp_scaler' in checkpoint:
                         SCALER_STATE = checkpoint['amp_scaler']
-                        print("✓ 从检查点读取到 AMP scaler 状态")
-                    
-                    # ✅ 新增：读取历史（旧 checkpoint 没有这些键时保持 None）
+                        print("[Resume] AMP scaler state loaded from checkpoint")
+
                     RESUME_TRAIN_LOSSES = checkpoint.get('train_losses')
                     RESUME_VAL_LOSSES = checkpoint.get('val_losses')
                     RESUME_TEST_LOSSES = checkpoint.get('test_losses')
                     RESUME_LR_HISTORY = checkpoint.get('lr_history')
                 else:
-                    print("警告: 检查点格式异常")
+                    print("[Resume] Warning: unsupported checkpoint format")
             except Exception as e:
-                print(f"警告: 读取检查点头信息失败: {e}")
+                print(f"[Resume] Warning: failed to read checkpoint metadata: {e}")
         else:
             print(f"错误: 指定的恢复路径 {args.resume} 不存在")
             exit(1)
@@ -1063,14 +1282,44 @@ def main():
             print(f"警告: 未找到预训练模型。将从头开始训练 {CURRENT_STAGE}倍 模型。")
             PROGRESSIVE_TRAINING = False
         else:
-            # === 修正提示：skip 输入通道已由 2(含mask) -> 1(仅bicubic) ===
-            print(f"⚠️  检测到模型输入通道数可能已变更（旧: 2通道含mask -> 新: 1通道仅bicubic），将忽略旧的预训练模型以避免 shape mismatch")
-            print(f"将从头开始训练新的1通道 skip/inpainting 模型")
-            PROGRESSIVE_TRAINING = False
-            PRETRAINED_MODEL_PATH_LOCAL = None
-            # ============================================
+            if USE_DIFFUSION:
+                if load_ae_only:
+                    print("[Pretrain] 扩散模式：将仅加载 AE 权重 (latent_autoencoder.*)")
+                else:
+                    print("[Pretrain] 扩散模式：将加载预训练权重（若层匹配）")
+            else:
+                # ----------------------------------------------------------------------
+                # 2026-04-28 修复: 这段防御代码原本是为 UNet skip-mode (2 通道 bicubic+mask
+                # → 1 通道 bicubic) 的历史迁移做保护, 但它无脑对所有非扩散模型生效, 导致
+                # SwinIR / 渐进训练 (x2 → x4 warm-start) 永远被强制走"从头训练"路径,
+                # x2 训出来的 ckpt 完全用不上。
+                #
+                # 真正需要这道保护的场景: DOWNSAMPLE_METHOD='skip' 的旧 UNet 2 通道 ckpt。
+                # 现在 SwinIR + psf 模式不存在通道数迁移问题, 应放行让加载逻辑自己处理
+                # shape mismatch (后面 load_state_dict(strict=False) 会跳过不匹配层)。
+                # ----------------------------------------------------------------------
+                _is_legacy_skip_unet = (
+                    DOWNSAMPLE_METHOD == 'skip'
+                    and MODEL_TYPE in ('UNet', 'UNet_4x_Progressive')
+                )
+                if _is_legacy_skip_unet:
+                    print(f"⚠️  [Legacy UNet skip-mode 兼容] 检测到旧 2 通道 (bicubic+mask) → 1 通道迁移, 跳过预训练加载")
+                    PROGRESSIVE_TRAINING = False
+                    PRETRAINED_MODEL_PATH_LOCAL = None
+                else:
+                    print(f"[Pretrain] 渐进式训练: 将从 {PRETRAINED_MODEL_PATH_LOCAL}")
+                    print(f"           加载 x{CURRENT_STAGE//2 if CURRENT_STAGE >= 2 else 1} 模型权重作为 x{CURRENT_STAGE} warm-start")
+                    print(f"           (encoder/RSTB 层会复用, 上采样头 shape mismatch 时自动重新初始化)")
     
     print_config()
+    if USE_DIFFUSION:
+        if PRETRAINED_MODEL_PATH_LOCAL:
+            if load_ae_only:
+                print(f"[运行时配置] 预训练权重来源: {PRETRAINED_MODEL_PATH_LOCAL} (仅加载 latent_autoencoder.*)")
+            else:
+                print(f"[运行时配置] 预训练权重来源: {PRETRAINED_MODEL_PATH_LOCAL}")
+        else:
+            print("[运行时配置] 预训练权重来源: 无")
     
     # 获取数据文件
     current_data_folder = get_current_data_folder()
@@ -1299,56 +1548,226 @@ def main():
         try:
             # 修改接收返回值，获取 config
             model, num_matched, num_mismatched, loaded_config = load_model_with_mismatch_handler(
-                model, PRETRAINED_MODEL_PATH_LOCAL, DEVICE)
+                model,
+                PRETRAINED_MODEL_PATH_LOCAL,
+                DEVICE,
+                allowed_prefixes=(['latent_autoencoder.'] if (USE_DIFFUSION and load_ae_only) else None)
+            )
             print(f"成功加载模型权重: {num_matched} 个匹配层, {num_mismatched} 个不匹配层")
-            
+
+            # 像素残差连接切换：如果旧模型没用残差但新配置开启了，重置 final_head 为近零值
+            # 避免 lr_up + old_full_HR_output ≈ 2×HR 的灾难性初始预测
+            from config import USE_PIXEL_RESIDUAL
+            if bool(USE_PIXEL_RESIDUAL):
+                _was_residual = loaded_config.get('use_pixel_residual', False)
+                if not _was_residual:
+                    _reset_done = False
+                    # 旧模型不用残差 → 新模型开启残差 → 必须重初始化 final_head
+                    _cond_unet = None
+                    if hasattr(model, 'diffusion') and hasattr(model.diffusion, 'denoise_model'):
+                        _cond_unet = model.diffusion.denoise_model
+                    elif hasattr(model, 'denoise_model'):
+                        _cond_unet = model.denoise_model
+                    if _cond_unet is not None and hasattr(_cond_unet, 'base_unet') and hasattr(_cond_unet.base_unet, 'final_head'):
+                        fh = _cond_unet.base_unet.final_head
+                        for p in fh.parameters():
+                            nn.init.zeros_(p)
+                        _reset_done = True
+                        print("✓ [残差切换] 已将 final_head 权重重置为零（旧模型→残差模型过渡）")
+                        print("  └─ 初始输出 = lr_up + 0 = bicubic，fine-tune 将逐步学习高频残差")
+
+                    # 非扩散路径（如 SwinIR）：将重建头置零，避免切换后出现基线叠加偏移。
+                    if (not _reset_done) and hasattr(model, 'zero_init_reconstruction_head'):
+                        model.zero_init_reconstruction_head()
+                        _reset_done = True
+                        print("✓ [残差切换] 已将 SwinIR 重建头权重重置为零（旧模型→残差模型过渡）")
+                        print("  └─ 初始输出 = bilinear(LR) + 0，fine-tune 将逐步学习高频残差")
+
             # 如果是恢复训练，尝试读取 epoch
-            if args.resume:
-                # 尝试从文件直接读取 epoch (如果 load_model_with_mismatch_handler 返回的 config 不够，需重新读取文件头)
-                checkpoint = torch.load(PRETRAINED_MODEL_PATH_LOCAL, map_location='cpu', weights_only=False)
-                if isinstance(checkpoint, dict) and 'epoch' in checkpoint:
-                    START_EPOCH = checkpoint['epoch'] + 1
-                    print(f"从第 {START_EPOCH} 轮继续训练 (上次保存于第 {checkpoint['epoch']} 轮)")
-                else:
-                    print("未在检查点中找到 epoch 信息，将从第 1 轮开始计数")
+            if args.resume and RESUME_METADATA.get('saved_epoch') is not None:
+                print(
+                    f"[Resume] Loaded checkpoint metadata from epoch {RESUME_METADATA['saved_epoch']} "
+                    f"-> next epoch {START_EPOCH}"
+                )
 
         except Exception as e:
             print(f"加载模型时出错: {e}")
             if args.resume:
                 print("恢复训练失败，程序退出")
                 exit(1)
-    
+    else:
+        # 从头训练 + USE_PIXEL_RESIDUAL=True：零初始化 final_head
+        # 理由：初始 out_res=0 → 初始输出 = lr_up + 0 = bicubic
+        # 这样初始 SSIM ≈ 0.85（而非随机初始化的 ~0.5），收敛显著加快
+        # 同 ControlNet / ADM / SD 的 zero_module 惯例
+        from config import USE_PIXEL_RESIDUAL
+        if bool(USE_PIXEL_RESIDUAL) and USE_DIFFUSION:
+            _cond_unet = None
+            if hasattr(model, 'diffusion') and hasattr(model.diffusion, 'denoise_model'):
+                _cond_unet = model.diffusion.denoise_model
+            elif hasattr(model, 'denoise_model'):
+                _cond_unet = model.denoise_model
+            if _cond_unet is not None and hasattr(_cond_unet, 'base_unet') and hasattr(_cond_unet.base_unet, 'final_head'):
+                fh = _cond_unet.base_unet.final_head
+                for p in fh.parameters():
+                    nn.init.zeros_(p)
+                print("✓ [从头训练] 已将 final_head 权重零初始化")
+                print("  └─ 初始输出 = lr_up + 0 = bicubic，模型只学习高频残差")
+                print("  └─ 预期初始 SSIM ≈ 0.85（而非随机初始化的 ~0.5）")
+        elif bool(USE_PIXEL_RESIDUAL) and (not USE_DIFFUSION) and hasattr(model, 'zero_init_reconstruction_head'):
+            model.zero_init_reconstruction_head()
+            print("✓ [从头训练] 已将 SwinIR 重建头权重零初始化")
+            print("  └─ 初始输出 = bilinear(LR) + 0，模型只学习高频残差")
+
     # 训练模型
     # [修改] weight_decay=1e-2：较强正则；是否使用 Dropout 由 config.DROPOUT_RATE 决定（推理时 eval() 会自动禁用 Dropout）
-    optimizer = optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-2)
+    if USE_DIFFUSION and hasattr(model, 'configure_latent_training_phase'):
+        try:
+            model.configure_latent_training_phase(LATENT_TRAINING_PHASE)
+            print(f"潜变量训练阶段: {LATENT_TRAINING_PHASE}")
+        except Exception as e:
+            print(f"设置潜变量训练阶段失败，将回退为 joint: {e}")
+            model.configure_latent_training_phase('joint')
+
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = optim.AdamW(trainable_params, lr=LEARNING_RATE, weight_decay=1e-2)
     
     # 如果是恢复训练且checkpoint中有optimizer状态，可以在这里加载 (可选)
     if args.resume and PRETRAINED_MODEL_PATH_LOCAL:
-        try:
-            checkpoint = torch.load(PRETRAINED_MODEL_PATH_LOCAL, map_location=DEVICE, weights_only=False)
-            if isinstance(checkpoint, dict):
-                # 1. 恢复 Optimizer (学习率)
-                if 'optimizer' in checkpoint and checkpoint['optimizer'] is not None:
-                    try:
-                        optimizer.load_state_dict(checkpoint['optimizer'])
-                        print("✓ 已恢复优化器状态 (包含学习率等)")
-                    except Exception as e:
-                        print(f"⚠️ 恢复优化器状态失败: {e}")
-                else:
-                    print("提示: 该 .pth 未包含 optimizer 状态（常见于 best/final 导出权重）。")
-                    print("      将使用当前配置的初始学习率继续训练；如需真正断点续训，请使用 *_ckpt_epoch_*.pth")
-                    print("      或在 config.py 中设置 CHECKPOINT_INTERVAL>0 以生成可恢复的 checkpoint。")
+        if not RESTORE_TRAINING_STATE:
+            print("[Resume] Cross-phase resume: optimizer, scheduler, AMP scaler, and histories are reset")
+        else:
+            try:
+                checkpoint = RESUME_CHECKPOINT if isinstance(RESUME_CHECKPOINT, dict) else torch.load(
+                    PRETRAINED_MODEL_PATH_LOCAL, map_location=DEVICE, weights_only=False
+                )
+                if isinstance(checkpoint, dict):
+                    if 'optimizer' in checkpoint and checkpoint['optimizer'] is not None:
+                        try:
+                            optimizer.load_state_dict(checkpoint['optimizer'])
+                            print("[Resume] Optimizer state restored from checkpoint")
+                            # ============================================================
+                            # 2026-04-20 修复: load_state_dict 会把 checkpoint 里的旧 LR
+                            # 覆盖 config.LEARNING_RATE 的新值。这里强制同步到 config 当前值,
+                            # 使得改完 config 里的 LR 后 --resume 能立即生效。
+                            # 保留其他 optimizer 状态(momentum / exp_avg / exp_avg_sq)。
+                            # ============================================================
+                            try:
+                                _ckpt_lr_list = [pg.get('lr', None) for pg in optimizer.param_groups]
+                                for _pg in optimizer.param_groups:
+                                    _pg['lr'] = float(LEARNING_RATE)
+                                    # initial_lr 用于某些 scheduler (如 CosineAnnealingLR)
+                                    if 'initial_lr' in _pg:
+                                        _pg['initial_lr'] = float(LEARNING_RATE)
+                                print(f"[Resume] LR override: checkpoint {_ckpt_lr_list} -> config {LEARNING_RATE}")
+                            except Exception as _e_lr:
+                                print(f"[Resume] LR override failed (non-fatal): {_e_lr}")
+                        except Exception as e:
+                            print(f"[Resume] Failed to restore optimizer state: {e}")
+                    else:
+                        print("[Resume] Checkpoint has no optimizer state; using the current optimizer init")
+                        print("[Resume] For exact same-phase restarts, prefer *_ckpt_epoch_*.pth files")
 
-                # 2. 提取 Scheduler 状态 (耐心值)
-                if 'scheduler' in checkpoint and checkpoint['scheduler'] is not None:
-                    SCHEDULER_STATE = checkpoint['scheduler']
-                    print("✓ 检测到调度器状态，准备恢复")
-                # 3. 提取 AMP scaler 状态
-                if 'amp_scaler' in checkpoint and checkpoint['amp_scaler'] is not None:
-                    SCALER_STATE = checkpoint['amp_scaler']
-                    print("✓ 检测到 AMP scaler 状态，准备恢复")
-        except Exception as e:
-            print(f"⚠️ 恢复优化器/调度器状态失败 (将使用新初始化的优化器): {e}")
+                    if 'scheduler' in checkpoint and checkpoint['scheduler'] is not None:
+                        SCHEDULER_STATE = checkpoint['scheduler']
+                        print("[Resume] Scheduler state ready to restore")
+                    if 'amp_scaler' in checkpoint and checkpoint['amp_scaler'] is not None:
+                        SCALER_STATE = checkpoint['amp_scaler']
+                        print("[Resume] AMP scaler state ready to restore")
+            except Exception as e:
+                print(f"[Resume] Failed to restore optimizer or scheduler state: {e}")
+
+    # ============================================================
+    # 【GAN 模式】构造判别器 + D 优化器 (仅当 --gan)
+    # ============================================================
+    discriminator = None
+    optimizer_D = None
+    if args.gan:
+        from config import (
+            GAN_DISCRIMINATOR_BASE_CHANNELS,
+            G_LEARNING_RATE, D_LEARNING_RATE,
+            GAN_ADAM_BETA1, GAN_ADAM_BETA2,
+        )
+        print("\n===== 启用 GAN 对抗训练模式 =====")
+        if USE_DIFFUSION:
+            raise RuntimeError("GAN 模式与扩散模型不兼容, 请关掉 USE_DIFFUSION 或不要传 --gan")
+
+        # 1. 构造判别器 (输入通道与 HR 一致: MSI 都是 1 通道)
+        discriminator = build_discriminator(
+            in_channels=1,
+            base_channels=GAN_DISCRIMINATOR_BASE_CHANNELS,
+            use_log1p_norm=True,
+        ).to(DEVICE)
+        n_D = sum(p.numel() for p in discriminator.parameters())
+        print(f"判别器构建完成: {n_D:,} 参数")
+
+        # 2. 可选: 恢复 D 权重
+        if args.gan_resume_d is not None and os.path.exists(args.gan_resume_d):
+            try:
+                d_ckpt = torch.load(args.gan_resume_d, map_location=DEVICE, weights_only=False)
+                if isinstance(d_ckpt, dict) and 'state_dict' in d_ckpt:
+                    discriminator.load_state_dict(d_ckpt['state_dict'], strict=False)
+                else:
+                    discriminator.load_state_dict(d_ckpt, strict=False)
+                print(f"✓ D 权重已从 {args.gan_resume_d} 恢复")
+            except Exception as e:
+                print(f"⚠ D 权重恢复失败: {e}")
+
+        # 3. 覆盖 G 优化器 LR (使用 GAN 专用 LR + Adam β(0.5, 0.999))
+        #    注: 如果 --resume 已恢复 optimizer state, 下面会重建 G 优化器并清除状态
+        trainable_G = [p for p in model.parameters() if p.requires_grad]
+        optimizer = optim.Adam(
+            trainable_G, lr=G_LEARNING_RATE,
+            betas=(GAN_ADAM_BETA1, GAN_ADAM_BETA2),
+        )
+        print(f"G 优化器重建 (Adam, lr={G_LEARNING_RATE}, "
+              f"betas=({GAN_ADAM_BETA1}, {GAN_ADAM_BETA2}))")
+        print("  └─ 注意: 如果你用了 --resume, G 的 optimizer 状态已被 GAN 模式重置。")
+        print("  └─ 只有模型权重从 v4 checkpoint warm-start。")
+
+        # 4. D 优化器
+        optimizer_D = optim.Adam(
+            [p for p in discriminator.parameters() if p.requires_grad],
+            lr=D_LEARNING_RATE,
+            betas=(GAN_ADAM_BETA1, GAN_ADAM_BETA2),
+        )
+        print(f"D 优化器创建 (Adam, lr={D_LEARNING_RATE})")
+        print("===============================\n")
+
+    # ============================================================
+    # 【关键修复】训练开始前重定向 stdout/stderr 到日志文件
+    # 原因：VSCode Electron renderer 进程有 ~2-4 GB V8 堆限制，
+    #       即使减少终端输出，长时间运行后 xterm.js/extension host 仍会触顶 OOM。
+    # 方案：让 Python 完全不再向终端写入，所有输出进入日志文件。
+    #       你用 VSCode 的「文件」标签打开日志文件，即可实时查看进度。
+    # ============================================================
+    try:
+        from config import REDIRECT_STDOUT_TO_FILE
+    except ImportError:
+        REDIRECT_STDOUT_TO_FILE = True
+
+    _training_log_path = None
+    if REDIRECT_STDOUT_TO_FILE:
+        _training_log_path = os.path.join(
+            RESULTS_FOLDER,
+            f"train_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        )
+        try:
+            _training_log_file = open(_training_log_path, 'w', buffering=1, encoding='utf-8')
+            # 最后一次在终端告知日志位置
+            print(f"\n[重定向] 训练输出将全部写入日志文件：\n  {_training_log_path}")
+            print("  └─ 在 VSCode 里打开该文件即可实时查看（文件修改后会自动刷新）")
+            print("  └─ 训练进行中终端不再有任何输出（避免 VSCode OOM）\n")
+            sys.stdout.flush()
+            # 保存原始 stdout/stderr 以便训练结束后恢复
+            _orig_stdout = sys.stdout
+            _orig_stderr = sys.stderr
+            sys.stdout = _training_log_file
+            sys.stderr = _training_log_file
+        except Exception as _e:
+            print(f"[警告] 无法创建日志文件 {_training_log_path}: {_e}")
+            print("  └─ 将继续使用终端输出（存在 VSCode OOM 风险）")
+            _training_log_path = None
 
     try:
         if USE_DIFFUSION:
@@ -1368,6 +1787,32 @@ def main():
                 # 旧 checkpoint 没有就传 None
                 resume_train_metrics_history=None,
                 resume_val_metrics_history=None
+            )
+        elif args.gan:
+            # ============================================================
+            # GAN 对抗训练 (U-Net PatchGAN + hinge loss, 2026-04-17)
+            # 目标: 打破 v4 回归均值-模糊陷阱, 恢复高频纹理
+            # 强烈建议配合 --resume <v4_best.pth> 做 warm-start
+            # ============================================================
+            train_losses, val_losses, test_losses, train_metrics_hist, val_metrics_hist = train_gan(
+                model, discriminator,
+                train_dataloader, val_dataloader,
+                optimizer_G=optimizer, optimizer_D=optimizer_D,
+                num_epochs=NUM_EPOCHS, device=DEVICE, test_dataloader=test_dataloader,
+                no_perceptual=NO_PERCEPTUAL, light_perceptual=LIGHT_PERCEPTUAL,
+                use_amp=USE_AMP,
+                scaler_G=scaler, scaler_D=None,       # D 内部会自动创建 scaler
+                debug=args.debug,
+                start_epoch=START_EPOCH,
+                # 注: GAN 模式重建优化器, 不复用旧 scheduler/scaler state
+                resume_scheduler_state_G=None, resume_scheduler_state_D=None,
+                resume_amp_scaler_state_G=None, resume_amp_scaler_state_D=None,
+                resume_train_losses=RESUME_TRAIN_LOSSES,
+                resume_val_losses=RESUME_VAL_LOSSES,
+                resume_test_losses=RESUME_TEST_LOSSES,
+                resume_lr_history=RESUME_LR_HISTORY,
+                resume_train_metrics_history=None,
+                resume_val_metrics_history=None,
             )
         else:
             train_losses, val_losses, test_losses, train_metrics_hist, val_metrics_hist = train_model(
@@ -1413,6 +1858,21 @@ def main():
         raise
     else:
         pass
+    finally:
+        # 恢复 stdout/stderr（如果之前做了重定向）
+        if _training_log_path is not None:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+                sys.stdout = _orig_stdout
+                sys.stderr = _orig_stderr
+                try:
+                    _training_log_file.close()
+                except Exception:
+                    pass
+                print(f"\n[重定向] 训练输出已保存至：{_training_log_path}")
+            except Exception:
+                pass
     
     # 保存模型和结果
     save_and_suggest_next_stage(model, train_losses, val_losses, test_losses, full_dataset=full_dataset)
