@@ -1,163 +1,120 @@
-# MSI Super-Resolution Reconstruction
+# Deep Super-Resolution for Mass Spectrometry Imaging
 
-A deep learning-based tool for Mass Spectrometry Imaging (MSI) data super-resolution using an enhanced U-Net architecture.
+A systematic benchmark of deep super-resolution (SR) methods for **single-modality**
+mass spectrometry imaging (MSI), and the code for the paper
+*"Simple Regression Outperforms Generative Diffusion: A Systematic Benchmark of Deep
+Super-Resolution for Mass Spectrometry Imaging."*
 
-## Features
+The benchmark trains and evaluates seven representative SR approaches for 4× MSI
+reconstruction under one identical pipeline. A simple regression model —
+**SwinIR with a plain Charbonnier loss and a parameter-free pixel-space residual
+connection** — gives the highest quantitative fidelity, outperforming convolutional,
+diffusion-based (BBDM, LDM), and multimodal (MOSR) baselines.
 
-- Enhanced U-Net architecture with attention mechanisms and edge enhancement modules
-- Multiple loss functions: MSE, SSIM, edge-aware, and frequency-domain loss
-- Various normalization strategies: patch-level, image-level, channel-level, batch-level, and mixed normalization
-- Efficient data processing: ImzML format support, multi-channel batch processing, memory optimization
-- Flexible training strategies: early stopping, learning rate scheduling, multi-scale training
-- Complete data processing pipeline: preprocessing, save/load optimization, data augmentation
-- Detailed training monitoring and evaluation metrics
+## Methods benchmarked
 
-## Installation Requirements
+| Family | Methods |
+|---|---|
+| Interpolation | bilinear, bicubic |
+| Convolutional | U-Net |
+| Transformer | **SwinIR (ours)** |
+| Diffusion | BBDM, LDM |
+| GAN backbone | MOSR (RRDBNet, applied single-modally) |
+
+(ResShift is additionally provided as an optional baseline.)
+
+## Installation
 
 ```bash
-# Core dependencies
-pip install torch numpy matplotlib tqdm scikit-image pyimzml
-
-# Optional dependencies (for advanced image processing)
-pip install scipy
+pip install torch numpy scipy scikit-image matplotlib tqdm pyimzml opencv-python lpips
 ```
 
-## Project Structure
+Tested with Python 3.10+ and PyTorch on a single NVIDIA RTX 4090 (BF16).
+
+## Project structure
 
 ```
 .
-├── models/                  # Model definitions
-│   ├── __init__.py         # Model package initialization
-│   ├── unet.py             # U-Net model implementation
-│   └── attention.py        # Attention mechanism modules
-├── data_utils/              # Data processing utilities
-│   ├── dataset.py          # Dataset class definitions
-│   ├── imzml_processing.py # ImzML file processing
-│   └── patch_operations.py # Image patch operations
-├── main.py                  # Main program entry
-├── training.py              # Training functions
-├── losses.py                # Loss function definitions
-├── config.py                # Configuration parameters
-└── __init__.py              # Package initialization
+├── main.py                     # Training entry point
+├── config.py                   # All configuration (paths, model, training)
+├── training.py                 # Training / fine-tuning loop
+├── losses.py                   # Charbonnier and auxiliary losses
+├── evaluate_model.py           # Model evaluation utilities
+├── apply_superres_unet.py      # Apply a trained model + Top-50 evaluation pipeline
+├── bilinear_baseline.py        # Interpolation baselines (bilinear / bicubic)
+├── progressive_train.py        # Progressive 2x->4x warm-start experiment
+├── ae_only_recon_check.py      # Autoencoder reconstruction check (for LDM)
+├── apply_resshift_msi.py       # ResShift baseline wrapper (optional)
+├── apply_with_real_lrhr.py     # Real adjacent-section / self-downsample evaluation
+├── register_msi.py             # Shared affine registration for real adjacent sections
+├── draw_channel_metrics_from_csv.py
+├── download_metaspace.ipynb    # Download public MSI datasets from METASPACE
+├── models/
+│   ├── swinir.py               # SwinIR backbone (final model)
+│   ├── unet.py                 # U-Net baseline
+│   ├── diffusion.py            # BBDM / LDM diffusion models
+│   ├── attention.py            # Attention modules
+│   └── discriminator.py        # GAN discriminator
+└── data_utils/
+    ├── dataset.py              # Dataset / patch pipeline
+    ├── imzml_processing.py     # imzML loading and ion-image reconstruction
+    ├── memmap_pairs_dataset.py # Memory-mapped LR/HR pair dataset
+    └── patch_operations.py     # Patch extraction utilities
 ```
+
+## Data
+
+Public training data are 70 high-resolution MSI datasets in imzML format from
+[METASPACE](https://metaspace2020.eu) (see `download_metaspace.ipynb`). Low-resolution
+inputs are synthesized retrospectively by Gaussian-PSF blur followed by 4× bicubic
+downsampling. Data files (`*.imzML`, `*.npy`, …) and model weights (`*.pth`) are **not**
+tracked in git; configure their locations in `config.py`.
 
 ## Usage
 
-### 1. Configure Parameters
+### 1. Configure
 
-Modify the `config.py` file to adapt to your data and requirements:
+Edit `config.py` to set your data paths and the run configuration:
 
 ```python
-# Path configuration
-IMZML_FOLDER = "path_to_your_imzML_folder"
-REF_MZ_FILE = "path_to_reference_mz_values"
-LR_SUFFIX = "_downsampled_2_average.imzML"  # Low-resolution file suffix
-
-# Data processing configuration
-DOWNSAMPLE_FACTOR = 2  # Downsampling factor
-PATCH_SIZE_LR = 32     # Low-resolution patch size
+IMZML_FOLDER      = "path/to/imzML/folder"
+DOWNSAMPLE_FACTOR = 4          # super-resolution factor
+DOWNSAMPLE_METHOD = "psf"      # PSF + bicubic degradation
+PATCH_SIZE_LR     = 64         # HR patch = 4 x 64 = 256
 ```
 
-### 2. Run the Program
+### 2. Train
 
 ```bash
 python main.py
 ```
 
-The program will prompt you to choose a data loading method:
+SwinIR is trained for 300 epochs at learning rate 1e-4, then fine-tuned for 100 epochs
+at 1e-5, with a single Charbonnier loss and the parameter-free pixel-space residual
+connection.
 
-- Load from preprocessed data
-- Reprocess data
+### 3. Evaluate / apply
 
-### 3. Training Flow
+```bash
+# Apply a trained model to an image and compute Top-50 metrics (PSNR / SSIM / PCC / LPIPS)
+python apply_superres_unet.py --help
 
-The program will automatically:
-
-- Load and process ImzML data
-- Create training, validation, and test datasets
-- Initialize and train the model
-- Save the best model and training results
-- Evaluate model performance on the test set
-
-## Model Architecture
-
-This project uses an enhanced U-Net architecture with the following improvements:
-
-- **Multi-scale Feature Fusion**: Integrates features from different levels
-- **Non-local Attention Module**: Captures global context information
-- **Global Context Awareness**: Enhances the model's global understanding
-- **Edge Enhancement Module**: Improves edge detail reconstruction
-- **Dropout Regularization**: Improves model generalization
-- **GroupNorm Normalization**: Better suited for small batch training
-
-## Loss Functions
-
-The project implements a combination of loss functions:
-
-```python
-def compute_loss(pred, target, loss_type='comprehensive'):
-    if loss_type == 'comprehensive':
-        # Combine multiple loss functions
-        mse_loss = F.mse_loss(pred, target)
-        ssim_loss = pytorch_ssim_loss(pred, target)
-        edge_loss = edge_aware_loss(pred, target, edge_weight=5.0)
-        freq_loss = frequency_loss(pred, target)
-
-        # Balance weights of different losses
-        return 0.5 * mse_loss + 0.2 * ssim_loss + 0.2 * edge_loss + 0.1 * freq_loss
+# Real-data evaluation (controlled self-downsampling or adjacent-section comparison)
+python apply_with_real_lrhr.py --model swinir --self_downsample ...
 ```
 
-## Data Processing Workflow
+## Evaluation protocol
 
-- **ImzML Loading**: Load MSI data from ImzML files into data cubes
-- **Dimension Adjustment**: Ensure HR/LR data dimensions meet super-resolution requirements
-- **Patch Extraction**: Extract image patches using overlapping strategy
-- **Data Filtering**: Remove invalid or low-quality patches
-- **Normalization**: Apply various normalization strategies
-- **Data Augmentation**: Random rotation, flipping, contrast adjustment, noise addition
+Because an MSI dataset contains thousands of m/z channels of widely varying quality,
+all methods are compared under a **Top-50 protocol**: channels are ranked by
+`total intensity × largest-connected-component fraction`, and the 50 highest-scoring
+(strong, spatially coherent) channels are evaluated with per-image 99th-percentile
+normalization. Reported metrics are PSNR, SSIM, Pearson correlation (PCC), and LPIPS.
 
-## Training Optimization Strategies
+## Citation
 
-- **Early Stopping**: Prevent overfitting
-- **Learning Rate Scheduling**: Adaptively adjust learning rate
-- **Multi-scale Training**: Enhance model adaptability to different scales
-- **Comprehensive Loss Function**: Balance pixel-level accuracy and perceptual quality
-- **Batch Normalization Options**: Handle data with different intensity ranges
-
-## Preprocessed Data Saving and Loading
-
-For efficiency, the project supports saving and loading preprocessed data:
-
-```python
-# Save preprocessed data
-dataset.save_processed_data(save_path)
-
-# Load preprocessed data
-dataset.load_processed_data(load_path)
-```
-
-## Example Results
-
-Training will generate:
-
-- Training and validation loss curve plots
-- Best model weights file
-- Detailed training logs
-
-## Contribution Guidelines
-
-Issue reports and improvement suggestions are welcome. To contribute code, please follow these steps:
-
-1. Fork the repository
-2. Create your feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add some amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
+If you use this code, please cite our paper (full citation to be added upon publication).
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
-
-## Acknowledgements
-
-Thanks to everyone who provided support and suggestions for this project, especially the researchers in the Mass Spectrometry Imaging field for their valuable feedback.
+MIT License — see [LICENSE](LICENSE).

@@ -632,13 +632,9 @@ class SwinIR(nn.Module):
 # Factory helpers for common configs
 # ---------------------------------------------------------------------------
 def swinir_lightweight_x4(in_chans=1, img_size=64, upscale=4, **kwargs):
-    """
-    SwinIR-Lightweight (函数名保留 _x4 兼容旧代码, 实际 upscale 由参数控制)
-    Params ~ 12M. Recommended starting point for MSI.
-
-    Args:
-        upscale: SR 放大倍数 (2/3/4/8 等). 默认 4 兼容旧调用, 渐进训练 x2 时传 2。
-    """
+    """SwinIR-Lightweight (~12M params). Recommended starting point for MSI.
+    The _x4 name is kept for backward compatibility; the actual factor is `upscale`
+    (e.g. pass 2 for the x2 stage of progressive training)."""
     return SwinIR(
         img_size=img_size,
         patch_size=1,
@@ -648,7 +644,7 @@ def swinir_lightweight_x4(in_chans=1, img_size=64, upscale=4, **kwargs):
         num_heads=(6, 6, 6, 6),
         window_size=8,
         mlp_ratio=2.0,
-        upscale=int(upscale),     # ← 由参数控制, 不再硬编码 4
+        upscale=int(upscale),     # controlled by the argument, not hard-coded to 4
         img_range=1.0,
         upsampler='pixelshuffledirect',
         resi_connection='1conv',
@@ -657,13 +653,9 @@ def swinir_lightweight_x4(in_chans=1, img_size=64, upscale=4, **kwargs):
 
 
 def swinir_classical_x4(in_chans=1, img_size=64, upscale=4, **kwargs):
-    """
-    SwinIR-Classical (函数名保留 _x4 兼容旧代码, 实际 upscale 由参数控制)
-    Params ~ 28M. Stronger but needs more data / time.
-
-    Args:
-        upscale: SR 放大倍数 (2/3/4/8 等). 默认 4 兼容旧调用, 渐进训练 x2 时传 2。
-    """
+    """SwinIR-Classical (~28M params). Stronger but needs more data / time.
+    The _x4 name is kept for backward compatibility; the actual factor is `upscale`
+    (e.g. pass 2 for the x2 stage of progressive training)."""
     return SwinIR(
         img_size=img_size,
         patch_size=1,
@@ -673,7 +665,7 @@ def swinir_classical_x4(in_chans=1, img_size=64, upscale=4, **kwargs):
         num_heads=(6, 6, 6, 6, 6, 6),
         window_size=8,
         mlp_ratio=2.0,
-        upscale=int(upscale),     # ← 由参数控制, 不再硬编码 4
+        upscale=int(upscale),     # controlled by the argument, not hard-coded to 4
         img_range=1.0,
         upsampler='pixelshuffle',
         resi_connection='1conv',

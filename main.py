@@ -1,5 +1,5 @@
-# 添加环境变量设置，解决OpenMP和多进程相关错误
-# 注：dataset.py 的 channel_sqrt 分支已修复三元表达式语法错误，避免 import 阶段 SyntaxError
+# set environment variables to avoid OpenMP / multiprocessing errors
+
 import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 os.environ['OMP_NUM_THREADS'] = '1'
@@ -16,16 +16,16 @@ import argparse
 from datetime import datetime
 import config as cfg_module
 
-# 导入自定义模块
+# project modules
 from config import (
     CURRENT_STAGE,
     DOWNSAMPLE_METHOD,
-    DOWNSAMPLE_FACTOR,  # 新增
+    DOWNSAMPLE_FACTOR,
     PROGRESSIVE_TRAINING,
     PRETRAINED_MODEL_PATH,
     REF_MZ_FILE,
     IMZML_FOLDER,
-    BASE_FOLDER,  # 新增
+    BASE_FOLDER,
     LR_SUFFIX,
     PATCH_SIZE_LR,
     PATCH_SIZE_HR,
@@ -46,17 +46,17 @@ from config import (
     GLOBAL_SCALE_FACTOR,
     LOSS_TYPE,
     USE_WHOLE_IMAGE_MODE,
-    USE_PROGRESSIVE_MODEL,  # 新增
-    MODEL_TYPE,  # 新增
-    RESULTS_FOLDER,  # 新增
-    NUM_EPOCHS,  # 新增
-    BATCH_SIZE,  # 新增
-    LEARNING_RATE,  # 新增
-    PATIENCE,  # 新增
-    get_current_data_folder,  # 新增
-    update_stage_config,  # 新增
-    print_config,  # 新增
-    # 新增Patch筛选参数
+    USE_PROGRESSIVE_MODEL,
+    MODEL_TYPE,
+    RESULTS_FOLDER,
+    NUM_EPOCHS,
+    BATCH_SIZE,
+    LEARNING_RATE,
+    PATIENCE,
+    get_current_data_folder,
+    update_stage_config,
+    print_config,
+    # patch-filter parameters
     PATCH_HR_MIN_NONZERO_RATIO,
     PATCH_HR_MIN_INTENSITY_THRESHOLD,
     PATCH_HR_MAX_INTENSITY_THRESHOLD,
@@ -67,8 +67,8 @@ from config import (
     DISABLE_PERCEPTUAL_LOSS,
     USE_LIGHTWEIGHT_PERCEPTUAL,
     USE_AUTO_MIXED_PRECISION,
-    USE_BBDM,  # <-- 新增：让训练端与 config 对齐
-    USE_R_PROCESSED_DATA, # 新增
+    USE_BBDM,
+    USE_R_PROCESSED_DATA,
     LATENT_TRAINING_PHASE,
 )
 
@@ -80,32 +80,32 @@ from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 from torch import nn, optim
 
-# 添加混合精度训练支持，更新导入路径
+# mixed-precision training support
 from torch.amp.grad_scaler import GradScaler
 
-# 新增
+
 import platform
 import multiprocessing as mp
 
-# === 新增：本地定义的健壮配对函数，处理 R 数据文件的后缀不匹配问题 ===
+# robust local pairing that handles the R-data suffix mismatch
 def pair_files_robust(lr_folder, hr_folder, lr_suffix, use_r_data=False):
     """
-    搜索 LR 文件并尝试匹配 HR 文件。
-    如果 use_r_data=True，额外检查 _matrix.npy 后缀的 HR 文件。
+    Search for LR files and try to match HR files.
+    If use_r_data=True, also check HR files with the _matrix.npy suffix.
     """
     pairs = []
     
     if not os.path.exists(lr_folder):
-        print(f"LR 文件夹不存在: {lr_folder}")
+        print(f"LR folder does not exist: {lr_folder}")
         return []
     
-    # 过滤文件
+    # filter files
     lr_files = sorted([f for f in os.listdir(lr_folder) if f.endswith(lr_suffix)])
-    print(f"在 {lr_folder} 中找到 {len(lr_files)} 个LR文件 (后缀: {lr_suffix})")
+    print(f"found {len(lr_files)} LR files in {lr_folder} (suffix: {lr_suffix})")
     
     for lr_file in lr_files:
-        # 提取基础名称
-        # 必须能够处理 _matrix.npy 这种长后缀
+        # extract the base name
+        # must handle the long _matrix.npy suffix
         if lr_file.endswith(lr_suffix):
             base_name = lr_file[:-len(lr_suffix)]
         else:
@@ -114,19 +114,19 @@ def pair_files_robust(lr_folder, hr_folder, lr_suffix, use_r_data=False):
         lr_path = os.path.join(lr_folder, lr_file)
         hr_path = None
         
-        # 1. 尝试标准的 .imzML 匹配
+        # 1. try the standard .imzML match
         cand_imzml = os.path.join(hr_folder, f"{base_name}.imzML")
         if os.path.exists(cand_imzml):
             hr_path = cand_imzml
         
-        # 2. 如果没找到且启用了 R 数据模式，尝试找 .npy
+        # 2. if not found and R-data mode is on, try .npy
         if hr_path is None and use_r_data:
-            # HR 文件通常是 "..._matrix.npy"
+            # HR files are usually "..._matrix.npy"
             cand_npy = os.path.join(hr_folder, f"{base_name}_matrix.npy")
             if os.path.exists(cand_npy):
                 hr_path = cand_npy
             else:
-                # 尝试不带 _matrix 的情况
+                # try the variant without _matrix
                 cand_npy_simple = os.path.join(hr_folder, f"{base_name}.npy")
                 if os.path.exists(cand_npy_simple):
                     hr_path = cand_npy_simple
@@ -134,82 +134,82 @@ def pair_files_robust(lr_folder, hr_folder, lr_suffix, use_r_data=False):
         if hr_path:
             pairs.append((hr_path, lr_path))
         else:
-            print(f"警告: 在 {hr_folder} 中未找到与 {lr_file} 对应的HR文件 (尝试了 .imzML 和 _matrix.npy)")
+            print(f"warning: no HR file in {hr_folder} matching {lr_file} (tried .imzML and _matrix.npy)")
             
     return pairs
 
 def parse_args():
-    """解析命令行参数"""
-    parser = argparse.ArgumentParser(description="渐进式超分辨率重建训练")
+    """Parse command-line arguments."""
+    parser = argparse.ArgumentParser(description="Progressive super-resolution training")
     parser.add_argument('--stage', type=int, choices=[2, 4, 8], default=CURRENT_STAGE,
-                        help='训练阶段 (2倍, 4倍 或 8倍)')
+                        help='training stage (2, 4 or 8)')
     parser.add_argument('--method', type=str, choices=['average', 'skip', 'psf'], default=DOWNSAMPLE_METHOD,
-                        help='下采样方法 (average / skip / psf)')
+                        help='downsampling method (average / skip / psf)')
     parser.add_argument('--progressive', action='store_true', 
-                        help='启用渐进式训练 (加载上一阶段模型)')
+                        help='enable progressive training (load the previous-stage model)')
     parser.add_argument('--model_path', type=str, default=None,
-                        help='预训练模型路径 (如果不指定但启用渐进式训练，将自动查找)')
+                        help='pretrained model path (auto-detected if omitted but progressive training is on)')
     parser.add_argument('--epochs', type=int, default=None,
-                        help='训练轮数 (如不指定则使用配置文件中的默认值)')
+                        help='number of epochs (defaults to the config value if omitted)')
     parser.add_argument('--batch_size', type=int, default=None,
-                        help='批次大小 (如不指定则使用配置文件中的默认值)')
+                        help='batch size (defaults to the config value if omitted)')
     parser.add_argument('--lr', type=float, default=None,
-                        help='学习率 (如不指定则使用配置文件中的默认值)')
+                        help='learning rate (defaults to the config value if omitted)')
     parser.add_argument('--norm_strategy', type=str, default=None,
                         choices=[
                             'absolute', 'patch', 'image', 'channel', 'joint_scale',
                             'batch', 'mixed', 'log+batch', 'log+absolute',
                             'patch_zscore', 'patch_minmax', 'standardize'
                         ],
-                        help='归一化策略')
-    # 修复：USE_MASK和MASK_THRESHOLD不在config.py中，设置默认值
+                        help='normalization strategy')
+    # USE_MASK and MASK_THRESHOLD are not in config.py; set defaults here
     parser.add_argument('--use_mask', action='store_true', default=False,
-                        help='是否使用掩码只计算有信号区域的损失')
+                        help='whether to mask the loss to signal regions only')
     parser.add_argument('--mask_threshold', type=float, default=0.01,
-                        help='判定为有信号的阈值')
+                        help='intensity threshold for a pixel to count as signal')
     
-    # 新增加速训练相关参数
+    # training-speed parameters
     parser.add_argument('--loss_type', type=str, default=None, 
                         choices=['mse', 'mae', 'comprehensive', 'light_comprehensive', 'ssim', 'edge', 'frequency'],
-                        help='损失函数类型 (light_comprehensive为不包含感知损失的轻量版)')
+                        help='loss type (light_comprehensive is a lightweight version without the perceptual loss)')
     parser.add_argument('--no_perceptual', action='store_true',
-                        help='禁用感知损失以加速训练')
+                        help='disable the perceptual loss to speed up training')
     parser.add_argument('--light_perceptual', action='store_true',
-                        help='使用轻量级感知损失 (仅使用VGG浅层特征)')
+                        help='use a lightweight perceptual loss (shallow VGG features only)')
     parser.add_argument('--amp', action='store_true',
-                        help='使用自动混合精度(AMP)训练以提升速度')
+                        help='use automatic mixed precision (AMP) for speed')
     
-    # 新增调试模式参数
+    # debug-mode parameter
     parser.add_argument('--debug', action='store_true',
-                        help='启用调试模式，输出更多训练信息')
+                        help='enable debug mode (more training output)')
     
-    # 新增强制重新处理数据的参数
+    # force data reprocessing
     parser.add_argument('--force_reprocess', action='store_true',
-                        help='强制重新处理数据，不使用缓存')
-    # 新增 DataLoader 稳定性相关参数
+                        help='force data reprocessing, ignore the cache')
+    # DataLoader stability parameters
     parser.add_argument('--workers', type=int, default=None,
-                        help='DataLoader workers 数量(默认: Windows=0, 其他平台=min(4, cpu//2) 或取 config.DATALOADER_NUM_WORKERS)')
+                        help='number of DataLoader workers (default: Windows=0, else min(4, cpu//2) or config.DATALOADER_NUM_WORKERS)')
     parser.add_argument('--timeout', type=int, default=300,
-                        help='DataLoader 超时(秒)，防止卡住时无限等待')
+                        help='DataLoader timeout (seconds) to avoid hanging forever')
     parser.add_argument('--no_pin_memory', action='store_true',
-                        help='禁用 pin_memory')
-    # 维持原参数：不传则使用 config 默认（而不是强制 False）
+                        help='disable pin_memory')
+    # if not passed, use the config default (not a forced False)
     parser.add_argument('--persistent_workers', action='store_true',
-                        help='开启持久 workers(仅当 workers>0 时生效；不传则使用 config.DATALOADER_PERSISTENT_WORKERS)')
-    # 新增：恢复训练参数
+                        help='enable persistent workers (only when workers>0; defaults to config.DATALOADER_PERSISTENT_WORKERS)')
+    # resume-training parameters
     parser.add_argument('--resume', type=str, default=None,
-                        help='从指定检查点恢复训练 (例如: results/diffusion_superres_best_model.pth)')
+                        help='resume training from a checkpoint (e.g. results/diffusion_superres_best_model.pth)')
     parser.add_argument('--load_ae_only', action='store_true',
-                        help='仅加载 latent_autoencoder.* 权重（用于 diffusion_only 第二步）')
+                        help='load only latent_autoencoder.* weights (for diffusion_only step 2)')
     parser.add_argument('--keep_memmap', action='store_true',
-                        help='训练完成后保留 memmap 临时文件（默认会自动删除）')
-    # === GAN 训练 (2026-04-17 新增) ===
+                        help='keep the memmap temp files after training (deleted automatically by default)')
+    # GAN training
     parser.add_argument('--gan', action='store_true',
-                        help='启用 GAN 对抗训练 (U-Net PatchGAN + hinge), 替代标准 train_model。'
-                             '强烈建议配合 --resume <v4_best_model.pth> 做 warm-start。')
+                        help='enable GAN adversarial training (U-Net PatchGAN + hinge), replacing standard train_model. '
+                             'strongly recommended together with --resume <v4_best_model.pth> for warm-start.')
     parser.add_argument('--gan_resume_d', type=str, default=None,
-                        help='恢复判别器权重的 checkpoint 路径 (可选). 仅当 --gan 时生效。'
-                             '不指定则 D 从随机初始化开始。')
+                        help='checkpoint path to resume the discriminator (optional, only with --gan). '
+                             'if omitted, D starts from random init.')
     return parser.parse_args()
 
 def save_training_parameters(save_path=None, full_dataset=None, model=None, 
@@ -217,30 +217,30 @@ def save_training_parameters(save_path=None, full_dataset=None, model=None,
                             loss_type=None, use_mask=None, mask_threshold=None,
                             no_perceptual=None, light_perceptual=None, use_amp=None,
                             lambda_grad=None, lambda_fft=None, lambda_tv=None):
-    """收集并保存所有训练相关的超参数到CSV文件，包括损失函数相关参数"""
+    """Collect and save all training hyperparameters (including loss params) to a CSV file."""
     if save_path is None:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         save_path = os.path.join(RESULTS_FOLDER, f"training_parameters_{timestamp}.csv")
     
-    # === 导入 config 模块以获取所有参数 ===
+    # import the config module to read all parameters
     import config as cfg_module
 
-    # 收集所有可配置参数
+    # collect all configurable parameters
     parameters = {
-        # 基础路径配置
+        # base paths
         "IMZML_FOLDER": get_current_data_folder(),
         "REF_MZ_FILE": REF_MZ_FILE,
         "LR_SUFFIX": LR_SUFFIX,
-        "USE_R_PROCESSED_DATA": USE_R_PROCESSED_DATA, # 记录到CSV
+        "USE_R_PROCESSED_DATA": USE_R_PROCESSED_DATA,
         
-        # 渐进式训练配置
+        # progressive-training config
         "PROGRESSIVE_TRAINING": PROGRESSIVE_TRAINING,
         "CURRENT_STAGE": CURRENT_STAGE,
         "PRETRAINED_MODEL_PATH": PRETRAINED_MODEL_PATH,
         "USE_PROGRESSIVE_MODEL": getattr(cfg_module, 'USE_PROGRESSIVE_MODEL', None),
         "MODEL_TYPE_CONFIG": getattr(cfg_module, 'MODEL_TYPE', None),
         
-        # 数据处理配置
+        # data-processing config
         "DOWNSAMPLE_FACTOR": DOWNSAMPLE_FACTOR,
         "DOWNSAMPLE_METHOD": DOWNSAMPLE_METHOD,
         "PATCH_SIZE_LR": PATCH_SIZE_LR,
@@ -255,12 +255,12 @@ def save_training_parameters(save_path=None, full_dataset=None, model=None,
         "HR_PAD_MULTIPLE": getattr(cfg_module, 'HR_PAD_MULTIPLE', 16 * CURRENT_STAGE),
         "MZ_TOLERANCE": getattr(cfg_module, 'MZ_TOLERANCE', None),
         
-        # 数据集划分配置
+        # dataset-split config
         "TRAIN_RATIO": TRAIN_RATIO,
         "VAL_RATIO": VAL_RATIO,
         "RANDOM_SEED": RANDOM_SEED,
         
-        # 训练配置
+        # training config
         "BATCH_SIZE": BATCH_SIZE,
         "LEARNING_RATE": LEARNING_RATE,
         "NUM_EPOCHS": NUM_EPOCHS,
@@ -272,7 +272,7 @@ def save_training_parameters(save_path=None, full_dataset=None, model=None,
         "CHECKPOINT_INTERVAL": getattr(cfg_module, 'CHECKPOINT_INTERVAL', None),
         "GRADIENT_ACCUMULATION_STEPS": getattr(cfg_module, 'GRADIENT_ACCUMULATION_STEPS', None),
         
-        # 归一化与掩码配置
+        # normalization and masking config
         "NORM_STRATEGY": NORM_STRATEGY,
         "GLOBAL_SCALE_FACTOR": GLOBAL_SCALE_FACTOR,
         "MSI_ZERO_MASK_THRESHOLD": getattr(cfg_module, 'MSI_ZERO_MASK_THRESHOLD', None),
@@ -282,14 +282,14 @@ def save_training_parameters(save_path=None, full_dataset=None, model=None,
         "LOG_HIGH_CLIP": getattr(cfg_module, 'LOG_HIGH_CLIP', None),
         "DESPIKE_MEDIAN_K": getattr(cfg_module, 'DESPIKE_MEDIAN_K', None),
         
-        # 数据增强
+        # data augmentation
         "ENABLE_AUGMENTATION": getattr(cfg_module, 'ENABLE_AUGMENTATION', None),
         "AUGMENTATION_PROB": getattr(cfg_module, 'AUGMENTATION_PROB', None),
         "AUGMENTATION_ROTATION": getattr(cfg_module, 'AUGMENTATION_ROTATION', None),
         "AUGMENTATION_FLIP": getattr(cfg_module, 'AUGMENTATION_FLIP', None),
         "AUGMENTATION_INTENSITY": getattr(cfg_module, 'AUGMENTATION_INTENSITY', None),
 
-        # patch筛选参数
+        # patch-filter parameters
         "PATCH_FILTER_MODE": getattr(cfg_module, 'PATCH_FILTER_MODE', None),
         "PATCH_HR_MIN_NONZERO_RATIO": PATCH_HR_MIN_NONZERO_RATIO,
         "PATCH_HR_MIN_INTENSITY_THRESHOLD": PATCH_HR_MIN_INTENSITY_THRESHOLD,
@@ -301,7 +301,7 @@ def save_training_parameters(save_path=None, full_dataset=None, model=None,
         "PATCH_MIN_MAX_COMPONENT_RATIO": getattr(cfg_module, 'PATCH_MIN_MAX_COMPONENT_RATIO', None),
         "PATCH_MAX_MEAN_DIFF_RATIO": getattr(cfg_module, 'PATCH_MAX_MEAN_DIFF_RATIO', None),
         
-        # 扩散模型配置
+        # diffusion config
         "USE_DIFFUSION": getattr(cfg_module, 'USE_DIFFUSION', None),
         "DIFFUSION_TIMESTEPS": getattr(cfg_module, 'DIFFUSION_TIMESTEPS', None),
         "DIFFUSION_BETA_SCHEDULE": getattr(cfg_module, 'DIFFUSION_BETA_SCHEDULE', None),
@@ -313,21 +313,21 @@ def save_training_parameters(save_path=None, full_dataset=None, model=None,
         "BBDM_MODEL_MEAN_TYPE": getattr(cfg_module, 'BBDM_MODEL_MEAN_TYPE', None),
         "BBDM_MODEL_VAR_TYPE": getattr(cfg_module, 'BBDM_MODEL_VAR_TYPE', None),
 
-        # 模型结构细节
+        # model structure details
         "CONV_BIAS_WITH_NORM": getattr(cfg_module, 'CONV_BIAS_WITH_NORM', None),
         "CONV_BIAS_NO_NORM": getattr(cfg_module, 'CONV_BIAS_NO_NORM', None),
 
-        # 聚类方法
+        # clustering method
         "MZ_CLUSTERING_METHOD": getattr(cfg_module, 'MZ_CLUSTERING_METHOD', None),
         
-        # ===== 损失函数相关参数 =====
+        # ===== loss-function parameters =====
         "LAMBDA_GRAD": getattr(cfg_module, 'LAMBDA_GRAD', None),
         "LAMBDA_FFT": getattr(cfg_module, 'LAMBDA_FFT', None),
         "LAMBDA_TV": getattr(cfg_module, 'LAMBDA_TV', None),
         "DISABLE_PERCEPTUAL_LOSS": getattr(cfg_module, 'DISABLE_PERCEPTUAL_LOSS', None),
         "USE_LIGHTWEIGHT_PERCEPTUAL": getattr(cfg_module, 'USE_LIGHTWEIGHT_PERCEPTUAL', None),
         "USE_AUTO_MIXED_PRECISION": getattr(cfg_module, 'USE_AUTO_MIXED_PRECISION', None),
-        # 训练时传入的损失相关参数（优先覆盖）
+        # loss params passed in at training time (override)
         "TRAIN_LOSS_TYPE": loss_type if loss_type is not None else LOSS_TYPE,
         "TRAIN_USE_MASK": use_mask,
         "TRAIN_MASK_THRESHOLD": mask_threshold,
@@ -337,11 +337,11 @@ def save_training_parameters(save_path=None, full_dataset=None, model=None,
         "TRAIN_LAMBDA_GRAD": lambda_grad if lambda_grad is not None else getattr(cfg_module, 'LAMBDA_GRAD', None),
         "TRAIN_LAMBDA_FFT": lambda_fft if lambda_fft is not None else getattr(cfg_module, 'LAMBDA_FFT', None),
         "TRAIN_LAMBDA_TV": lambda_tv if lambda_tv is not None else getattr(cfg_module, 'LAMBDA_TV', None),
-        # 时间戳
+        # timestamp
         "RUN_TIMESTAMP": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     }
     
-    # 添加可选参数（如果提供）
+    # add optional parameters if provided
     if full_dataset is not None:
         parameters["NORMALIZATION_STRATEGY"] = full_dataset.norm_strategy if hasattr(full_dataset, 'norm_strategy') else "unknown"
         parameters["GLOBAL_SCALE_FACTOR_DATASET"] = full_dataset.global_scale_factor if hasattr(full_dataset, 'global_scale_factor') else None
@@ -357,16 +357,16 @@ def save_training_parameters(save_path=None, full_dataset=None, model=None,
     if test_losses is not None and test_losses:
         parameters["FINAL_TEST_LOSS"] = test_losses[-1]
     
-    # 写入CSV文件
+    # write the CSV file
     try:
         with open(save_path, 'w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow(["Parameter", "Value"])
             for key, value in parameters.items():
                 writer.writerow([key, value])
-        print(f"训练参数已保存到: {save_path}")
+        print(f"training parameters saved to: {save_path}")
     except Exception as e:
-        print(f"保存训练参数时出错: {e}")
+        print(f"error saving training parameters: {e}")
 
 def _infer_checkpoint_kind_from_path(checkpoint_path):
     checkpoint_name = os.path.basename(str(checkpoint_path or "")).lower()
@@ -426,19 +426,19 @@ def _should_restore_training_state(resume_metadata, current_phase=None):
     return False, checkpoint_phase
 
 def find_pretrained_model(stage):
-    """根据当前阶段自动寻找上一阶段的模型文件"""
+    """Find the previous-stage model file for the current stage."""
     if stage == 2:
-        return None  # 2倍阶段没有前置模型
+        return None  # the x2 stage has no previous model
     
-    prev_stage = stage // 2  # 获取上一个阶段 (4->2, 8->4)
+    prev_stage = stage // 2  # previous stage (4->2, 8->4)
     prev_folder = os.path.join(BASE_FOLDER, f"results_x{prev_stage}_{DOWNSAMPLE_METHOD}")
     
-    # 寻找最佳模型
+    # find the best model
     best_model_path = os.path.join(prev_folder, "unet_superres_best_model.pth")
     if os.path.exists(best_model_path):
         return best_model_path
     
-    # 寻找最终模型
+    # find the final model
     final_model_path = os.path.join(prev_folder, "unet_superres_model_final.pth")
     if os.path.exists(final_model_path):
         return final_model_path
@@ -447,44 +447,44 @@ def find_pretrained_model(stage):
 
 def load_model_with_mismatch_handler(model, pretrained_path, device, allowed_prefixes=None):
     """
-    加载预训练模型，处理最后一层参数可能不匹配的问题
+    Load a pretrained model, handling possible shape mismatches in the last layer.
     """
-    print(f"正在加载模型权重: {pretrained_path}")
-    # 加载预训练权重
+    print(f"loading model weights: {pretrained_path}")
+    # load the pretrained weights
     pretrained_weights = torch.load(pretrained_path, map_location=device, weights_only=False)
-    # === 新增：兼容包含 'state_dict' 的模型文件 ===
+    # support model files that contain 'state_dict'
     model_config = {}
     if isinstance(pretrained_weights, dict):
         if 'state_dict' in pretrained_weights:
             model_config = pretrained_weights.get('config', {})
             pretrained_weights = pretrained_weights['state_dict']
     
-    # 获取模型当前状态字典
+    # current model state dict
     model_state_dict = model.state_dict()
 
-    # 可选：仅加载指定前缀（如 latent_autoencoder.）
+    # optional: load only the given prefixes (e.g. latent_autoencoder.)
     if allowed_prefixes:
         allowed_prefixes = tuple(str(p) for p in allowed_prefixes)
         pretrained_weights = {
             k: v for k, v in pretrained_weights.items()
             if str(k).startswith(allowed_prefixes)
         }
-        print(f"仅加载指定前缀权重: {allowed_prefixes}，筛后层数={len(pretrained_weights)}")
+        print(f"loading only prefixed weights: {allowed_prefixes}, kept layers={len(pretrained_weights)}")
     
-    # 筛选可用的权重（忽略尺寸不匹配的层）
+    # keep usable weights (ignore shape-mismatched layers)
     filtered_weights = {}
     mismatched_layers = []
-    expected_mismatches = []  # 预期的不匹配层
-    unexpected_mismatches = []  # 意外的不匹配层
+    expected_mismatches = []  # expected mismatched layers
+    unexpected_mismatches = []  # unexpected mismatched layers
     
     for name, param in pretrained_weights.items():
         if name in model_state_dict:
             if param.size() == model_state_dict[name].size():
                 filtered_weights[name] = param
             else:
-                mismatched_layers.append(f"{name}: 预训练尺寸 {param.size()} vs 当前尺寸 {model_state_dict[name].size()}")
+                mismatched_layers.append(f"{name}: pretrained {param.size()} vs current {model_state_dict[name].size()}")
                 
-                # 判断是否为预期的不匹配（final_upconv相关层）
+                # whether this is an expected mismatch (final_upconv-related layers)
                 if ("final_upconv" in name and 
                     (name.endswith(".weight") or name.endswith(".bias")) and
                     ("PixelShuffle" in str(type(model)) or "9" in name or "10" in name)):
@@ -492,46 +492,46 @@ def load_model_with_mismatch_handler(model, pretrained_path, device, allowed_pre
                 else:
                     unexpected_mismatches.append(name)
         else:
-            print(f"警告: 预训练模型中的层 '{name}' 在当前模型中不存在")
+            print(f"warning: layer '{name}' from the pretrained model is missing in the current model")
     
-    # 报告加载情况
+    # report the loading result
     if expected_mismatches:
-        print(f"\n✓ 检测到 {len(expected_mismatches)} 个预期的不匹配层（PixelShuffle相关）:")
+        print(f"\n{len(expected_mismatches)} expected mismatched layers (PixelShuffle-related):")
         for layer_name in expected_mismatches:
-            print(f"  - {layer_name}: 因超分辨率倍率改变而重新初始化")
-        print("这是渐进式训练的正常现象。")
+            print(f"  - {layer_name}: reinitialized due to the changed SR factor")
+        print("this is normal for progressive training.")
     
     if unexpected_mismatches:
-        print(f"\n⚠️  检测到 {len(unexpected_mismatches)} 个意外的不匹配层:")
+        print(f"\n{len(unexpected_mismatches)} unexpected mismatched layers:")
         for layer_name in unexpected_mismatches:
             matching_info = next((info for info in mismatched_layers if info.startswith(layer_name)), layer_name)
             print(f"  - {matching_info}")
-        print("这些层可能需要检查模型结构是否一致。")
+        print("these layers may need a model-structure consistency check.")
     
     if not expected_mismatches and not unexpected_mismatches:
-        print("✓ 所有层都完美匹配！")
+        print("all layers matched perfectly.")
     
-    # 加载匹配的权重
+    # load the matched weights
     model.load_state_dict(filtered_weights, strict=False)
     
-    # 打印模型配置信息
+    # print the model config
     if model_config:
-        print("\n预训练模型配置信息:")
+        print("\npretrained model config:")
         for key, value in model_config.items():
             print(f"  - {key}: {value}")
         
-        # 如果模型中有upscale_factor属性且加载的配置中有sr_factor，则更新
+        # if the model has upscale_factor and the loaded config has sr_factor, update it
         if hasattr(model, 'upscale_factor') and 'sr_factor' in model_config:
-            print(f"预训练模型SR因子: {model_config['sr_factor']}，当前设置SR因子: {model.upscale_factor}")
+            print(f"pretrained SR factor: {model_config['sr_factor']}, current SR factor: {model.upscale_factor}")
     
-    return model, len(filtered_weights), len(mismatched_layers), model_config # 返回 model_config
+    return model, len(filtered_weights), len(mismatched_layers), model_config
 
 def create_model():
-    """根据配置创建合适的模型"""
+    """Create the model according to the config."""
     model = None
     if USE_DIFFUSION:
-        # 这里的“2通道”指扩散内部条件拼接(x_t + lr_up)，与 dataset skip 的 mask 无关
-        print("创建扩散超分辨率模型(条件拼接: x_t + lr_up)")
+        # the "2 channels" here are the diffusion internal condition concat (x_t + lr_up), unrelated to the dataset skip mask
+        print("creating the diffusion super-resolution model (condition concat: x_t + lr_up)")
         from models.unet import DiffusionSuperResolution
 
         model = DiffusionSuperResolution(
@@ -545,9 +545,9 @@ def create_model():
             model_var_type='fixed_small'
         )
     else:
-        print(f"创建标准超分辨率模型: {MODEL_TYPE}")
+        print(f"creating the standard super-resolution model: {MODEL_TYPE}")
 
-        # ============ SwinIR backbone (推荐，为 SR 任务设计) ============
+        # ============ SwinIR backbone (recommended, designed for SR) ============
         if MODEL_TYPE in ('SwinIR', 'SwinIR_Lightweight', 'SwinIR_Classical'):
             from models.swinir import swinir_lightweight_x4, swinir_classical_x4
 
@@ -565,8 +565,8 @@ def create_model():
 
             if sf == 1:
                 raise ValueError(
-                    "SwinIR 当前仅支持 upsample (sf>1) 模式。"
-                    "skip/inpainting 请继续使用 UNet 或重构 SwinIR 的 upsampler 分支。"
+                    "SwinIR currently supports upsample (sf>1) mode only. "
+                    "for skip/inpainting use UNet or refactor the SwinIR upsampler branch."
                 )
 
             print(f"[ModelConfig] SwinIR use_input_residual={bool(_USE_PIXEL_RESIDUAL)}")
@@ -578,7 +578,7 @@ def create_model():
                 model = swinir_classical_x4(
                     in_chans=in_ch,
                     img_size=img_size,
-                    upscale=int(sf),  # ← 传入实际 SR 倍数 (修复 sf 之前只打印不传的 bug)
+                    upscale=int(sf),  # pass the actual SR factor
                     use_input_residual=bool(_USE_PIXEL_RESIDUAL),
                     drop_rate=swin_drop_rate,
                 )
@@ -587,7 +587,7 @@ def create_model():
                 model = swinir_lightweight_x4(
                     in_chans=in_ch,
                     img_size=img_size,
-                    upscale=int(sf),  # ← 传入实际 SR 倍数 (修复 sf 之前只打印不传的 bug)
+                    upscale=int(sf),  # pass the actual SR factor
                     use_input_residual=bool(_USE_PIXEL_RESIDUAL),
                     drop_rate=swin_drop_rate,
                 )
@@ -602,10 +602,10 @@ def create_model():
                     dropout_rate=DROPOUT_RATE
                 )
             else:
-                # ✅ 关键修复：skip 模式下 dataset 已改为只喂 1 通道 bicubic_up（mask 不再作为输入通道）
+                # skip mode: the dataset now feeds 1 channel bicubic_up only (mask is no longer an input channel)
                 if DOWNSAMPLE_METHOD == 'skip':
-                    in_ch = 1   # <-- 原来是 2（bicubic + mask）
-                    sf = 1      # skip/inpainting：不做上采样头
+                    in_ch = 1   # was 2 (bicubic + mask)
+                    sf = 1      # skip/inpainting: no upsampling head
                 else:
                     in_ch = 1
                     sf = DOWNSAMPLE_FACTOR
@@ -622,53 +622,53 @@ def create_model():
     return model
 
 def setup_user_interactions():
-    """处理所有用户交互选项"""
-    # === 数据加载选项 ===
-    print("\n=== 数据加载选项 ===")
-    print("1. 从之前保存的预处理数据加载")
-    print("2. 重新处理数据")
+    """Handle all interactive user options."""
+    # === data-loading options ===
+    print("\n=== data-loading options ===")
+    print("1. load previously saved preprocessed data")
+    print("2. reprocess the data")
     while True:
-        choice = input("请选择数据加载方式 [1/2]: ").strip()
+        choice = input("choose a data-loading method [1/2]: ").strip()
         if choice in ['1', '2']:
             break
-        print("无效的选择，请输入1或2")
+        print("invalid choice, enter 1 or 2")
 
     data_load_path, data_save_path = None, None
     manual_filter = False
-    unfiltered_save_path = None  # ✅ 新增：保存人工筛选前的 pkl
+    unfiltered_save_path = None  # path to save the pkl before manual filtering
     
     if choice == '1':
         data_load_path = get_data_load_path()
 
-        # ✅ 新增：允许“加载预处理数据后”也进行人工筛选（不重读imzML）
-        print("\n=== Patch 筛选选项(基于已加载的pkl) ===")
-        use_manual = input("是否在加载后执行人工筛选？[y/N]: ").strip().lower()
+        # allow manual filtering after loading preprocessed data (no imzML re-read)
+        print("\n=== patch-filter options (on the loaded pkl) ===")
+        use_manual = input("run manual filtering after loading? [y/N]: ").strip().lower()
         manual_filter = (use_manual == 'y')
 
         if manual_filter:
-            # 允许将筛选后的结果另存/覆盖
+            # allow saving/overwriting the filtered result
             data_save_path = get_data_save_path(default_name_suffix=f"df{DOWNSAMPLE_FACTOR}_filtered")
     
     if choice == '2':
-        # 重新处理：最终（筛选后/或自动筛选后）是否保存
+        # reprocess: whether to save the final (filtered / auto-filtered) result
         data_save_path = get_data_save_path(default_name_suffix=f"df{DOWNSAMPLE_FACTOR}_filtered_or_auto")
         
-        # 只有选择重新处理数据时才询问是否进行人工筛选
-        print("\n=== Patch 筛选选项 ===")
-        print("1. 仅使用阈值筛选 (自动)")
-        print("2. 使用人工筛选 (手动选择保留的patch)")
+        # only ask about manual filtering when reprocessing
+        print("\n=== patch-filter options ===")
+        print("1. threshold filtering only (automatic)")
+        print("2. manual filtering (manually choose which patches to keep)")
         while True:
-            filter_choice = input("请选择筛选方式 [1/2]: ").strip()
+            filter_choice = input("choose a filtering method [1/2]: ").strip()
             if filter_choice in ['1', '2']:
                 break
-            print("无效的选择，请输入1或2")
+            print("invalid choice, enter 1 or 2")
         
         manual_filter = (filter_choice == '2')
 
-        # ✅ 新增：若选择人工筛选，则保存“人工筛选前”的 pkl，便于下次直接加载再筛选
+        # if manual filtering is chosen, save the pre-filter pkl for quick reload + refilter next time
         if manual_filter:
             default_unfiltered = os.path.join(RESULTS_FOLDER, f"preprocessed_data_df{DOWNSAMPLE_FACTOR}_unfiltered.pkl")
-            save_unfiltered = input(f"\n是否保存人工筛选前的缓存pkl？\n默认路径:\n  {default_unfiltered}\n[Y/n]: ").strip().lower()
+            save_unfiltered = input(f"\nsave the pre-filter cache pkl?\ndefault path:\n  {default_unfiltered}\n[Y/n]: ").strip().lower()
             if save_unfiltered in ['', 'y']:
                 unfiltered_save_path = default_unfiltered
             else:
@@ -677,62 +677,62 @@ def setup_user_interactions():
     return data_load_path, data_save_path, manual_filter, unfiltered_save_path
 
 def get_data_load_path():
-    """获取数据加载路径"""
-    print("\n您选择了从预处理数据加载。")
+    """Get the data-loading path."""
+    print("\nyou chose to load from preprocessed data.")
     default_path = os.path.join(RESULTS_FOLDER, f"preprocessed_data_df{DOWNSAMPLE_FACTOR}.pkl")
     
     if os.path.exists(default_path):
-        use_default = input(f"检测到默认路径的数据文件：{default_path}\n是否使用此文件? [Y/n]: ").strip().lower()
+        use_default = input(f"found a data file at the default path: {default_path}\nuse this file? [Y/n]: ").strip().lower()
         if use_default == '' or use_default == 'y':
-            print(f"将使用默认路径: {default_path}")
+            print(f"using the default path: {default_path}")
             return default_path
     
-    # 手动输入路径
-    data_load_path = input("请输入预处理数据文件的路径: ").strip()
+    # manual path entry
+    data_load_path = input("enter the preprocessed data file path: ").strip()
     if not os.path.exists(data_load_path):
-        print(f"警告: 指定的文件 {data_load_path} 不存在！")
-        retry = input("是否重新输入路径? [Y/n]: ").strip().lower()
+        print(f"warning: the file {data_load_path} does not exist!")
+        retry = input("re-enter the path? [Y/n]: ").strip().lower()
         if retry == '' or retry == 'y':
-            return input("请输入预处理数据文件的路径: ").strip()
+            return input("enter the preprocessed data file path: ").strip()
         else:
-            print("将重新处理数据。")
+            print("reprocessing the data.")
             return None
     return data_load_path
 
 def get_data_save_path(default_name_suffix=None):
-    """获取数据保存路径"""
-    print("\n您选择了保存预处理数据（可选）。")
-    save_choice = input("处理完成后是否保存预处理数据以便将来使用? [Y/n]: ").strip().lower()
+    """Get the data-saving path."""
+    print("\nyou chose to save the preprocessed data (optional).")
+    save_choice = input("save the preprocessed data for future use? [Y/n]: ").strip().lower()
     if save_choice not in ['', 'y']:
         return None
     
     suffix = default_name_suffix or f"df{DOWNSAMPLE_FACTOR}"
     default_save_path = os.path.join(RESULTS_FOLDER, f"preprocessed_data_{suffix}.pkl")
-    print(f"默认保存路径: {default_save_path}")
-    use_default_save = input("是否使用此默认路径? [Y/n]: ").strip().lower()
+    print(f"default save path: {default_save_path}")
+    use_default_save = input("use this default path? [Y/n]: ").strip().lower()
     
     if use_default_save == '' or use_default_save == 'y':
         data_save_path = default_save_path
     else:
-        data_save_path = input("请输入保存路径: ").strip()
+        data_save_path = input("enter the save path: ").strip()
         save_dir = os.path.dirname(data_save_path)
         if save_dir and not os.path.exists(save_dir):
-            create_dir = input(f"目录 {save_dir} 不存在，是否创建? [Y/n]: ").strip().lower()
+            create_dir = input(f"directory {save_dir} does not exist, create it? [Y/n]: ").strip().lower()
             if create_dir == '' or create_dir == 'y':
                 os.makedirs(save_dir, exist_ok=True)
-                print(f"已创建目录: {save_dir}")
+                print(f"created directory: {save_dir}")
     
     if data_save_path:
-        print("\n⚠️ 警告: 数据保存可能需要较长时间")
-        print("  • 根据您的系统性能，这可能需要几分钟到几十分钟不等")
-        print(f"  • 保存路径: {data_save_path}\n")
+        print("\nwarning: saving the data may take a while")
+        print("  - depending on your system, this can take a few to several tens of minutes")
+        print(f"  - save path: {data_save_path}\n")
     
     return data_save_path
 
 def save_sample_patches(full_dataset, reference_mzs):
-    """保存样本patch对用于检查"""
+    """Save sample patch pairs for inspection."""
     if not hasattr(full_dataset, 'patch_source_info'):
-        print("当前数据集不支持提取patch元信息，跳过patch保存。")
+        print("the current dataset does not expose patch metadata; skipping patch saving.")
         return
     
     import random
@@ -743,7 +743,7 @@ def save_sample_patches(full_dataset, reference_mzs):
     save_dir = os.path.join(RESULTS_FOLDER, "patch_pair_samples_per_file")
     os.makedirs(save_dir, exist_ok=True)
     
-    # 按文件对分组
+    # group by file pair
     filepair_to_indices = defaultdict(list)
     for idx, meta in enumerate(full_dataset.patch_source_info):
         key = (os.path.basename(meta[0]), os.path.basename(meta[1]))
@@ -751,26 +751,26 @@ def save_sample_patches(full_dataset, reference_mzs):
     
     info_rows = []
     def _align_hr_to_lr_factor(lr_patch_t, hr_patch_t, factor):
-        """统一HR尺寸到 LR*factor，支持裁剪、插值、轻微pad。"""
+        """Align HR size to LR*factor via crop, interpolation, or slight pad."""
         import torch
         import torch.nn.functional as F
         lr_h, lr_w = lr_patch_t.shape[-2:]
         target_h = lr_h * factor
         target_w = lr_w * factor
         hr_h, hr_w = hr_patch_t.shape[-2:]
-        # 已匹配
+        # already matched
         if hr_h == target_h and hr_w == target_w:
             return hr_patch_t
-        # HR 大于目标 → 居中裁剪
+        # HR larger than target -> center crop
         if hr_h >= target_h and hr_w >= target_w:
             top = max(0, (hr_h - target_h)//2)
             left = max(0, (hr_w - target_w)//2)
             return hr_patch_t[..., top:top+target_h, left:left+target_w]
-        # HR 小于目标 → 双线性插值放大
+        # HR smaller than target -> bilinear upsample
         if hr_h < target_h or hr_w < target_w:
             return F.interpolate(hr_patch_t.unsqueeze(0), size=(target_h, target_w),
                                  mode='bilinear', align_corners=False).squeeze(0)
-        # 轻微尺寸差异（±1~2像素）→ pad / 再裁剪
+        # slight size diff (+/-1~2 px) -> pad / re-crop
         pad_h = max(0, target_h - hr_h)
         pad_w = max(0, target_w - hr_w)
         if pad_h or pad_w:
@@ -784,18 +784,18 @@ def save_sample_patches(full_dataset, reference_mzs):
             try:
                 sample = full_dataset[idx]
                 lr_patch, hr_patch = sample['lr'], sample['hr']
-                # === 新增：统一HR尺寸到 LR*factor，彻底消除保存阶段尺寸错误 ===
+                # align HR size to LR*factor to avoid size errors at save time
                 factor = getattr(full_dataset, 'downsample_factor', 1)
                 hr_patch = _align_hr_to_lr_factor(lr_patch, hr_patch, factor)
                 # ===============================================
                 mz_idx = source_meta[2] if len(source_meta) > 2 else "unknown"
                 mz_val = reference_mzs[mz_idx] if isinstance(mz_idx, int) and mz_idx < len(reference_mzs) else "unknown"
                 
-                # 安全文件名
+                # safe filename
                 hr_file_safe = re.sub(r'[^A-Za-z0-9]+', '_', hr_file)[:60]
                 lr_file_safe = re.sub(r'[^A-Za-z0-9]+', '_', lr_file)[:60]
                 
-                # 保存patch
+                # save the patch
                 lr_csv = os.path.join(save_dir, f"{hr_file_safe}__{lr_file_safe}__{i}_LR.csv")
                 hr_csv = os.path.join(save_dir, f"{hr_file_safe}__{lr_file_safe}__{i}_HR.csv")
                 
@@ -811,138 +811,138 @@ def save_sample_patches(full_dataset, reference_mzs):
                     'lr_csv': lr_csv, 'hr_csv': hr_csv, 'mz_idx': mz_idx, 'mz': mz_val
                 })
             except Exception as e:
-                print(f"保存patch {idx} 时出错(尺寸/写入阶段): {e}")
+                print(f"error saving patch {idx} (resize/write stage): {e}")
     
-    # 保存信息文件
+    # save the info file
     info_csv = os.path.join(save_dir, "patch_pair_info_per_file.csv")
     pd.DataFrame(info_rows).to_csv(info_csv, index=False, encoding='utf-8-sig')
-    print(f"每个HR-LR文件对已保存样本patch到{save_dir}，详情见patch_pair_info_per_file.csv")
+    print(f"saved sample patches per HR-LR file pair to {save_dir}; see patch_pair_info_per_file.csv")
 
 def setup_model_and_training():
-    """设置模型和训练参数"""
+    """Set up the model and training parameters."""
     try:
         model = create_model()
         if model is None:
-            raise RuntimeError("create_model() 返回 None，检查配置（例如 USE_DIFFUSION / MODEL_TYPE 等）是否正确")
+            raise RuntimeError("create_model() returned None; check the config (e.g. USE_DIFFUSION / MODEL_TYPE)")
         model.to(DEVICE)
         
         if USE_DIFFUSION:
-            print("\n=== 扩散模型结构检查 ===")
-            print(f"• 模型类型: {type(model).__name__}")
-            # 仅在属性存在且不为 None时访问，避免属性错误
+            print("\n=== diffusion model structure check ===")
+            print(f"- model type: {type(model).__name__}")
+            # only access attributes that exist and are not None
             if hasattr(model, 'conditioned_unet') and getattr(model, 'conditioned_unet') is not None:
                 try:
-                    print(f"• 条件UNet类型: {type(model.conditioned_unet).__name__}")
+                    print(f"- conditioned UNet type: {type(model.conditioned_unet).__name__}")
                 except Exception:
-                    print("• 条件UNet类型: 无法获取类型信息")
-                # base_unet 可能不存在或为 None
+                    print("- conditioned UNet type: unavailable")
+                # base_unet may be missing or None
                 base_unet = getattr(model.conditioned_unet, 'base_unet', None)
                 if base_unet is not None:
                     try:
-                        print(f"• 基础UNet类型: {type(base_unet).__name__}")
+                        print(f"- base UNet type: {type(base_unet).__name__}")
                     except Exception:
-                        print("• 基础UNet类型: 无法获取类型信息")
+                        print("- base UNet type: unavailable")
                 else:
-                    print("• 基础UNet类型: 未检测到 base_unet（属性缺失或为 None）")
+                    print("- base UNet type: base_unet not found (missing or None)")
             else:
-                print("• 条件UNet类型: 未检测到 conditioned_unet（属性缺失或为 None）")
+                print("- conditioned UNet type: conditioned_unet not found (missing or None)")
             
             diffusion_attr = getattr(model, 'diffusion', None)
             if diffusion_attr is not None and hasattr(diffusion_attr, 'timesteps'):
-                print(f"• 时间步数: {diffusion_attr.timesteps}")
+                print(f"- timesteps: {diffusion_attr.timesteps}")
             else:
-                print("• 时间步数: 未检测到 model.diffusion 或其 timesteps 属性")
+                print("- timesteps: model.diffusion or its timesteps attribute not found")
             
             if hasattr(model, 'upscale_factor'):
-                print(f"• 上采样因子: {model.upscale_factor}")
+                print(f"- upscale factor: {model.upscale_factor}")
             else:
-                print("• 上采样因子: 未检测到属性 upscale_factor")
+                print("- upscale factor: attribute upscale_factor not found")
         
         total_params = sum(p.numel() for p in model.parameters())
         trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        print(f"模型总参数量: {total_params:,}")
-        print(f"可训练参数量: {trainable_params:,}")
+        print(f"total parameters: {total_params:,}")
+        print(f"trainable parameters: {trainable_params:,}")
         
         return model
     except Exception as e:
-        print(f"创建模型时发生错误: {e}")
+        print(f"error creating the model: {e}")
         import traceback
         traceback.print_exc()
         sys.exit(1)
 
 def save_and_suggest_next_stage(model, train_losses, val_losses, test_losses, full_dataset=None):
-    """保存模型并建议下一阶段训练"""
+    """Save the model and suggest the next training stage."""
     model_prefix = "diffusion_superres" if USE_DIFFUSION else "unet_superres"
     
-    # 收集需要持久化的标记
+    # collect the flags to persist
     use_bbdm_flag = getattr(getattr(model, 'diffusion', None), 'use_bbdm', False) if USE_DIFFUSION else False
     mean_t = getattr(getattr(model, 'diffusion', None), 'model_mean_type', 'epsilon') if USE_DIFFUSION else None
     var_t  = getattr(getattr(model, 'diffusion', None), 'model_var_type', 'fixed_small') if USE_DIFFUSION else None
     
-    # === 新增：提取数据集级 global_log_params 供记录 ===
+    # extract dataset-level global_log_params for the record
     dataset_global_log = None
     if full_dataset is not None and hasattr(full_dataset, 'global_log_params'):
         dataset_global_log = full_dataset.global_log_params
-        print(f"记录数据集级 log 范围: [{dataset_global_log['min_log']:.3f}, {dataset_global_log['max_log']:.3f}]")
+        print(f"dataset-level log range: [{dataset_global_log['min_log']:.3f}, {dataset_global_log['max_log']:.3f}]")
     
-    # 收集归一化参数（仅用于训练记录和调试，推理时不使用）
+    # collect normalization params (for training record/debug only; not used at inference)
     file_log_params = None
     
     if full_dataset is not None:
-        # 策略1: 直接从数据集对象读取
+        # strategy 1: read directly from the dataset object
         file_log_params = getattr(full_dataset, 'file_log_params', None)
         
-        # 策略2: 如果数据集是 Subset，尝试从原始数据集读取
+        # strategy 2: if the dataset is a Subset, read from the underlying dataset
         if file_log_params is None and hasattr(full_dataset, 'dataset'):
             file_log_params = getattr(full_dataset.dataset, 'file_log_params', None)
             if file_log_params:
-                print("✓ 从 Subset.dataset 中提取到 file_log_params")
+                print("extracted file_log_params from Subset.dataset")
         
-        # 策略3: 如果还是没有，尝试从 patches 元数据中重建
+        # strategy 3: otherwise rebuild from the patch metadata
         if file_log_params is None and hasattr(full_dataset, 'patches'):
-            print("⚠️  数据集对象缺少 file_log_params 属性")
-            print("   尝试从 patches 元数据中重建...")
+            print("the dataset object lacks the file_log_params attribute")
+            print("   trying to rebuild from patch metadata...")
             
-            # 这里需要根据您的 dataset.py 实现来重建
-            # 示例逻辑（需要根据实际代码调整）:
+            # rebuild according to your dataset.py implementation
+            # example logic (adjust to the actual code):
             try:
                 from collections import defaultdict
                 file_params_dict = {}
                 
-                # 假设 patches 是一个列表，每个元素包含文件路径信息
+                # assume patches is a list whose elements carry file-path info
                 for patch_info in getattr(full_dataset, 'patches', []):
-                    # 根据实际的数据结构提取文件路径
-                    # 这里需要您根据 dataset.py 中的实际结构修改
+                    # extract the file path from the actual data structure
+                    # adjust to the actual structure in dataset.py
                     if hasattr(patch_info, 'hr_file'):
                         hr_file = patch_info.hr_file
-                        # 如果已经有预计算的参数，直接使用
+                        # use the precomputed params if present
                         if hasattr(patch_info, 'log_params'):
                             file_params_dict[hr_file] = patch_info.log_params
                 
                 if file_params_dict:
                     file_log_params = file_params_dict
-                    print(f"✓ 从 patches 元数据重建了 {len(file_log_params)} 个文件的参数")
+                    print(f"rebuilt params for {len(file_log_params)} files from patch metadata")
             except Exception as e:
-                print(f"⚠️  重建参数失败: {e}")
+                print(f"failed to rebuild params: {e}")
         
-        # 最终验证
+        # final check
         if file_log_params:
-            print(f"✓ 成功获取 {len(file_log_params)} 个文件的归一化参数")
-            print("  说明: 这些参数保存用于训练记录，推理时将基于输入文件实时计算")
+            print(f"got normalization params for {len(file_log_params)} files")
+            print("  note: saved for the training record; inference computes them from the input file")
             sample_keys = list(file_log_params.keys())[:3]
-            print("  示例文件参数:")
+            print("  example file params:")
             for key in sample_keys:
                 try:
                     min_log, max_log, eps = file_log_params[key]
                     print(f"    • {os.path.basename(key)}: [{min_log:.3f}, {max_log:.3f}]")
                 except Exception as e:
-                    print(f"    • {os.path.basename(key)}: 格式错误 - {e}")
+                    print(f"    - {os.path.basename(key)}: bad format - {e}")
         else:
-            print("⚠️  无法获取 file_log_params")
-            print("   提示: 推理时将自动基于输入文件计算归一化参数，无需担心")
+            print("could not get file_log_params")
+            print("   note: inference computes normalization params from the input file automatically")
     # =============================================
 
-    # 保存最终模型
+    # save the final model
     final_model_save_path = os.path.join(RESULTS_FOLDER, f"{model_prefix}_x{CURRENT_STAGE}_final.pth")
     model_config = {
         'norm_strategy': NORM_STRATEGY,
@@ -960,19 +960,19 @@ def save_and_suggest_next_stage(model, train_losses, val_losses, test_losses, fu
         'use_pixel_residual': bool(getattr(cfg_module, 'USE_PIXEL_RESIDUAL', False)),
         'file_log_params': file_log_params,
         'file_log_params_usage': 'training_record_only',
-        'dataset_global_log_params': dataset_global_log,  # 新增
+        'dataset_global_log_params': dataset_global_log,
         # ================
     }
     torch.save({'state_dict': model.state_dict(), 'config': model_config}, final_model_save_path)
-    print(f"最终模型已保存到 {final_model_save_path}")
+    print(f"final model saved to {final_model_save_path}")
     
-    # 同步生成norm JSON(供推理读取fallback)
+    # also write a norm JSON (inference fallback)
     norm_params_path = None
     if file_log_params is not None:
         try:
             import json
             norm_params_path = final_model_save_path.replace('.pth', '_norm_params.json')
-            # 将 NumPy 类型转换为 Python 原生类型以支持 JSON 序列化
+            # convert NumPy types to native Python types for JSON serialization
             serializable_params = {}
             for key, (min_log, max_log, eps) in file_log_params.items():
                 serializable_params[key] = {
@@ -983,117 +983,117 @@ def save_and_suggest_next_stage(model, train_losses, val_losses, test_losses, fu
             
             with open(norm_params_path, 'w') as f:
                 json.dump(serializable_params, f, indent=2)
-            print(f"✓ 归一化参数已保存到: {norm_params_path}")
+            print(f"normalization params saved to: {norm_params_path}")
         except Exception as e:
-            print(f"写入归一化JSON失败: {e}")
-            # 写入失败时确保变量保持可检测状态
+            print(f"failed to write the normalization JSON: {e}")
+            # keep the variable detectable on write failure
             norm_params_path = None
     
-    # === 复制最佳模型到带阶段后缀的文件（不再覆盖训练中保存的 best！） ===
+    # copy the best model to a stage-suffixed file (no longer overwrites the training best)
     best_model_path = os.path.join(RESULTS_FOLDER, f"{model_prefix}_best_model.pth")
     best_model_with_stage_path = os.path.join(RESULTS_FOLDER, f"{model_prefix}_x{CURRENT_STAGE}_best.pth")
     
     if os.path.exists(best_model_path):
-        # 训练中已保存了真正的 best 权重，只需复制 + 补充 config 信息
-        print(f"✓ 检测到训练中保存的最佳模型: {best_model_path}")
+        # training already saved the true best weights; just copy + add config info
+        print(f"found the best model saved during training: {best_model_path}")
         try:
             import json
-            # 读取训练中保存的 best，补充 model_config 后仅写入 stage 后缀副本
+            # read the training best, add model_config, and write only the stage-suffixed copy
             best_data = torch.load(best_model_path, map_location='cpu', weights_only=False)
             best_data_for_stage = best_data
             if isinstance(best_data_for_stage, dict) and 'config' not in best_data_for_stage:
                 best_data_for_stage['config'] = model_config
-                print(f"  已为 stage-best 副本补充 config 元信息（不改写原始 best）")
+                print(f"  added config metadata to the stage-best copy (original best unchanged)")
             elif isinstance(best_data_for_stage, dict):
-                # 合并 model_config 到已有 config（不覆盖训练中保存的关键字段）
+                # merge model_config into the existing config (do not overwrite key training-saved fields)
                 existing_cfg = best_data_for_stage.get('config', {})
                 for k, v in model_config.items():
                     if k not in existing_cfg:
                         existing_cfg[k] = v
                 best_data_for_stage['config'] = existing_cfg
-            # 写入带阶段后缀的版本，避免重写原始 best 导致时间戳被刷新
+            # write the stage-suffixed version, avoid rewriting the original best (timestamp)
             torch.save(best_data_for_stage, best_model_with_stage_path)
-            # 同步复制JSON（仅在确实存在已写入的JSON文件时执行）
+            # also copy the JSON (only if a JSON file was actually written)
             if file_log_params is not None and norm_params_path is not None and os.path.exists(norm_params_path):
                 import shutil
                 shutil.copy2(norm_params_path, best_model_with_stage_path.replace('.pth', '_norm_params.json'))
             best_epoch_info = best_data.get('epoch', '?')
             best_val_info = best_data.get('val_loss', min(val_losses) if val_losses else float('inf'))
-            print(f"最佳验证模型已复制到 {best_model_with_stage_path} (来自第 {best_epoch_info} 轮, 验证损失: {best_val_info:.6f})")
+            print(f"best validation model copied to {best_model_with_stage_path} (from epoch {best_epoch_info}, val loss: {best_val_info:.6f})")
         except Exception as e:
-            print(f"复制最佳模型或写入归一化JSON时出错: {e}")
+            print(f"error copying the best model or writing the normalization JSON: {e}")
     else:
-        # 没有找到训练中保存的 best（不应该发生），用当前模型兜底
-        print(f"⚠️ 未找到训练中保存的最佳模型，使用最终模型权重作为 best（可能不是最优）")
+        # no training-saved best found (should not happen); fall back to the current model
+        print(f"no training-saved best found; using the final model weights as best (may not be optimal)")
         torch.save({'state_dict': model.state_dict(), 'config': model_config}, best_model_path)
         try:
             import shutil
             shutil.copy2(best_model_path, best_model_with_stage_path)
         except Exception as e:
-            print(f"复制兜底 best 模型失败: {e}")
+            print(f"failed to copy the fallback best model: {e}")
 
-    # 建议下一阶段训练(保持原有逻辑)
+    # suggest the next training stage
     if CURRENT_STAGE < 8:
         next_stage = CURRENT_STAGE * 2
-        print(f"\n--- 渐进式训练下一步 ---")
-        print(f"当前完成了 {CURRENT_STAGE}倍 超分辨率模型训练")
-        print(f"要训练 {next_stage}倍 模型，请使用以下命令:")
+        print(f"\n--- next progressive-training step ---")
+        print(f"finished training the x{CURRENT_STAGE} super-resolution model")
+        print(f"to train the x{next_stage} model, use:")
         print(f"python main.py --stage {next_stage} --method {DOWNSAMPLE_METHOD} --progressive --model_path \"{final_model_save_path}\"")
         
         if os.path.exists(best_model_with_stage_path):
-            print("或使用最佳验证模型:")
+            print("or use the best validation model:")
             print(f"python main.py --stage {next_stage} --method {DOWNSAMPLE_METHOD} --progressive --model_path \"{best_model_with_stage_path}\"")
 
-_USE_GAN_RUNTIME = False  # 由 main() 在解析 args.gan 后设置,供 print_config 读取
+_USE_GAN_RUNTIME = False  # set by main() after parsing args.gan; read by print_config
 
 
 def print_config():
-    print(f"\n===== 训练配置 =====")
-    print(f"训练阶段: {CURRENT_STAGE}倍超分辨率")
+    print(f"\n===== training config =====")
+    print(f"stage: x{CURRENT_STAGE} super-resolution")
     if USE_WHOLE_IMAGE_MODE:
-        print(f"输入模式: 整图输入（每个m/z通道作为一个样本）")
-        print(f"  └─ 注意: PATCH_SIZE_LR ({PATCH_SIZE_LR}) 在此模式下被忽略，仅用于元数据记录")
+        print(f"input mode: whole image (each m/z channel is one sample)")
+        print(f"  └─ note: PATCH_SIZE_LR ({PATCH_SIZE_LR}) is ignored in this mode (metadata only)")
 
     else:
-        print(f"输入模式: 滑动窗口patch")
+        print(f"input mode: sliding-window patches")
         print(f"  └─ PATCH_SIZE_LR={PATCH_SIZE_LR}, PATCH_SIZE_HR={PATCH_SIZE_HR}")
     if USE_DIFFUSION:
         diffusion_label = "BBDM" if USE_BBDM else "DDIM"
-        print(f"模型类型: {diffusion_label}扩散模型 (Conditional)")
-        print(f"扩散损失模式: {getattr(cfg_module, 'DIFFUSION_LOSS_MODE', 'hybrid')}")
-        print(f"扩散步数: {DIFFUSION_TIMESTEPS}, 采样步数: {getattr(cfg_module, 'DIFFUSION_SAMPLING_STEPS', 'N/A')}, eta: {getattr(cfg_module, 'DIFFUSION_ETA', 'N/A')}")
-        print(f"采样器: {diffusion_label}")
+        print(f"model: {diffusion_label} diffusion (conditional)")
+        print(f"diffusion loss mode: {getattr(cfg_module, 'DIFFUSION_LOSS_MODE', 'hybrid')}")
+        print(f"diffusion steps: {DIFFUSION_TIMESTEPS}, sampling steps: {getattr(cfg_module, 'DIFFUSION_SAMPLING_STEPS', 'N/A')}, eta: {getattr(cfg_module, 'DIFFUSION_ETA', 'N/A')}")
+        print(f"sampler: {diffusion_label}")
     elif _USE_GAN_RUNTIME:
-        print(f"模型类型: {MODEL_TYPE}  [+ U-Net PatchGAN 判别器]")
-        print(f"训练模式: GAN 对抗训练 (hinge loss)")
+        print(f"model: {MODEL_TYPE}  [+ U-Net PatchGAN discriminator]")
+        print(f"training mode: GAN adversarial (hinge loss)")
         gan_mode = getattr(cfg_module, 'GAN_MODE', 'hinge')
-        print(f"  └─ GAN 模式: {gan_mode}")
-        print(f"  └─ 权重: L1={cfg_module.LAMBDA_L1_GAN}, VGG={cfg_module.LAMBDA_VGG_GAN}, "
+        print(f"  └─ GAN mode: {gan_mode}")
+        print(f"  └─ weights: L1={cfg_module.LAMBDA_L1_GAN}, VGG={cfg_module.LAMBDA_VGG_GAN}, "
               f"ADV={cfg_module.LAMBDA_ADV}, SSIM={cfg_module.LAMBDA_SSIM_GAN}, "
               f"DS={cfg_module.LAMBDA_DS_GAN}")
         print(f"  └─ LR: G={cfg_module.G_LEARNING_RATE}, D={cfg_module.D_LEARNING_RATE}")
-        print(f"  └─ Warmup: 前 {cfg_module.GAN_WARMUP_EPOCHS} epoch 不启用对抗")
-        print(f"  └─ D 更新节奏: 每 {cfg_module.GAN_D_UPDATE_EVERY} 步更新一次")
+        print(f"  └─ warmup: no adversarial for the first {cfg_module.GAN_WARMUP_EPOCHS} epochs")
+        print(f"  └─ D update cadence: every {cfg_module.GAN_D_UPDATE_EVERY} steps")
         _ema_on = bool(getattr(cfg_module, 'GAN_USE_EMA', True))
         _ema_decay = getattr(cfg_module, 'GAN_EMA_DECAY', 0.999)
-        print(f"  └─ EMA: {'启用' if _ema_on else '关闭'}"
-              + (f" (decay={_ema_decay}, 保存 best 使用 EMA 权重)" if _ema_on else ""))
-        print(f"损失函数: gen={LOSS_TYPE} (val 监控仍用 v4 简化配方)")
+        print(f"  └─ EMA: {'on' if _ema_on else 'off'}"
+              + (f" (decay={_ema_decay}, best saved with EMA weights)" if _ema_on else ""))
+        print(f"loss: gen={LOSS_TYPE} (val monitoring uses the simplified recipe)")
     else:
-        print(f"模型类型: {MODEL_TYPE}")
-        print(f"损失函数: {LOSS_TYPE}")
-    print(f"学习率: {LEARNING_RATE}")
-    print(f"训练轮数: {NUM_EPOCHS}")
-    print(f"批次大小: {BATCH_SIZE}")
-    print(f"归一化策略: {NORM_STRATEGY}")
-    print(f"全局缩放因子: {GLOBAL_SCALE_FACTOR}")
-    print(f"随机种子: {RANDOM_SEED}")
-    print(f"设备: {DEVICE}")
-    print(f"丢弃率: {DROPOUT_RATE}")
-    print(f"使用自动混合精度: {'是' if USE_AUTO_MIXED_PRECISION else '否'}")
-    print(f"使用渐进式训练: {'是' if PROGRESSIVE_TRAINING else '否'}")
-    print(f"预训练模型路径: {PRETRAINED_MODEL_PATH if PRETRAINED_MODEL_PATH else '无'}")
-    print(f"结果保存路径: {RESULTS_FOLDER}")
+        print(f"model: {MODEL_TYPE}")
+        print(f"loss: {LOSS_TYPE}")
+    print(f"learning rate: {LEARNING_RATE}")
+    print(f"epochs: {NUM_EPOCHS}")
+    print(f"batch size: {BATCH_SIZE}")
+    print(f"normalization: {NORM_STRATEGY}")
+    print(f"global scale factor: {GLOBAL_SCALE_FACTOR}")
+    print(f"random seed: {RANDOM_SEED}")
+    print(f"device: {DEVICE}")
+    print(f"dropout rate: {DROPOUT_RATE}")
+    print(f"automatic mixed precision: {'yes' if USE_AUTO_MIXED_PRECISION else 'no'}")
+    print(f"progressive training: {'yes' if PROGRESSIVE_TRAINING else 'no'}")
+    print(f"pretrained model path: {PRETRAINED_MODEL_PATH if PRETRAINED_MODEL_PATH else 'none'}")
+    print(f"results folder: {RESULTS_FOLDER}")
     print("=====================")
 
 def main():
@@ -1101,26 +1101,26 @@ def main():
     global CURRENT_STAGE, DOWNSAMPLE_METHOD, DOWNSAMPLE_FACTOR, RESULTS_FOLDER
     global PATCH_SIZE_HR, STEP_HR, LR_SUFFIX
 
-    # 显式设置 start method（避免潜在多进程不一致）··
+    # explicitly set the start method (avoid multiprocessing inconsistency)
     try:
         mp.set_start_method('spawn', force=True)
     except RuntimeError:
         pass
 
-    # 解析命令行参数
+    # parse command-line arguments
     args = parse_args()
     load_ae_only = bool(getattr(args, 'load_ae_only', False))
 
-    # 向 print_config 暴露 GAN 开关 (用于打印 GAN 专用参数段)
+    # expose the GAN flag to print_config (to print the GAN-specific section)
     global _USE_GAN_RUNTIME
     _USE_GAN_RUNTIME = bool(getattr(args, 'gan', False))
 
-    # 更新全局配置
+    # update the global config
     if args.stage != CURRENT_STAGE or args.method != DOWNSAMPLE_METHOD:
         update_stage_config(args.stage, args.method)
-        import config as cfg_module  # 修复: cfg_module 未定义, --stage 切换阶段时触发 UnboundLocalError
+        import config as cfg_module  # avoids UnboundLocalError when --stage switches stages
 
-        # [新增] 同步更新本地变量，确保文件名和路径使用的是新阶段的配置
+        # sync local variables so filenames/paths use the new stage's config
         CURRENT_STAGE = cfg_module.CURRENT_STAGE
         DOWNSAMPLE_FACTOR = cfg_module.DOWNSAMPLE_FACTOR
         DOWNSAMPLE_METHOD = cfg_module.DOWNSAMPLE_METHOD
@@ -1128,85 +1128,85 @@ def main():
         PATCH_SIZE_HR = cfg_module.PATCH_SIZE_HR
         STEP_HR = cfg_module.STEP_HR
         LR_SUFFIX = cfg_module.LR_SUFFIX
-        # 修复: training 模块 import 时已固定旧 stage 的 RESULTS_FOLDER,
-        # 不同步会导致 x2 训练把模型存进 x4 文件夹 (覆盖 x4 结果)
+        # the training module froze the old stage's RESULTS_FOLDER at import time;
+        # without syncing, x2 training would save into the x4 folder (overwriting x4)
         import training as _training_mod
         _training_mod.RESULTS_FOLDER = cfg_module.RESULTS_FOLDER
-        print(f"[Main] 配置已同步: Stage={CURRENT_STAGE}, Folder={RESULTS_FOLDER}")
-        print(f"[Main] training.RESULTS_FOLDER 已同步 => {_training_mod.RESULTS_FOLDER}")
+        print(f"[Main] config synced: Stage={CURRENT_STAGE}, Folder={RESULTS_FOLDER}")
+        print(f"[Main] training.RESULTS_FOLDER synced => {_training_mod.RESULTS_FOLDER}")
 
-    # 设置训练参数
+    # set training parameters
     PROGRESSIVE_TRAINING = args.progressive
 
     if args.epochs is not None:
         NUM_EPOCHS = args.epochs
-    # else: 保持 config.py 导入的默认 NUM_EPOCHS
+    # else: keep the default NUM_EPOCHS from config.py
 
     if args.batch_size is not None:
         BATCH_SIZE = args.batch_size
-    # else: 保持默认 BATCH_SIZE
+    # else: keep the default BATCH_SIZE
 
     if args.lr is not None:
         LEARNING_RATE = args.lr
-    # else: 保持默认 LEARNING_RATE
+    # else: keep the default LEARNING_RATE
 
     if args.norm_strategy is not None:
         NORM_STRATEGY = args.norm_strategy
-    # else: 保持默认 NORM_STRATEGY
+    # else: keep the default NORM_STRATEGY
 
     if args.loss_type is not None:
         LOSS_TYPE = args.loss_type
-    # else: 保持默认 LOSS_TYPE
+    # else: keep the default LOSS_TYPE
     
-    # 从args获取掩码参数，命令行参数优先，其次使用配置文件默认值
+    # mask params from args (command line takes priority, else the config defaults)
     USE_MASK = args.use_mask
     MASK_THRESHOLD = args.mask_threshold
     NO_PERCEPTUAL = args.no_perceptual if args.no_perceptual else DISABLE_PERCEPTUAL_LOSS
     LIGHT_PERCEPTUAL = args.light_perceptual if args.light_perceptual else USE_LIGHTWEIGHT_PERCEPTUAL
     USE_AMP = args.amp if args.amp else USE_AUTO_MIXED_PRECISION
 
-    # ✅ 修复：确保 scaler 一定被定义（仅 CUDA+AMP 时启用）
+    # ensure scaler is always defined (enabled only with CUDA+AMP)
     if USE_AMP and torch.cuda.is_available():
         scaler = GradScaler(enabled=True)
     else:
         USE_AMP = False
         scaler = None
 
-    # ===== DataLoader 参数：修复“写死 workers=4 且默认不持久化”的问题 =====
+    # ===== DataLoader parameters =====
     import config as cfg_module
 
     if args.workers is not None:
         NUM_WORKERS = int(args.workers)
     else:
-        # 优先读取 config 中的配置
+        # prefer the config setting
         config_workers = int(getattr(cfg_module, 'DATALOADER_NUM_WORKERS', 0))
         
         if platform.system().lower().startswith('win'):
-            # [修改] Windows下也尊重config配置，不再强制为0
-            # 注意: Windows上多进程DataLoader需要在这个 if __name__ == '__main__': 保护下运行
+            # on Windows, respect the config setting too (no longer forced to 0)
+            # note: multiprocess DataLoader on Windows must run under if __name__ == '__main__'
             NUM_WORKERS = config_workers
         else:
-            # Linux等环境加个上限保护，防止挤占CPU导致死锁
+            # cap workers on Linux etc. to avoid CPU contention / deadlock
             default_workers = config_workers
             NUM_WORKERS = min(default_workers, max(0, (os.cpu_count() or 4) // 2))
 
-    # pin_memory：仅 CUDA 才有意义
+    # pin_memory only matters on CUDA
     PIN_MEMORY = bool(getattr(cfg_module, 'DATALOADER_PIN_MEMORY', True)) and (not args.no_pin_memory) and (str(DEVICE).startswith('cuda'))
 
     TIMEOUT = max(0, int(args.timeout or 0)) if NUM_WORKERS > 0 else 0
     PREFETCH = int(getattr(cfg_module, 'DATALOADER_PREFETCH_FACTOR', 2)) if NUM_WORKERS > 0 else None
 
-    # 不传 --persistent_workers 时，使用 config 默认（避免你现在每个 epoch 都重启 workers）
+    # without --persistent_workers, use the config default (avoid restarting workers each epoch)
     cfg_persistent_default = bool(getattr(cfg_module, 'DATALOADER_PERSISTENT_WORKERS', True))
     PERSISTENT = bool((args.persistent_workers or cfg_persistent_default) and NUM_WORKERS > 0)
 
-    # 处理渐进式训练
+    # handle progressive training
     PRETRAINED_MODEL_PATH_LOCAL = None
-    START_EPOCH = 1 # 默认从第1轮开始
-    SCHEDULER_STATE = None  # 新增：保存恢复用的 scheduler state dict
-    SCALER_STATE = None     # 新增：保存 AMP scaler state dict
+    START_EPOCH = 1  # start from epoch 1 by default
+    SCHEDULER_STATE = None  # scheduler state dict for resuming
+    SCALER_STATE = None     # AMP scaler state dict for resuming
 
-    # ✅ 新增：恢复曲线/学习率历史（用于最终画完整曲线）
+    # restore the loss/LR history (for the final full curve)
     RESUME_TRAIN_LOSSES = None
     RESUME_VAL_LOSSES = None
     RESUME_TEST_LOSSES = None
@@ -1218,11 +1218,11 @@ def main():
 
     if args.resume:
         if os.path.exists(args.resume):
-            print(f"\n=== 恢复训练模式 ===")
-            print(f"将加载检查点: {args.resume}")
+            print(f"\n=== resume-training mode ===")
+            print(f"loading checkpoint: {args.resume}")
             PRETRAINED_MODEL_PATH_LOCAL = args.resume
-            PROGRESSIVE_TRAINING = False # 恢复训练不是渐进式训练
-            # 尝试读取检查点头部信息（epoch, optimizer, scheduler, amp_scaler）
+            PROGRESSIVE_TRAINING = False  # resuming is not progressive training
+            # read the checkpoint header (epoch, optimizer, scheduler, amp_scaler)
             try:
                 checkpoint = torch.load(args.resume, map_location='cpu', weights_only=False)
                 RESUME_CHECKPOINT = checkpoint
@@ -1247,8 +1247,8 @@ def main():
                         "[Resume] Only model weights and epoch will be restored. "
                         "Optimizer, scheduler, AMP scaler, and histories will be reset."
                     )
-                    # 跨阶段恢复（如 ae_only -> diffusion_only）不应沿用旧 epoch。
-                    # 否则可能从很大的起始 epoch 开始，导致实际训练轮数不足。
+                    # cross-stage resume (e.g. ae_only -> diffusion_only) should not reuse the old epoch.
+                    # otherwise it may start from a large epoch and under-train.
                     START_EPOCH = 1
                     SCHEDULER_STATE = None
                     SCALER_STATE = None
@@ -1274,58 +1274,58 @@ def main():
             except Exception as e:
                 print(f"[Resume] Warning: failed to read checkpoint metadata: {e}")
         else:
-            print(f"错误: 指定的恢复路径 {args.resume} 不存在")
+            print(f"error: the resume path {args.resume} does not exist")
             exit(1)
     elif PROGRESSIVE_TRAINING:
         PRETRAINED_MODEL_PATH_LOCAL = args.model_path or find_pretrained_model(CURRENT_STAGE)
         if not PRETRAINED_MODEL_PATH_LOCAL or not os.path.exists(PRETRAINED_MODEL_PATH_LOCAL):
-            print(f"警告: 未找到预训练模型。将从头开始训练 {CURRENT_STAGE}倍 模型。")
+            print(f"warning: no pretrained model found; training the x{CURRENT_STAGE} model from scratch.")
             PROGRESSIVE_TRAINING = False
         else:
             if USE_DIFFUSION:
                 if load_ae_only:
-                    print("[Pretrain] 扩散模式：将仅加载 AE 权重 (latent_autoencoder.*)")
+                    print("[Pretrain] diffusion mode: loading AE weights only (latent_autoencoder.*)")
                 else:
-                    print("[Pretrain] 扩散模式：将加载预训练权重（若层匹配）")
+                    print("[Pretrain] diffusion mode: loading pretrained weights (where layers match)")
             else:
                 # ----------------------------------------------------------------------
-                # 2026-04-28 修复: 这段防御代码原本是为 UNet skip-mode (2 通道 bicubic+mask
-                # → 1 通道 bicubic) 的历史迁移做保护, 但它无脑对所有非扩散模型生效, 导致
-                # SwinIR / 渐进训练 (x2 → x4 warm-start) 永远被强制走"从头训练"路径,
-                # x2 训出来的 ckpt 完全用不上。
+                # this guard was for the UNet skip-mode (2-channel bicubic+mask ->
+                # 1-channel bicubic) migration, but it applied to all non-diffusion models,
+                # forcing SwinIR / progressive (x2 -> x4 warm-start) to always train from scratch,
+                # so the x2 checkpoint could never be used.
                 #
-                # 真正需要这道保护的场景: DOWNSAMPLE_METHOD='skip' 的旧 UNet 2 通道 ckpt。
-                # 现在 SwinIR + psf 模式不存在通道数迁移问题, 应放行让加载逻辑自己处理
-                # shape mismatch (后面 load_state_dict(strict=False) 会跳过不匹配层)。
+                # the case that actually needs this guard: old UNet 2-channel ckpt with DOWNSAMPLE_METHOD='skip'.
+                # SwinIR + psf has no channel migration, so let the loader handle the
+                # shape mismatch (load_state_dict(strict=False) skips mismatched layers).
                 # ----------------------------------------------------------------------
                 _is_legacy_skip_unet = (
                     DOWNSAMPLE_METHOD == 'skip'
                     and MODEL_TYPE in ('UNet', 'UNet_4x_Progressive')
                 )
                 if _is_legacy_skip_unet:
-                    print(f"⚠️  [Legacy UNet skip-mode 兼容] 检测到旧 2 通道 (bicubic+mask) → 1 通道迁移, 跳过预训练加载")
+                    print(f"[Legacy UNet skip-mode] detected old 2-channel (bicubic+mask) -> 1-channel migration, skipping pretrained load")
                     PROGRESSIVE_TRAINING = False
                     PRETRAINED_MODEL_PATH_LOCAL = None
                 else:
-                    print(f"[Pretrain] 渐进式训练: 将从 {PRETRAINED_MODEL_PATH_LOCAL}")
-                    print(f"           加载 x{CURRENT_STAGE//2 if CURRENT_STAGE >= 2 else 1} 模型权重作为 x{CURRENT_STAGE} warm-start")
-                    print(f"           (encoder/RSTB 层会复用, 上采样头 shape mismatch 时自动重新初始化)")
+                    print(f"[Pretrain] progressive training: from {PRETRAINED_MODEL_PATH_LOCAL}")
+                    print(f"           load the x{CURRENT_STAGE//2 if CURRENT_STAGE >= 2 else 1} weights as the x{CURRENT_STAGE} warm-start")
+                    print(f"           (encoder/RSTB layers reused; the upsampling head is reinitialized on shape mismatch)")
     
     print_config()
     if USE_DIFFUSION:
         if PRETRAINED_MODEL_PATH_LOCAL:
             if load_ae_only:
-                print(f"[运行时配置] 预训练权重来源: {PRETRAINED_MODEL_PATH_LOCAL} (仅加载 latent_autoencoder.*)")
+                print(f"[runtime] pretrained weights source: {PRETRAINED_MODEL_PATH_LOCAL} (latent_autoencoder.* only)")
             else:
-                print(f"[运行时配置] 预训练权重来源: {PRETRAINED_MODEL_PATH_LOCAL}")
+                print(f"[runtime] pretrained weights source: {PRETRAINED_MODEL_PATH_LOCAL}")
         else:
-            print("[运行时配置] 预训练权重来源: 无")
+            print("[runtime] pretrained weights source: none")
     
-    # 获取数据文件
+    # get the data files
     current_data_folder = get_current_data_folder()
     
-    # === 修改：使用健壮的配对逻辑 ===
-    print(f"正在匹配文件对...\n  LR目录: {current_data_folder}\n  HR目录: {IMZML_FOLDER}\n  后缀: {LR_SUFFIX}")
+    # use the robust pairing logic
+    print(f"matching file pairs...\n  LR dir: {current_data_folder}\n  HR dir: {IMZML_FOLDER}\n  suffix: {LR_SUFFIX}")
     if USE_R_PROCESSED_DATA:
         file_pairs = pair_files_robust(current_data_folder, IMZML_FOLDER, LR_SUFFIX, use_r_data=True)
     else:
@@ -1333,46 +1333,46 @@ def main():
     # ===============================
     
     if not file_pairs:
-        print("错误: 未找到有效的文件对")
+        print("error: no valid file pairs found")
         exit(1)
     
-    # 加载参考m/z值
+    # load the reference m/z values
     try:
         reference_mzs = np.load(REF_MZ_FILE)
         reference_mzs = np.unique(reference_mzs)
-        print(f"使用 {len(reference_mzs)} 个唯一参考m/z峰值")
+        print(f"using {len(reference_mzs)} unique reference m/z peaks")
     except Exception as e:
-        print(f"加载参考m/z文件时出错: {e}")
+        print(f"error loading the reference m/z file: {e}")
         exit(1)
     
-    # 用户交互设置
+    # interactive setup
     data_load_path, data_save_path, manual_filter, unfiltered_save_path = setup_user_interactions()
     
-    # 强制重新处理数据的选项
+    # force-reprocess option
     if args.force_reprocess:
-        print("已启用强制重新处理数据，忽略缓存")
+        print("force-reprocess enabled, ignoring the cache")
         data_load_path = None
 
-    # === 关键修复：加载旧数据时可选覆盖保存升级 ===
+    # when loading old data, optionally overwrite-save an upgraded version
     if data_load_path and not data_save_path:
-        print(f"\n[!] 您已加载文件: {data_load_path}")
-        overwrite_choice = input("    是否用 '即时计算' 后的新数据 (包含min/max) 覆盖此文件? [Y/n]: ").strip().lower()
+        print(f"\n[!] loaded file: {data_load_path}")
+        overwrite_choice = input("    overwrite this file with the recomputed data (incl. min/max)? [Y/n]: ").strip().lower()
         if overwrite_choice == '' or overwrite_choice == 'y':
             data_save_path = data_load_path
-            print(f"✓ OK. 训练完成后将覆盖 (升级) : {data_save_path}")
+            print(f"OK. will overwrite (upgrade) after training: {data_save_path}")
         else:
-            print("✓ OK. 本次运行将不会保存更新后的数据。")
-            # 新增：允许用户输入另存为新文件的路径
-            save_new = input("是否要另存为一个新的pkl文件？[y/N]: ").strip().lower()
+            print("OK. this run will not save the updated data.")
+            # allow saving as a new file
+            save_new = input("save as a new pkl file? [y/N]: ").strip().lower()
             if save_new == 'y':
-                new_path = input("请输入新的保存路径: ").strip()
+                new_path = input("enter the new save path: ").strip()
                 if new_path:
                     data_save_path = new_path
-                    print(f"✓ 训练完成后将保存到新的文件: {data_save_path}")
+                    print(f"will save to the new file after training: {data_save_path}")
     # =======================================================
 
-    # 创建数据集 - 修改初始化参数
-    print("\n正在创建数据集...")
+    # create the dataset
+    print("\ncreating the dataset...")
     full_dataset = MSIPatchDatasetOverlapping(
         file_pairs=file_pairs,
         reference_mzs=reference_mzs,
@@ -1396,52 +1396,51 @@ def main():
         auto_split=False
     )
     
-    # 如果需要人工筛选，在数据加载后执行
-    # 关键逻辑：仅当用户选择"重新处理数据"时（即 data_load_path 为 None），才会执行人工筛选
+    # run manual filtering after the data is loaded, if needed
+    # only filter manually when reprocessing (i.e. data_load_path is None)
     if manual_filter and (data_load_path is None) and unfiltered_save_path:
-        print(f"\n[Cache] 保存人工筛选前的未筛选数据到: {unfiltered_save_path}")
+        print(f"\n[Cache] saving the unfiltered data (pre-manual-filter) to: {unfiltered_save_path}")
         try:
             full_dataset.save_processed_data(unfiltered_save_path)
-            print("[Cache] ✓ 未筛选缓存保存完成。下次可选择“从预处理数据加载”并指向该文件以重新人工筛选。")
+            print("[Cache] unfiltered cache saved. Next time choose 'load from preprocessed data' and point to this file to refilter.")
         except Exception as e:
-            print(f"[Cache] ⚠️ 保存未筛选缓存失败: {e}")
+            print(f"[Cache] failed to save the unfiltered cache: {e}")
 
-    # 如果需要人工筛选：无论是“重处理后”还是“从pkl加载后”，都允许执行
+    # manual filtering is allowed both after reprocessing and after loading from pkl
     if manual_filter:
-        print("\n开始人工筛选patches...")
+        print("\nstarting manual patch filtering...")
         selection_path = os.path.join(RESULTS_FOLDER, f"manual_selected_indices_df{DOWNSAMPLE_FACTOR}.pkl")
         selected_indices = full_dataset.manual_patch_filter(save_selected_idx_path=selection_path)
         if selected_indices:
             full_dataset.filter_by_selected_indices(selected_indices)
         else:
-            print("警告：未选择任何patch，将继续使用所有patch")
+            print("warning: no patch selected; keeping all patches")
 
-    # 划分数据集（若没有索引）
+    # split the dataset (if no indices yet)
     if not full_dataset.train_indices:
         full_dataset._split_data()
     else:
-        print("使用已存在的划分索引 (来自加载的数据或筛选过程)")
+        print("using existing split indices (from the loaded data or the filtering step)")
 
-    # 保存筛选后/最终的数据集
+    # save the filtered / final dataset
     if data_save_path:
-        print(f"保存处理后的数据集到 {data_save_path}")
+        print(f"saving the processed dataset to {data_save_path}")
         full_dataset.save_processed_data(data_save_path)
     
-    # 获取数据集分割
+    # get the dataset splits
     train_dataset = full_dataset.get_train_dataset()
     val_dataset = full_dataset.get_val_dataset()
     test_dataset = full_dataset.get_test_dataset()
     
-    print(f"数据集划分: 训练{len(train_dataset)}, 验证{len(val_dataset)}, 测试{len(test_dataset)}")
+    print(f"dataset split: train {len(train_dataset)}, val {len(val_dataset)}, test {len(test_dataset)}")
     
-    # 保存样本patches
-    # save_sample_patches(full_dataset, reference_mzs)
+    # save sample patches
     
-    # 创建DataLoader
+    # create the DataLoader
     collate_fn = batch_norm_collate if full_dataset.norm_strategy == 'batch' else (
         log_batch_norm_collate if full_dataset.norm_strategy == 'log+batch' else None)
 
-    # 新增：统一 kwargs，避免在 workers=0 时传 prefetch_factor 导致报错/卡住
+    # unify kwargs to avoid passing prefetch_factor when workers=0 (which errors/hangs)
     base_kwargs = dict(
         batch_size=BATCH_SIZE,
         num_workers=NUM_WORKERS,
@@ -1453,8 +1452,8 @@ def main():
         base_kwargs['prefetch_factor'] = PREFETCH
         base_kwargs['persistent_workers'] = PERSISTENT
 
-    # 便于确认实际生效配置
-    print(f"DataLoader 设置: workers={NUM_WORKERS}, pin_memory={PIN_MEMORY}, "
+    # print the effective config
+    print(f"DataLoader settings: workers={NUM_WORKERS}, pin_memory={PIN_MEMORY}, "
           f"timeout={TIMEOUT}, persistent_workers={PERSISTENT}, "
           f"prefetch_factor={(PREFETCH if PREFETCH is not None else 'N/A')}")
 
@@ -1462,7 +1461,7 @@ def main():
         from data_utils.memmap_pairs_dataset import MemmapPairsDataset
 
         def _memmap_meta(store, name: str):
-            # ✅ 优先使用 dataset 保存的 meta
+            # prefer the meta saved by the dataset
             if hasattr(full_dataset, f"{name}_memmap_meta"):
                 meta = getattr(full_dataset, f"{name}_memmap_meta", None)
                 if meta:
@@ -1474,7 +1473,7 @@ def main():
                 except Exception:
                     pass
             if not (hasattr(store, 'filename') and hasattr(store, 'dtype') and hasattr(store, 'shape')):
-                print(f"⚠️ {name} 不是 memmap 包装对象，已自动回退到 num_workers=0")
+                print(f"{name} is not a memmap-wrapped object; falling back to num_workers=0")
                 return None
             return (store.filename, store.dtype, store.shape)
 
@@ -1482,10 +1481,10 @@ def main():
         hr_meta = _memmap_meta(full_dataset.hr_patches, "hr_patches")
 
         if lr_meta is None or hr_meta is None:
-            # ✅ 回退到单进程 + 原始 Subset 数据集
+            # fall back to single-process + the original Subset dataset
             NUM_WORKERS = 0
             base_kwargs['num_workers'] = 0
-            base_kwargs['timeout'] = 0  # 关键修复
+            base_kwargs['timeout'] = 0
             base_kwargs.pop('prefetch_factor', None)
             base_kwargs.pop('persistent_workers', None)
             train_dataset = full_dataset.get_train_dataset()
@@ -1520,7 +1519,7 @@ def main():
                 norm_strategy=NORM_STRATEGY,
             )
 
-    # ✅【关键修复】在这里真正创建 DataLoader（否则 train_dataloader 未定义）
+    # actually create the DataLoader here (otherwise train_dataloader is undefined)
     train_dataloader = DataLoader(
         train_dataset,
         shuffle=True,
@@ -1540,29 +1539,29 @@ def main():
         **base_kwargs
     )
 
-    # 设置模型
+    # set up the model
     model = setup_model_and_training()
     
-    # 加载预训练模型
+    # load the pretrained model
     if PRETRAINED_MODEL_PATH_LOCAL:
         try:
-            # 修改接收返回值，获取 config
+            # capture the return value to get the config
             model, num_matched, num_mismatched, loaded_config = load_model_with_mismatch_handler(
                 model,
                 PRETRAINED_MODEL_PATH_LOCAL,
                 DEVICE,
                 allowed_prefixes=(['latent_autoencoder.'] if (USE_DIFFUSION and load_ae_only) else None)
             )
-            print(f"成功加载模型权重: {num_matched} 个匹配层, {num_mismatched} 个不匹配层")
+            print(f"loaded model weights: {num_matched} matched layers, {num_mismatched} mismatched layers")
 
-            # 像素残差连接切换：如果旧模型没用残差但新配置开启了，重置 final_head 为近零值
-            # 避免 lr_up + old_full_HR_output ≈ 2×HR 的灾难性初始预测
+            # pixel residual switch: if the old model had no residual but the new config enables it, reset final_head to near-zero
+            # avoids the catastrophic initial prediction lr_up + old_full_HR_output ~ 2xHR
             from config import USE_PIXEL_RESIDUAL
             if bool(USE_PIXEL_RESIDUAL):
                 _was_residual = loaded_config.get('use_pixel_residual', False)
                 if not _was_residual:
                     _reset_done = False
-                    # 旧模型不用残差 → 新模型开启残差 → 必须重初始化 final_head
+                    # old model no residual -> new model residual on -> must reinit final_head
                     _cond_unet = None
                     if hasattr(model, 'diffusion') and hasattr(model.diffusion, 'denoise_model'):
                         _cond_unet = model.diffusion.denoise_model
@@ -1573,17 +1572,17 @@ def main():
                         for p in fh.parameters():
                             nn.init.zeros_(p)
                         _reset_done = True
-                        print("✓ [残差切换] 已将 final_head 权重重置为零（旧模型→残差模型过渡）")
-                        print("  └─ 初始输出 = lr_up + 0 = bicubic，fine-tune 将逐步学习高频残差")
+                        print("[residual switch] reset final_head weights to zero (old model -> residual model)")
+                        print("  └─ initial output = lr_up + 0 = bicubic; fine-tuning gradually learns the high-frequency residual")
 
-                    # 非扩散路径（如 SwinIR）：将重建头置零，避免切换后出现基线叠加偏移。
+                    # non-diffusion path (e.g. SwinIR): zero the reconstruction head to avoid a baseline offset after switching
                     if (not _reset_done) and hasattr(model, 'zero_init_reconstruction_head'):
                         model.zero_init_reconstruction_head()
                         _reset_done = True
-                        print("✓ [残差切换] 已将 SwinIR 重建头权重重置为零（旧模型→残差模型过渡）")
-                        print("  └─ 初始输出 = bilinear(LR) + 0，fine-tune 将逐步学习高频残差")
+                        print("[residual switch] reset the SwinIR reconstruction head to zero (old model -> residual model)")
+                        print("  └─ initial output = bilinear(LR) + 0; fine-tuning gradually learns the high-frequency residual")
 
-            # 如果是恢复训练，尝试读取 epoch
+            # if resuming, try to read the epoch
             if args.resume and RESUME_METADATA.get('saved_epoch') is not None:
                 print(
                     f"[Resume] Loaded checkpoint metadata from epoch {RESUME_METADATA['saved_epoch']} "
@@ -1591,15 +1590,15 @@ def main():
                 )
 
         except Exception as e:
-            print(f"加载模型时出错: {e}")
+            print(f"error loading the model: {e}")
             if args.resume:
-                print("恢复训练失败，程序退出")
+                print("resume failed; exiting")
                 exit(1)
     else:
-        # 从头训练 + USE_PIXEL_RESIDUAL=True：零初始化 final_head
-        # 理由：初始 out_res=0 → 初始输出 = lr_up + 0 = bicubic
-        # 这样初始 SSIM ≈ 0.85（而非随机初始化的 ~0.5），收敛显著加快
-        # 同 ControlNet / ADM / SD 的 zero_module 惯例
+        # from scratch + USE_PIXEL_RESIDUAL=True: zero-init final_head
+        # rationale: initial out_res=0 -> initial output = lr_up + 0 = bicubic
+        # so initial SSIM ~ 0.85 (vs ~0.5 from random init), much faster convergence
+        # same zero_module convention as ControlNet / ADM / SD
         from config import USE_PIXEL_RESIDUAL
         if bool(USE_PIXEL_RESIDUAL) and USE_DIFFUSION:
             _cond_unet = None
@@ -1611,28 +1610,28 @@ def main():
                 fh = _cond_unet.base_unet.final_head
                 for p in fh.parameters():
                     nn.init.zeros_(p)
-                print("✓ [从头训练] 已将 final_head 权重零初始化")
-                print("  └─ 初始输出 = lr_up + 0 = bicubic，模型只学习高频残差")
-                print("  └─ 预期初始 SSIM ≈ 0.85（而非随机初始化的 ~0.5）")
+                print("[from scratch] zero-initialized final_head weights")
+                print("  └─ initial output = lr_up + 0 = bicubic; the model only learns the high-frequency residual")
+                print("  └─ expected initial SSIM ~ 0.85 (vs ~0.5 from random init)")
         elif bool(USE_PIXEL_RESIDUAL) and (not USE_DIFFUSION) and hasattr(model, 'zero_init_reconstruction_head'):
             model.zero_init_reconstruction_head()
-            print("✓ [从头训练] 已将 SwinIR 重建头权重零初始化")
-            print("  └─ 初始输出 = bilinear(LR) + 0，模型只学习高频残差")
+            print("[from scratch] zero-initialized the SwinIR reconstruction head")
+            print("  └─ initial output = bilinear(LR) + 0; the model only learns the high-frequency residual")
 
-    # 训练模型
-    # [修改] weight_decay=1e-2：较强正则；是否使用 Dropout 由 config.DROPOUT_RATE 决定（推理时 eval() 会自动禁用 Dropout）
+    # train the model
+    # weight_decay=1e-2: strong regularization; Dropout is controlled by config.DROPOUT_RATE (eval() disables it at inference)
     if USE_DIFFUSION and hasattr(model, 'configure_latent_training_phase'):
         try:
             model.configure_latent_training_phase(LATENT_TRAINING_PHASE)
-            print(f"潜变量训练阶段: {LATENT_TRAINING_PHASE}")
+            print(f"latent training phase: {LATENT_TRAINING_PHASE}")
         except Exception as e:
-            print(f"设置潜变量训练阶段失败，将回退为 joint: {e}")
+            print(f"failed to set the latent training phase; falling back to joint: {e}")
             model.configure_latent_training_phase('joint')
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = optim.AdamW(trainable_params, lr=LEARNING_RATE, weight_decay=1e-2)
     
-    # 如果是恢复训练且checkpoint中有optimizer状态，可以在这里加载 (可选)
+    # if resuming and the checkpoint has optimizer state, load it here (optional)
     if args.resume and PRETRAINED_MODEL_PATH_LOCAL:
         if not RESTORE_TRAINING_STATE:
             print("[Resume] Cross-phase resume: optimizer, scheduler, AMP scaler, and histories are reset")
@@ -1647,16 +1646,16 @@ def main():
                             optimizer.load_state_dict(checkpoint['optimizer'])
                             print("[Resume] Optimizer state restored from checkpoint")
                             # ============================================================
-                            # 2026-04-20 修复: load_state_dict 会把 checkpoint 里的旧 LR
-                            # 覆盖 config.LEARNING_RATE 的新值。这里强制同步到 config 当前值,
-                            # 使得改完 config 里的 LR 后 --resume 能立即生效。
-                            # 保留其他 optimizer 状态(momentum / exp_avg / exp_avg_sq)。
+                            # load_state_dict would overwrite config.LEARNING_RATE with the old LR
+                            # from the checkpoint; force-sync to the current config value here,
+                            # so editing the LR in config takes effect immediately on --resume.
+                            # keep the other optimizer state (momentum / exp_avg / exp_avg_sq).
                             # ============================================================
                             try:
                                 _ckpt_lr_list = [pg.get('lr', None) for pg in optimizer.param_groups]
                                 for _pg in optimizer.param_groups:
                                     _pg['lr'] = float(LEARNING_RATE)
-                                    # initial_lr 用于某些 scheduler (如 CosineAnnealingLR)
+                                    # initial_lr is used by some schedulers (e.g. CosineAnnealingLR)
                                     if 'initial_lr' in _pg:
                                         _pg['initial_lr'] = float(LEARNING_RATE)
                                 print(f"[Resume] LR override: checkpoint {_ckpt_lr_list} -> config {LEARNING_RATE}")
@@ -1678,7 +1677,7 @@ def main():
                 print(f"[Resume] Failed to restore optimizer or scheduler state: {e}")
 
     # ============================================================
-    # 【GAN 模式】构造判别器 + D 优化器 (仅当 --gan)
+    # [GAN mode] build the discriminator + D optimizer (only with --gan)
     # ============================================================
     discriminator = None
     optimizer_D = None
@@ -1688,20 +1687,20 @@ def main():
             G_LEARNING_RATE, D_LEARNING_RATE,
             GAN_ADAM_BETA1, GAN_ADAM_BETA2,
         )
-        print("\n===== 启用 GAN 对抗训练模式 =====")
+        print("\n===== GAN adversarial training enabled =====")
         if USE_DIFFUSION:
-            raise RuntimeError("GAN 模式与扩散模型不兼容, 请关掉 USE_DIFFUSION 或不要传 --gan")
+            raise RuntimeError("GAN mode is incompatible with the diffusion model; disable USE_DIFFUSION or drop --gan")
 
-        # 1. 构造判别器 (输入通道与 HR 一致: MSI 都是 1 通道)
+        # 1. build the discriminator (input channels match HR: MSI is 1 channel)
         discriminator = build_discriminator(
             in_channels=1,
             base_channels=GAN_DISCRIMINATOR_BASE_CHANNELS,
             use_log1p_norm=True,
         ).to(DEVICE)
         n_D = sum(p.numel() for p in discriminator.parameters())
-        print(f"判别器构建完成: {n_D:,} 参数")
+        print(f"discriminator built: {n_D:,} parameters")
 
-        # 2. 可选: 恢复 D 权重
+        # 2. optional: restore D weights
         if args.gan_resume_d is not None and os.path.exists(args.gan_resume_d):
             try:
                 d_ckpt = torch.load(args.gan_resume_d, map_location=DEVICE, weights_only=False)
@@ -1709,37 +1708,37 @@ def main():
                     discriminator.load_state_dict(d_ckpt['state_dict'], strict=False)
                 else:
                     discriminator.load_state_dict(d_ckpt, strict=False)
-                print(f"✓ D 权重已从 {args.gan_resume_d} 恢复")
+                print(f"D weights restored from {args.gan_resume_d}")
             except Exception as e:
-                print(f"⚠ D 权重恢复失败: {e}")
+                print(f"failed to restore D weights: {e}")
 
-        # 3. 覆盖 G 优化器 LR (使用 GAN 专用 LR + Adam β(0.5, 0.999))
-        #    注: 如果 --resume 已恢复 optimizer state, 下面会重建 G 优化器并清除状态
+        # 3. override the G optimizer LR (GAN-specific LR + Adam beta(0.5, 0.999))
+        #    note: if --resume restored optimizer state, the G optimizer is rebuilt and the state cleared below
         trainable_G = [p for p in model.parameters() if p.requires_grad]
         optimizer = optim.Adam(
             trainable_G, lr=G_LEARNING_RATE,
             betas=(GAN_ADAM_BETA1, GAN_ADAM_BETA2),
         )
-        print(f"G 优化器重建 (Adam, lr={G_LEARNING_RATE}, "
+        print(f"G optimizer rebuilt (Adam, lr={G_LEARNING_RATE}, "
               f"betas=({GAN_ADAM_BETA1}, {GAN_ADAM_BETA2}))")
-        print("  └─ 注意: 如果你用了 --resume, G 的 optimizer 状态已被 GAN 模式重置。")
-        print("  └─ 只有模型权重从 v4 checkpoint warm-start。")
+        print("  └─ note: if you used --resume, the G optimizer state was reset by GAN mode.")
+        print("  └─ only the model weights are warm-started from the v4 checkpoint.")
 
-        # 4. D 优化器
+        # 4. D optimizer
         optimizer_D = optim.Adam(
             [p for p in discriminator.parameters() if p.requires_grad],
             lr=D_LEARNING_RATE,
             betas=(GAN_ADAM_BETA1, GAN_ADAM_BETA2),
         )
-        print(f"D 优化器创建 (Adam, lr={D_LEARNING_RATE})")
+        print(f"D optimizer created (Adam, lr={D_LEARNING_RATE})")
         print("===============================\n")
 
     # ============================================================
-    # 【关键修复】训练开始前重定向 stdout/stderr 到日志文件
-    # 原因：VSCode Electron renderer 进程有 ~2-4 GB V8 堆限制，
-    #       即使减少终端输出，长时间运行后 xterm.js/extension host 仍会触顶 OOM。
-    # 方案：让 Python 完全不再向终端写入，所有输出进入日志文件。
-    #       你用 VSCode 的「文件」标签打开日志文件，即可实时查看进度。
+    # redirect stdout/stderr to a log file before training starts
+    # reason: the VSCode Electron renderer has a ~2-4 GB V8 heap limit,
+    #       and long runs still hit OOM in xterm.js / the extension host.
+    # approach: stop writing to the terminal entirely; send all output to a log file.
+    #       open the log file in a VSCode editor tab to watch progress live.
     # ============================================================
     try:
         from config import REDIRECT_STDOUT_TO_FILE
@@ -1754,19 +1753,19 @@ def main():
         )
         try:
             _training_log_file = open(_training_log_path, 'w', buffering=1, encoding='utf-8')
-            # 最后一次在终端告知日志位置
-            print(f"\n[重定向] 训练输出将全部写入日志文件：\n  {_training_log_path}")
-            print("  └─ 在 VSCode 里打开该文件即可实时查看（文件修改后会自动刷新）")
-            print("  └─ 训练进行中终端不再有任何输出（避免 VSCode OOM）\n")
+            # last terminal message: where the log is
+            print(f"\n[redirect] all training output goes to the log file:\n  {_training_log_path}")
+            print("  └─ open it in VSCode to watch live (it auto-refreshes on change)")
+            print("  └─ no terminal output during training (to avoid VSCode OOM)\n")
             sys.stdout.flush()
-            # 保存原始 stdout/stderr 以便训练结束后恢复
+            # save the original stdout/stderr to restore after training
             _orig_stdout = sys.stdout
             _orig_stderr = sys.stderr
             sys.stdout = _training_log_file
             sys.stderr = _training_log_file
         except Exception as _e:
-            print(f"[警告] 无法创建日志文件 {_training_log_path}: {_e}")
-            print("  └─ 将继续使用终端输出（存在 VSCode OOM 风险）")
+            print(f"[warning] could not create the log file {_training_log_path}: {_e}")
+            print("  └─ continuing with terminal output (risk of VSCode OOM)")
             _training_log_path = None
 
     try:
@@ -1784,15 +1783,15 @@ def main():
                 resume_val_losses=RESUME_VAL_LOSSES,
                 resume_test_losses=RESUME_TEST_LOSSES,
                 resume_lr_history=RESUME_LR_HISTORY,
-                # 旧 checkpoint 没有就传 None
+                # pass None if the old checkpoint doesn't have it
                 resume_train_metrics_history=None,
                 resume_val_metrics_history=None
             )
         elif args.gan:
             # ============================================================
-            # GAN 对抗训练 (U-Net PatchGAN + hinge loss, 2026-04-17)
-            # 目标: 打破 v4 回归均值-模糊陷阱, 恢复高频纹理
-            # 强烈建议配合 --resume <v4_best.pth> 做 warm-start
+            # GAN adversarial training (U-Net PatchGAN + hinge loss)
+            # goal: break the regression-to-the-mean blur and recover high-frequency texture
+            # strongly recommended with --resume <v4_best.pth> for warm-start
             # ============================================================
             train_losses, val_losses, test_losses, train_metrics_hist, val_metrics_hist = train_gan(
                 model, discriminator,
@@ -1801,10 +1800,10 @@ def main():
                 num_epochs=NUM_EPOCHS, device=DEVICE, test_dataloader=test_dataloader,
                 no_perceptual=NO_PERCEPTUAL, light_perceptual=LIGHT_PERCEPTUAL,
                 use_amp=USE_AMP,
-                scaler_G=scaler, scaler_D=None,       # D 内部会自动创建 scaler
+                scaler_G=scaler, scaler_D=None,       # D creates its own scaler internally
                 debug=args.debug,
                 start_epoch=START_EPOCH,
-                # 注: GAN 模式重建优化器, 不复用旧 scheduler/scaler state
+                # note: GAN mode rebuilds the optimizer and does not reuse the old scheduler/scaler state
                 resume_scheduler_state_G=None, resume_scheduler_state_D=None,
                 resume_amp_scaler_state_G=None, resume_amp_scaler_state_D=None,
                 resume_train_losses=RESUME_TRAIN_LOSSES,
@@ -1832,34 +1831,34 @@ def main():
                 resume_val_metrics_history=None
             )
     except Exception as e:
-        print(f"训练过程中发生错误: {e}")
+        print(f"error during training: {e}")
         import traceback
         traceback.print_exc()
-        # 在异常情况下也希望做清理（除非用户指定保留）
+        # clean up on error too (unless the user asked to keep files)
         if not args.keep_memmap:
             try:
-                # 显式删除引用以释放文件句柄
+                # explicitly drop references to free file handles
                 if 'train_dataloader' in locals(): del train_dataloader
                 if 'val_dataloader' in locals(): del val_dataloader
                 if 'full_dataset' in locals(): del full_dataset
-                gc.collect() # 强制垃圾回收
+                gc.collect()  # force garbage collection
 
-                # 这里的逻辑保持不变，因为对象已经删除了，现在尝试删文件更有可能成功
+                # the objects are already deleted, so deleting the files is more likely to succeed now
                 import tempfile, glob, shutil
                 tmp = tempfile.gettempdir()
                 for p in glob.glob(os.path.join(tmp, 'msi_memmap_*')):
                     try:
                         shutil.rmtree(p)
-                        print(f"[fallback cleanup] 已删除 {p}")
+                        print(f"[fallback cleanup] deleted {p}")
                     except Exception as e2:
-                        print(f"[fallback cleanup] 删除失败 {p}: {e2}")
+                        print(f"[fallback cleanup] failed to delete {p}: {e2}")
             except Exception as ee:
-                print(f"[cleanup] 失败: {ee}")
+                print(f"[cleanup] failed: {ee}")
         raise
     else:
         pass
     finally:
-        # 恢复 stdout/stderr（如果之前做了重定向）
+        # restore stdout/stderr (if it was redirected)
         if _training_log_path is not None:
             try:
                 sys.stdout.flush()
@@ -1870,14 +1869,14 @@ def main():
                     _training_log_file.close()
                 except Exception:
                     pass
-                print(f"\n[重定向] 训练输出已保存至：{_training_log_path}")
+                print(f"\n[redirect] training output saved to: {_training_log_path}")
             except Exception:
                 pass
     
-    # 保存模型和结果
+    # save the model and results
     save_and_suggest_next_stage(model, train_losses, val_losses, test_losses, full_dataset=full_dataset)
     
-    # 绘制损失曲线
+    # plot the loss curve
     loss_plot_path = os.path.join(RESULTS_FOLDER, f"training_loss_curves_x{CURRENT_STAGE}.png")
     plot_loss_curves(
         train_losses, val_losses, test_losses, loss_plot_path,
@@ -1885,7 +1884,7 @@ def main():
         val_metrics_history=val_metrics_hist
     )
     
-    # 保存训练参数（传入损失相关参数）
+    # save training parameters (including loss params)
     save_training_parameters(
         full_dataset=full_dataset, model=model,
         train_losses=train_losses, val_losses=val_losses,
@@ -1895,38 +1894,38 @@ def main():
         lambda_grad=None, lambda_fft=None, lambda_tv=None
     )
 
-    # === [新增] 将正常流程的 Cleanup 移动到最后，并强制释放内存句柄 ===
+    # move the normal-path cleanup to the very end and force-release memory handles
     if not args.keep_memmap:
-        print("正在执行最终清理...")
+        print("running final cleanup...")
         try:
-            # 1. 尝试调用数据集自带的清理方法（如果尚未销毁）
+            # 1. try the dataset's own cleanup method (if not yet destroyed)
             if 'full_dataset' in locals() and hasattr(full_dataset, 'cleanup_memmap'):
                 full_dataset.cleanup_memmap()
             
-            # 2. 强制销毁对象释放 Windows 文件锁
+            # 2. force-destroy objects to release Windows file locks
             if 'train_dataloader' in locals(): del train_dataloader
             if 'val_dataloader' in locals(): del val_dataloader
             if 'full_dataset' in locals(): del full_dataset
             
-            # 3. 强制运行垃圾回收，确保 __del__ 被调用，句柄被关闭
+            # 3. force GC so __del__ runs and handles are closed
             gc.collect() 
             
-            # 4. 再次检查并清理残留文件夹（防止 __del__ 没删干净）
+            # 4. re-check and clean leftover folders (in case __del__ missed some)
             import tempfile, glob, shutil
             tmp = tempfile.gettempdir()
-            # 稍微等待一下 OS 释放锁
+            # wait a moment for the OS to release locks
             time.sleep(0.5) 
             for p in glob.glob(os.path.join(tmp, 'msi_memmap_*')):
                 try:
                     shutil.rmtree(p)
-                    print(f"[final cleanup] 已移除残留目录: {p}")
+                    print(f"[final cleanup] removed leftover directory: {p}")
                 except OSError:
-                    # 如果仍然被锁或者是别的进程的，就忽略
+                    # ignore if still locked or owned by another process
                     pass
         except Exception as e:
-            print(f"[final cleanup] 清理步骤出现非关键错误: {e}")
+                    print(f"[final cleanup] non-critical error during cleanup: {e}")
 
-    print("--- 脚本执行完毕 ---")
+    print("--- script finished ---")
 
 if __name__ == '__main__':
     main()

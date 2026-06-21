@@ -1,4 +1,4 @@
-# 双线性插值(Bilinear Interpolation)超分辨率基线
+# Bilinear / bicubic interpolation super-resolution baseline.
 import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 os.environ['OMP_NUM_THREADS'] = '1'
@@ -19,12 +19,11 @@ import os.path
 from pyimzml.ImzMLParser import ImzMLParser
 from pyimzml.ImzMLWriter import ImzMLWriter
 
-# 尝试加载与原脚本共享的加载函数
 try:
     from data_utils.imzml_processing import load_imzml_to_cube
     from data_utils.dataset import load_r_processed_data
 except ImportError:
-    raise ImportError("缺少 data_utils.imzml_processing，请确保与原推理脚本相同的环境。")
+    raise ImportError("data_utils.imzml_processing not found; use the same environment as the inference script.")
 
 from config import (
     DOWNSAMPLE_FACTOR,
@@ -43,7 +42,7 @@ try:
 except Exception:
     ndimage = None
 
-# ================= LPIPS 懒加载单例 =================
+# ----- LPIPS lazy singleton -----
 _lpips_model = None
 _lpips_available = None
 _lpips_error_message = ""
@@ -53,17 +52,17 @@ _metric_warn_count = {"LPIPS": 0, "NIQE": 0}
 
 
 def _warn_metric_runtime(metric_name, message):
-    """打印有限次数的指标运行时警告，避免日志刷屏。"""
+    """Print a limited number of per-metric runtime warnings to avoid log spam."""
     current = _metric_warn_count.get(metric_name, 0)
     if current < _METRIC_WARN_MAX:
         print(f"[{metric_name}] {message}")
         if current == _METRIC_WARN_MAX - 1:
-            print(f"[{metric_name}] 后续同类警告将省略")
+            print(f"[{metric_name}] further warnings of this kind will be suppressed")
     _metric_warn_count[metric_name] = current + 1
 
 
 def _prepare_metric_tensor(img_01, min_size=32, to_minus_one_to_one=False):
-    """将 2D [0,1] 图像转为 (1,3,H,W)，必要时上采样到最小尺寸。"""
+    """Convert a 2D [0,1] image to (1,3,H,W), upsampling to min_size if needed."""
     arr = np.clip(np.asarray(img_01, dtype=np.float32), 0.0, 1.0)
     t = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0).float()
     h, w = int(t.shape[-2]), int(t.shape[-1])
@@ -76,8 +75,9 @@ def _prepare_metric_tensor(img_01, min_size=32, to_minus_one_to_one=False):
         t = t * 2.0 - 1.0
     return t
 
+
 def _get_lpips_model(device='cpu'):
-    """懒加载 LPIPS 模型（VGG），全局只加载一次。"""
+    """Lazily load the LPIPS (VGG) model once."""
     global _lpips_model, _lpips_available, _lpips_error_message
     if _lpips_available is not None:
         return _lpips_model, _lpips_available
@@ -91,20 +91,22 @@ def _get_lpips_model(device='cpu'):
         _lpips_model.eval()
         _lpips_available = True
         _lpips_error_message = ""
-        print("LPIPS (VGG) 模型加载成功")
+        print("LPIPS (VGG) model loaded")
     except Exception as e:
         _lpips_available = False
         _lpips_model = None
         _lpips_error_message = str(e)
-        print(f"LPIPS 不可用 (pip install lpips 可启用): {e}")
+        print(f"LPIPS unavailable (pip install lpips to enable): {e}")
     return _lpips_model, _lpips_available
 
-# ================= NIQE 懒加载单例 =================
+
+# ----- NIQE lazy singleton -----
 _niqe_model = None
 _niqe_available = None
 
+
 def _get_niqe_model(device='cpu'):
-    """懒加载 NIQE 无参考图像质量评估器（pyiqa），全局只加载一次。"""
+    """Lazily load the NIQE no-reference quality metric (pyiqa) once."""
     global _niqe_model, _niqe_available, _niqe_error_message
     if _niqe_available is not None:
         return _niqe_model, _niqe_available
@@ -113,25 +115,24 @@ def _get_niqe_model(device='cpu'):
         _niqe_model = pyiqa.create_metric('niqe', device=device)
         _niqe_available = True
         _niqe_error_message = ""
-        print("NIQE (pyiqa) 模型加载成功")
+        print("NIQE (pyiqa) model loaded")
     except Exception as e:
         _niqe_available = False
         _niqe_model = None
         _niqe_error_message = str(e)
-        print(f"NIQE 不可用 (pip install pyiqa 可启用): {e}")
+        print(f"NIQE unavailable (pip install pyiqa to enable): {e}")
     return _niqe_model, _niqe_available
 
-# ================= 基础工具函数 =================
+
 def bin_mzs(mz_array, bin_width=0.01):
     return np.round(mz_array / bin_width) * bin_width
 
+
 def save_evaluation_csv(channel_metrics, reference_mzs, output_path, suffix=None):
-    """
-    保存详细的通道评估指标到CSV文件，包含m/z值。
-    """
+    """Save detailed per-channel metrics (with m/z) to a CSV file."""
     suffix_tag = f"_{suffix}" if suffix else ""
     csv_path = output_path.replace('.imzML', f'_evaluation_details{suffix_tag}.csv')
-    print(f"正在保存详细评估结果到 CSV: {csv_path}")
+    print(f"saving detailed evaluation to CSV: {csv_path}")
 
     try:
         with open(csv_path, 'w', newline='') as csvfile:
@@ -157,13 +158,13 @@ def save_evaluation_csv(channel_metrics, reference_mzs, output_path, suffix=None
                     'MSE': f"{item['mse']:.6f}",
                     'Quality Score': f"{item.get('quality_score', 0):.4f}"
                 })
-        print("CSV 保存成功。")
+        print("CSV saved.")
     except Exception as e:
-        print(f"保存 CSV 失败: {e}")
+        print(f"failed to save CSV: {e}")
 
-# 新增：SSIM备用实现（与推理脚本一致）
+
 def _box_filter_numpy(img, k=11):
-    """用零填充做 k x k 的均值滤波。优先用 scipy，否则用 numpy 实现。"""
+    """k x k mean filter with zero padding (scipy if available, else numpy)."""
     try:
         from scipy.signal import convolve2d
         kernel = np.ones((k, k), dtype=np.float64) / (k * k)
@@ -192,23 +193,22 @@ def _box_filter_numpy(img, k=11):
             sum_win = S_get(i1, j1) - S_get(i0, j1) - S_get(i1, j0) + S_get(i0, j0)
             return sum_win / (k * k)
 
-# 评价指标实现：与 apply_superres_unet.py 的 calculate_metrics 完全一致
-# 支持 EVAL_PROTOCOL='mosr' 和 'legacy_masked' 两种口径，
-# MOSR 协议在 [0,255] 域计算 PSNR/SSIM/MAE/MSE，是与 SR 推理公平对比的唯一途径。
+
 def calculate_metrics(original, prediction, mask=None):
-    """
-    根据配置 EVAL_PROTOCOL 计算图像质量指标。
-    - 'mosr': MOSR/BasicSR 口径（全图 + p分位热点归一化 + 255域PSNR/SSIM/MAE/MSE）
-    - 其他(legacy_masked): 原强度域 + mask 过滤
-    本函数与 apply_superres_unet.py::calculate_metrics 完全对齐，
-    以保证 Baseline 和 SR 推理可以"苹果对苹果"对比。
+    """Compute image-quality metrics according to EVAL_PROTOCOL.
+
+    - 'mosr': MOSR/BasicSR protocol (whole image + p-percentile hotspot normalization
+      + PSNR/SSIM/MAE/MSE in the [0,255] domain).
+    - otherwise (legacy_masked): raw-intensity domain with a foreground mask.
+    This matches apply_superres_unet.calculate_metrics so the baseline and the SR
+    models can be compared apples-to-apples.
     """
     global _lpips_error_message, _niqe_error_message
     original = np.asarray(original, dtype=np.float64)
     prediction = np.asarray(prediction, dtype=np.float64)
 
     if original.shape != prediction.shape:
-        raise ValueError("original 和 prediction 的形状必须相同")
+        raise ValueError("original and prediction must have the same shape")
 
     protocol = str(EVAL_PROTOCOL).strip().lower()
     if protocol == 'mosr':
@@ -250,11 +250,11 @@ def calculate_metrics(original, prediction, mask=None):
             pcc_value = float(np.corrcoef(hr_flat, sr_flat)[0, 1])
         else:
             pcc_value = 0.0
-        # LPIPS/NIQE 用于后续分支共用 [0,1] 图像
+        # shared [0,1] images for the LPIPS/NIQE branches below
         orig_norm_01 = img_orig_255 / 255.0
         pred_norm_01 = img_pred_255 / 255.0
     else:
-        # ========== Legacy 口径（保留兼容）==========
+        # legacy protocol (kept for compatibility)
         orig_max = float(np.max(original)) if np.max(original) > 0 else 1.0
         prediction_clipped = np.maximum(prediction, 0.0)
 
@@ -303,12 +303,12 @@ def calculate_metrics(original, prediction, mask=None):
         except Exception:
             pcc_value = 0.0
 
-    # === LPIPS (Learned Perceptual Image Patch Similarity) ===
-    lpips_value = -1.0  # -1 表示未计算
+    # LPIPS (learned perceptual image patch similarity)
+    lpips_value = -1.0  # -1 means not computed
     try:
         lpips_net, lpips_ok = _get_lpips_model('cpu')
         if lpips_ok and lpips_net is not None:
-            # LPIPS 官方输入范围为 [-1, 1]，且小图会在深层下采样时报错。
+            # LPIPS expects [-1, 1]; tiny images break the deep downsampling
             a_lp = _prepare_metric_tensor(pred_norm_01, min_size=32, to_minus_one_to_one=True)
             b_lp = _prepare_metric_tensor(orig_norm_01, min_size=32, to_minus_one_to_one=True)
             with torch.no_grad():
@@ -316,27 +316,27 @@ def calculate_metrics(original, prediction, mask=None):
             if np.isfinite(lpips_raw) and lpips_raw >= 0:
                 lpips_value = lpips_raw
             else:
-                _warn_metric_runtime("LPIPS", f"计算结果无效: {lpips_raw}")
+                _warn_metric_runtime("LPIPS", f"invalid result: {lpips_raw}")
     except Exception as e:
-        _lpips_error_message = f"运行时错误: {e}"
+        _lpips_error_message = f"runtime error: {e}"
         _warn_metric_runtime("LPIPS", _lpips_error_message)
         lpips_value = -1.0
 
-    # === NIQE (Natural Image Quality Evaluator, 无参考指标，越低越好) ===
-    niqe_value = -1.0  # -1 表示未计算
+    # NIQE (no-reference; lower is better)
+    niqe_value = -1.0  # -1 means not computed
     try:
         niqe_net, niqe_ok = _get_niqe_model('cpu')
         if niqe_ok and niqe_net is not None:
-            # NIQE 对小图敏感，统一上采样到至少 96x96 保证可计算性。
+            # NIQE is sensitive to small images; upsample to at least 96x96
             pred_t = _prepare_metric_tensor(pred_norm_01, min_size=96, to_minus_one_to_one=False)
             with torch.no_grad():
                 niqe_raw = float(niqe_net(pred_t).item())
             if np.isfinite(niqe_raw):
                 niqe_value = niqe_raw
             else:
-                _warn_metric_runtime("NIQE", f"计算结果无效: {niqe_raw}")
+                _warn_metric_runtime("NIQE", f"invalid result: {niqe_raw}")
     except Exception as e:
-        _niqe_error_message = f"运行时错误: {e}"
+        _niqe_error_message = f"runtime error: {e}"
         _warn_metric_runtime("NIQE", _niqe_error_message)
         niqe_value = -1.0
 
@@ -349,6 +349,7 @@ def calculate_metrics(original, prediction, mask=None):
         'lpips': float(lpips_value),
         'niqe': float(niqe_value),
     }
+
 
 def calculate_image_quality_score(image, method='intensity'):
     if image is None:
@@ -382,7 +383,7 @@ def evaluate_hr_cube(hr_cube, original_hr_cube, use_top_k=None, top_k_num=None):
     h, w, c = hr_cube.shape
     oh, ow, oc = original_hr_cube.shape
     if (h, w, c) != (oh, ow, oc):
-        print(f"警告：HR维度({h}x{w}x{c})与原始HR维度({oh}x{ow}x{oc})不匹配，已裁剪对齐")
+        print(f"warning: HR dims ({h}x{w}x{c}) differ from original HR dims ({oh}x{ow}x{oc}); cropping to align")
         min_h, min_w, min_c = min(h, oh), min(w, ow), min(c, oc)
         hr_cube = hr_cube[:min_h, :min_w, :min_c]
         original_hr_cube = original_hr_cube[:min_h, :min_w, :min_c]
@@ -394,8 +395,8 @@ def evaluate_hr_cube(hr_cube, original_hr_cube, use_top_k=None, top_k_num=None):
         top_k_num = int(EVAL_TOP_K_NUM)
 
     detailed_results = []
-    print(f"开始评估 {c} 个通道 (筛选模式: {EVAL_SORT_METRIC if use_top_k else 'ALL'})...")
-    for i in tqdm(range(c), desc="评估通道"):
+    print(f"evaluating {c} channels (selection: {EVAL_SORT_METRIC if use_top_k else 'ALL'})...")
+    for i in tqdm(range(c), desc="evaluating channels"):
         pred = hr_cube[:, :, i]
         orig = original_hr_cube[:, :, i]
         ch_max = float(orig.max())
@@ -427,8 +428,8 @@ def evaluate_hr_cube(hr_cube, original_hr_cube, use_top_k=None, top_k_num=None):
         selection_tag = "All Valid"
 
     avg = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0, 'pcc': 0.0, 'lpips': 0.0, 'niqe': 0.0}
-    lpips_count = 0  # LPIPS 有效计数（-1 表示未计算，不参与平均）
-    niqe_count = 0   # NIQE 有效计数
+    lpips_count = 0  # valid LPIPS count (-1 means not computed, excluded from the mean)
+    niqe_count = 0   # valid NIQE count
     valid = 0
     channel_metrics = []
     for item in selected_results:
@@ -454,7 +455,7 @@ def evaluate_hr_cube(hr_cube, original_hr_cube, use_top_k=None, top_k_num=None):
         avg['lpips'] = avg['lpips'] / lpips_count if lpips_count > 0 else -1.0
         avg['niqe'] = avg['niqe'] / niqe_count if niqe_count > 0 else -1.0
 
-    print(f"评估完成。筛选范围: {selection_tag}, 实际计算通道数: {valid}")
+    print(f"evaluation done. selection: {selection_tag}, channels computed: {valid}")
     return {
         'average_metrics': avg,
         'channel_metrics': channel_metrics,
@@ -462,6 +463,7 @@ def evaluate_hr_cube(hr_cube, original_hr_cube, use_top_k=None, top_k_num=None):
         'total_channels': c,
         'selection_tag': selection_tag
     }
+
 
 def plot_channel_metrics(channel_metrics, output_path, method='bilinear'):
     psnr_all = [m['psnr'] for m in channel_metrics if m['psnr'] > 0]
@@ -474,7 +476,7 @@ def plot_channel_metrics(channel_metrics, output_path, method='bilinear'):
 
     n_plots = 5 + (1 if lpips_all else 0) + (1 if niqe_all else 0)
     fig, axes = plt.subplots(1, n_plots, figsize=(5 * n_plots, 6))
-    if n_plots == 1: axes = [axes]  # 防止单图时 axes 不是列表
+    if n_plots == 1: axes = [axes]  # keep axes iterable for a single plot
     fig.suptitle(f'{method.capitalize()} Baseline Channel Metrics', fontsize=16)
     def _v(ax, data, title, ylabel, fmt='.4f'):
         if not data:
@@ -497,11 +499,12 @@ def plot_channel_metrics(channel_metrics, output_path, method='bilinear'):
     out = output_path.replace('.imzML', f'_{method}_metrics.png')
     plt.savefig(out, dpi=300, bbox_inches='tight')
     plt.close()
-    print(f"指标分布图已保存: {out}")
+    print(f"metric distribution figure saved: {out}")
+
 
 def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path, method='bilinear'):
     h, w, c = hr_cube.shape
-    print(f"保存{method} SR结果: {h}x{w}, 通道={c}")
+    print(f"saving {method} SR result: {h}x{w}, channels={c}")
 
     min_x, min_y = 1, 1
     try:
@@ -511,15 +514,15 @@ def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path, method=
             coords = np.array(parser.coordinates)
             min_x = int(np.min(coords[:, 0]))
             min_y = int(np.min(coords[:, 1]))
-            print(f"✓ 成功沿用原始imzML坐标原点: ({min_x}, {min_y})")
+            print(f"reusing original imzML coordinate origin: ({min_x}, {min_y})")
         else:
-            print(f"⚠️ 坐标参考文件不是有效imzML，使用默认坐标原点: ({min_x}, {min_y})")
+            print(f"coordinate reference is not a valid imzML, using default origin: ({min_x}, {min_y})")
     except Exception as e:
-        print(f"⚠️ 解析原始imzML坐标失败，使用默认坐标原点: ({min_x}, {min_y})")
-        print(f"   失败原因: {e}")
+        print(f"failed to parse original imzML coordinates, using default origin: ({min_x}, {min_y})")
+        print(f"   reason: {e}")
 
     with ImzMLWriter(output_path, mz_dtype=np.float64, intensity_dtype=np.float32, mode="processed") as writer:
-        for y in tqdm(range(h), desc="写入行"):
+        for y in tqdm(range(h), desc="writing rows"):
             for x in range(w):
                 pixel = hr_cube[y, x, :]
                 nz = np.where(pixel > 1e-4)[0]
@@ -533,7 +536,7 @@ def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path, method=
                         np.array([1e-6], dtype=np.float32),
                         (min_x + x, min_y + y, 1)
                     )
-    print(f"坐标映射: (0,0)->({min_x},{min_y}) , ({w-1},{h-1})->({min_x+w-1},{min_y+h-1})")
+    print(f"coordinate mapping: (0,0)->({min_x},{min_y}) , ({w-1},{h-1})->({min_x+w-1},{min_y+h-1})")
 
 
 def _resolve_r_export_anchor(eval_ref_path):
@@ -553,23 +556,23 @@ def _resolve_r_export_anchor(eval_ref_path):
     return p
 
 
-def load_cube_from_source(source_path, reference_mzs, source_name="输入"):
+def load_cube_from_source(source_path, reference_mzs, source_name="input"):
     if not source_path:
         return None, None
 
     src = os.path.abspath(source_path)
     ext = os.path.splitext(src)[1].lower()
     if ext == '.imzml':
-        # === [修复] PSF/R 模式智能判断：与 apply_superres_unet.py 保持一致 ===
-        # 若 USE_R_PROCESSED_DATA=True 或 文件名包含 "psf"（PSF 降采样的 .imzML 常为空壳），
-        # 优先尝试加载配套的 .npy（load_r_processed_data 会自动寻找 _matrix.npy），
-        # 失败后再回退到普通 imzML 加载。
+        # PSF/R mode (matches apply_superres_unet.py): if USE_R_PROCESSED_DATA or the
+        # filename contains "psf" (PSF-downsampled .imzML are often empty shells),
+        # prefer the companion .npy (load_r_processed_data finds _matrix.npy), then
+        # fall back to plain imzML loading.
         if USE_R_PROCESSED_DATA or ("psf" in src.lower()):
-            print(f"🔵 [{source_name}] 检测到 PSF/R 模式，优先尝试加载配套 .npy 数据...")
+            print(f"[{source_name}] PSF/R mode detected, trying the companion .npy first...")
             cube, h, w = load_r_processed_data(src, target_mzs=reference_mzs, mz_tolerance=MZ_TOLERANCE)
             if cube is not None:
                 return cube, src
-            print(f"⚠️ [{source_name}] 未找到配套 .npy，回退到普通 imzML 加载...")
+            print(f"[{source_name}] companion .npy not found, falling back to plain imzML loading...")
 
         cube, h, w = load_imzml_to_cube(src, reference_mzs)
         if cube is not None:
@@ -581,13 +584,13 @@ def load_cube_from_source(source_path, reference_mzs, source_name="输入"):
     if cube is not None:
         return cube, anchor
 
-    print(f"{source_name}加载失败: {src}")
-    print("支持 .imzML，或 R 导出后的 .npy/.RData/_metadata.csv/_mz.txt 入口")
+    print(f"{source_name} load failed: {src}")
+    print("supported: .imzML, or R-exported .npy/.RData/_metadata.csv/_mz.txt entry")
     return None, src
 
-# ================= 双线性插值核心 =================
+
 def bilinear_upsample(lr_cube, scale_factor, device=None, channel_batch=8, method='bilinear'):
-    # 允许传入 str ('cpu'/'cuda') 或 torch.device；统一为 torch.device 使用
+    # accept a str ('cpu'/'cuda') or a torch.device; normalize to torch.device
     if isinstance(device, str):
         device = torch.device(device if (device == 'cuda' and torch.cuda.is_available()) else 'cpu')
     elif device is None:
@@ -596,17 +599,17 @@ def bilinear_upsample(lr_cube, scale_factor, device=None, channel_batch=8, metho
     H, W, C = lr_cube.shape
     outH, outW = H * scale_factor, W * scale_factor
     hr_cube = np.zeros((outH, outW, C), dtype=np.float32)
-    desc = f"上采样批次({method})"
+    desc = f"upsampling batches ({method})"
     for start in tqdm(range(0, C, channel_batch), desc=desc):
         end = min(start + channel_batch, C)
         batch = lr_cube[:, :, start:end]  # (H,W,B)
-        t = torch.from_numpy(batch.transpose(2,0,1)).unsqueeze(1).to(device)  # (B,1,H,W)
+        t = torch.from_numpy(batch.transpose(2, 0, 1)).unsqueeze(1).to(device)  # (B,1,H,W)
         with torch.no_grad():
             if method == 'bicubic':
                 up = F.interpolate(t, size=(outH, outW), mode='bicubic', align_corners=False)
             else:
                 up = F.interpolate(t, size=(outH, outW), mode='bilinear', align_corners=False)
-        up_np = up.squeeze(1).cpu().numpy().transpose(1,2,0)  # (outH,outW,B)
+        up_np = up.squeeze(1).cpu().numpy().transpose(1, 2, 0)  # (outH,outW,B)
         hr_cube[:, :, start:end] = up_np
         del t, up, up_np
         if torch.cuda.is_available():
@@ -614,110 +617,112 @@ def bilinear_upsample(lr_cube, scale_factor, device=None, channel_batch=8, metho
         gc.collect()
     return hr_cube
 
-# ================= 参数与流程 =================
+
 def parse_args():
-    p = argparse.ArgumentParser(description="双线性/Bicubic 插值 MSI 超分辨率基线评估")
-    p.add_argument('--input', type=str, help='输入LR路径（支持 .imzML/.npy/.RData/_metadata.csv/_mz.txt）')
-    p.add_argument('--original_hr', type=str, help='原始HR路径（支持 .imzML/.npy/.RData/_metadata.csv/_mz.txt）')
-    p.add_argument('--ref_mz', type=str, help='参考m/z数组npy文件(可选)')
-    p.add_argument('--output', type=str, help='输出双线性SR imzML路径')
-    p.add_argument('--scale_factor', type=int, default=DOWNSAMPLE_FACTOR, help='放大倍数(整数)')
-    p.add_argument('--bin_width', type=float, default=0.01, help='自动提取m/z时的bin宽度')
-    p.add_argument('--max_mzs', type=int, default=10000, help='最大m/z通道数限制')
-    p.add_argument('--device', type=str, default='cuda', choices=['cuda','cpu'], help='设备')
-    p.add_argument('--method', type=str, default='bilinear', choices=['bilinear','bicubic'], help='上采样方法(默认: bilinear)')
+    p = argparse.ArgumentParser(description="Bilinear/bicubic interpolation MSI super-resolution baseline")
+    p.add_argument('--input', type=str, help='LR input path (.imzML/.npy/.RData/_metadata.csv/_mz.txt)')
+    p.add_argument('--original_hr', type=str, help='original HR path (.imzML/.npy/.RData/_metadata.csv/_mz.txt)')
+    p.add_argument('--ref_mz', type=str, help='reference m/z array .npy file (optional)')
+    p.add_argument('--output', type=str, help='output SR imzML path')
+    p.add_argument('--scale_factor', type=int, default=DOWNSAMPLE_FACTOR, help='upscale factor (integer)')
+    p.add_argument('--bin_width', type=float, default=0.01, help='bin width for automatic m/z extraction')
+    p.add_argument('--max_mzs', type=int, default=10000, help='maximum number of m/z channels')
+    p.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'], help='device')
+    p.add_argument('--method', type=str, default='bilinear', choices=['bilinear', 'bicubic'], help='upsampling method (default: bilinear)')
     if len(sys.argv) > 1:
         args = p.parse_args()
-        required = ['input','original_hr','output','ref_mz']  # 加入 ref_mz
+        required = ['input', 'original_hr', 'output', 'ref_mz']
         miss = [r for r in required if getattr(args, r) is None]
         if miss:
-            p.error("缺少必要参数: " + ', '.join('--'+m for m in miss))
+            p.error("missing required arguments: " + ', '.join('--' + m for m in miss))
         return args
-    # GUI 模式
-    print("GUI模式: 逐步选择文件")
+    # GUI mode
+    print("GUI mode: select files step by step")
     args = p.parse_args([])
     root = Tk(); root.withdraw()
     support_types = [
-        ("支持的输入文件", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
-        ("imzML文件", "*.imzML"),
-        ("NumPy矩阵", "*.npy"),
-        ("RData文件", "*.RData"),
-        ("CSV元数据", "*_metadata.csv"),
-        ("MZ文本", "*_mz.txt"),
-        ("所有文件", "*.*")
+        ("supported input files", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
+        ("imzML files", "*.imzML"),
+        ("NumPy matrix", "*.npy"),
+        ("RData files", "*.RData"),
+        ("CSV metadata", "*_metadata.csv"),
+        ("m/z text", "*_mz.txt"),
+        ("all files", "*.*")
     ]
-    args.input = filedialog.askopenfilename(title="选择LR输入文件", filetypes=support_types)
+    args.input = filedialog.askopenfilename(title="select the LR input file", filetypes=support_types)
     if not args.input: sys.exit(0)
-    args.original_hr = filedialog.askopenfilename(title="选择原始HR文件(用于评估)", filetypes=support_types)
+    args.original_hr = filedialog.askopenfilename(title="select the original HR file (for evaluation)", filetypes=support_types)
     if not args.original_hr: sys.exit(0)
-    args.ref_mz = filedialog.askopenfilename(title="选择参考m/z数组文件(.npy)", filetypes=[("NumPy数组","*.npy")])
+    args.ref_mz = filedialog.askopenfilename(title="select the reference m/z array (.npy)", filetypes=[("NumPy array", "*.npy")])
     if not args.ref_mz:
-        print("未选择参考m/z数组文件，程序退出")
+        print("no reference m/z array selected, exiting")
         sys.exit(0)
-    args.output = filedialog.asksaveasfilename(title="保存SR结果imzML文件", defaultextension=".imzML", filetypes=[("imzML文件","*.imzML")])
+    args.output = filedialog.asksaveasfilename(title="save the SR imzML file", defaultextension=".imzML", filetypes=[("imzML files", "*.imzML")])
     if not args.output: sys.exit(0)
-    sf = simpledialog.askinteger("放大倍数", "请输入放大倍数(整数, >=2)", initialvalue=4, minvalue=2, maxvalue=16)
+    sf = simpledialog.askinteger("upscale factor", "enter the upscale factor (integer, >=2)", initialvalue=4, minvalue=2, maxvalue=16)
     if sf: args.scale_factor = sf
 
-    # 新增：GUI 交互选择上采样方法（为方便 VSCode 直接运行）
-    method_choice = simpledialog.askstring("上采样方法", "请选择上采样方法 (输入 bilinear 或 bicubic)", initialvalue='bilinear')
+    # GUI: choose the upsampling method (convenient when run directly from an IDE)
+    method_choice = simpledialog.askstring("upsampling method", "choose the upsampling method (bilinear or bicubic)", initialvalue='bilinear')
     if method_choice is None:
         method_choice = 'bilinear'
     method_choice = method_choice.strip().lower()
     if method_choice not in ['bilinear', 'bicubic']:
-        messagebox.showwarning("无效选择", "无效方法，已默认使用 bilinear")
+        messagebox.showwarning("invalid choice", "invalid method, defaulting to bilinear")
         method_choice = 'bilinear'
     args.method = method_choice
 
     root.destroy()
     args.device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"选择完成: LR={args.input}\nHR={args.original_hr}\nref_mz={args.ref_mz}\n输出={args.output}\nscale_factor={args.scale_factor}\n设备={args.device}\nmethod={args.method}")
+    print(f"selection done: LR={args.input}\nHR={args.original_hr}\nref_mz={args.ref_mz}\noutput={args.output}\nscale_factor={args.scale_factor}\ndevice={args.device}\nmethod={args.method}")
     return args
 
+
 def extract_reference_mzs(input_path, bin_width, max_mzs):
-    print("自动提取参考 m/z ...")
+    print("extracting reference m/z automatically ...")
     parser = ImzMLParser(input_path)
     coords = parser.coordinates
     total = len(coords)
     sample_n = min(total, 8000)
-    indices = np.linspace(0, total-1, sample_n, dtype=int)
+    indices = np.linspace(0, total - 1, sample_n, dtype=int)
     sample_set = set()
-    for i in tqdm(indices, desc="采样m/z"):
-        mzs,_ = parser.getspectrum(i)
+    for i in tqdm(indices, desc="sampling m/z"):
+        mzs, _ = parser.getspectrum(i)
         binned = bin_mzs(mzs, bin_width)
         sample_set.update(binned)
     sample_arr = np.array(sorted(sample_set))
     est_total = len(sample_arr) * (total / sample_n)
-    print(f"采样唯一m/z={len(sample_arr)}, 估计总唯一≈{int(est_total)}")
-    # 全量遍历
+    print(f"sampled unique m/z={len(sample_arr)}, estimated total unique~={int(est_total)}")
+    # full pass
     all_mzs = set()
-    for i in tqdm(range(total), desc="遍历全量m/z+binning"):
-        mzs,_ = parser.getspectrum(i)
+    for i in tqdm(range(total), desc="full m/z pass + binning"):
+        mzs, _ = parser.getspectrum(i)
         binned = bin_mzs(mzs, bin_width)
         all_mzs.update(binned)
-        if (i+1) % 2500 == 0:
+        if (i + 1) % 2500 == 0:
             gc.collect()
     all_arr = np.array(sorted(all_mzs))
     if len(all_arr) > max_mzs:
-        idx = np.linspace(0, len(all_arr)-1, max_mzs, dtype=int)
+        idx = np.linspace(0, len(all_arr) - 1, max_mzs, dtype=int)
         all_arr = all_arr[idx]
-        print(f"超过最大限制，降采样到 {len(all_arr)} 通道")
-    save_path = input_path.replace(".imzML","_bilinear_extracted_mzs.npy")
+        print(f"exceeded the maximum, downsampling to {len(all_arr)} channels")
+    save_path = input_path.replace(".imzML", "_bilinear_extracted_mzs.npy")
     np.save(save_path, all_arr)
-    print(f"参考m/z保存到: {save_path}")
+    print(f"reference m/z saved to: {save_path}")
     return all_arr
+
 
 def main():
     args = parse_args()
-    device = torch.device(args.device if (args.device=='cuda' and torch.cuda.is_available()) else 'cpu')
-    print(f"使用设备: {device}")
-    # 统一：必须从提供的 .npy 文件加载参考 m/z（不再自动提取）
+    device = torch.device(args.device if (args.device == 'cuda' and torch.cuda.is_available()) else 'cpu')
+    print(f"using device: {device}")
+    # always load the reference m/z from the provided .npy (no auto-extraction)
     reference_mzs = np.unique(np.load(args.ref_mz))
-    print(f"加载参考 m/z 数量: {len(reference_mzs)}")
+    print(f"loaded reference m/z count: {len(reference_mzs)}")
 
-    # 与主推理脚本保持一致：R/PSF 模式下跳过 DBSCAN，确保 ref_mz 完全同源。
+    # match the main inference script: in R/PSF mode skip DBSCAN so ref_mz stays identical
     if USE_R_PROCESSED_DATA:
-        print(f"🔵 [R/PSF模式] 跳过 DBSCAN 聚类以保留完整分辨率，保持 {len(reference_mzs)} 个 m/z")
+        print(f"[R/PSF mode] skipping DBSCAN clustering to keep all {len(reference_mzs)} m/z")
     else:
         try:
             from sklearn.cluster import DBSCAN
@@ -731,17 +736,17 @@ def main():
                     cluster_points = ref_mzs_sorted[clustering.labels_ == label]
                     clustered_ref_mzs.append(np.mean(cluster_points))
             reference_mzs = np.array(clustered_ref_mzs)
-            print(f"统一聚类后参考m/z数量: {len(reference_mzs)} (容差: {mz_tolerance})")
+            print(f"reference m/z after clustering: {len(reference_mzs)} (tolerance: {mz_tolerance})")
         except Exception as e:
-            print(f"m/z聚类归一失败，跳过（不影响运行）: {e}")
+            print(f"m/z clustering failed, skipping (does not affect the run): {e}")
 
-    print("加载LR数据立方体...")
-    lr_cube, lr_source = load_cube_from_source(args.input, reference_mzs, source_name="LR数据")
+    print("loading LR data cube...")
+    lr_cube, lr_source = load_cube_from_source(args.input, reference_mzs, source_name="LR data")
     if lr_cube is None:
-        print("LR数据加载失败"); return
+        print("LR data load failed"); return
     h, w, _ = lr_cube.shape
-    print(f"LR尺寸: {h}x{w} 通道={lr_cube.shape[2]}, 目标放大: x{args.scale_factor}")
-    print(f"执行上采样方法: {args.method}")
+    print(f"LR size: {h}x{w} channels={lr_cube.shape[2]}, target upscale: x{args.scale_factor}")
+    print(f"upsampling method: {args.method}")
     hr_cube = bilinear_upsample(
         lr_cube,
         args.scale_factor,
@@ -749,39 +754,39 @@ def main():
         channel_batch=INFERENCE_CHANNEL_BATCH_SIZE,
         method=args.method
     )
-    print("加载原始HR数据用于评估...")
-    orig_hr_cube, hr_source = load_cube_from_source(args.original_hr, reference_mzs, source_name="原始HR")
+    print("loading the original HR data for evaluation...")
+    orig_hr_cube, hr_source = load_cube_from_source(args.original_hr, reference_mzs, source_name="original HR")
     if orig_hr_cube is None:
-        print("原始HR加载失败"); return
-    print("评估指标计算（All + Top-K）...")
+        print("original HR load failed"); return
+    print("computing metrics (All + Top-K)...")
     eval_all = evaluate_hr_cube(hr_cube, orig_hr_cube, use_top_k=False)
     eval_top = evaluate_hr_cube(hr_cube, orig_hr_cube, use_top_k=bool(EVAL_USE_TOP_K), top_k_num=int(EVAL_TOP_K_NUM))
 
     def _print_eval_block(tag, ev):
         m = ev['average_metrics']
         print(f"[{tag}]")
-        print(f"平均PSNR: {m['psnr']:.2f} dB")
-        print(f"平均SSIM: {m['ssim']:.4f}")
-        print(f"平均PCC:  {m['pcc']:.4f}")
+        print(f"mean PSNR: {m['psnr']:.2f} dB")
+        print(f"mean SSIM: {m['ssim']:.4f}")
+        print(f"mean PCC:  {m['pcc']:.4f}")
         lpips_v = m.get('lpips', -1.0)
         if lpips_v >= 0:
-            print(f"平均LPIPS: {lpips_v:.4f}")
+            print(f"mean LPIPS: {lpips_v:.4f}")
         else:
-            print("平均LPIPS: N/A")
+            print("mean LPIPS: N/A")
             if _lpips_error_message:
-                print(f"  └─ LPIPS不可用原因: {_lpips_error_message}")
+                print(f"  └─ LPIPS unavailable: {_lpips_error_message}")
         niqe_v = m.get('niqe', -1.0)
         if niqe_v >= 0:
-            print(f"平均NIQE:  {niqe_v:.4f}")
+            print(f"mean NIQE:  {niqe_v:.4f}")
         else:
-            print("平均NIQE:  N/A")
+            print("mean NIQE:  N/A")
             if _niqe_error_message:
-                print(f"  └─ NIQE不可用原因: {_niqe_error_message}")
-        print(f"平均MAE: {m['mae']:.6f}")
-        print(f"平均MSE: {m['mse']:.6f}")
-        print(f"有效通道: {ev['valid_channels']}/{ev['total_channels']}")
+                print(f"  └─ NIQE unavailable: {_niqe_error_message}")
+        print(f"mean MAE: {m['mae']:.6f}")
+        print(f"mean MSE: {m['mse']:.6f}")
+        print(f"valid channels: {ev['valid_channels']}/{ev['total_channels']}")
 
-    print(f"\n===== {args.method.capitalize()} 插值评估结果 =====")
+    print(f"\n===== {args.method.capitalize()} interpolation evaluation =====")
     _print_eval_block("All Valid", eval_all)
     print()
     _print_eval_block(eval_top['selection_tag'], eval_top)
@@ -789,59 +794,60 @@ def main():
     save_evaluation_csv(eval_all['channel_metrics'], reference_mzs, args.output, suffix='all_valid')
     save_evaluation_csv(eval_top['channel_metrics'], reference_mzs, args.output, suffix='topk')
 
-    # 保存结果
+    # save results
     eval_path = args.output.replace('.imzML', f'_{args.method}_evaluation.txt')
     with open(eval_path, 'w') as f:
-        f.write(f"{args.method.capitalize()} 超分辨率基线评估结果\n")
+        f.write(f"{args.method.capitalize()} super-resolution baseline evaluation\n")
         f.write("============================\n")
-        f.write(f"LR文件: {args.input}\n")
-        f.write(f"LR解析源: {lr_source}\n")
-        f.write(f"原始HR文件: {args.original_hr}\n")
-        f.write(f"原始HR解析源: {hr_source}\n")
-        f.write(f"输出SR文件: {args.output}\n")
-        f.write(f"放大倍数: {args.scale_factor}\n\n")
+        f.write(f"LR file: {args.input}\n")
+        f.write(f"LR source: {lr_source}\n")
+        f.write(f"original HR file: {args.original_hr}\n")
+        f.write(f"original HR source: {hr_source}\n")
+        f.write(f"output SR file: {args.output}\n")
+        f.write(f"upscale factor: {args.scale_factor}\n\n")
 
         def _write_eval_block(fh, tag, ev):
             ma = ev['average_metrics']
             fh.write(f"[{tag}]\n")
-            fh.write(f"平均PSNR: {ma['psnr']:.4f} dB\n")
-            fh.write(f"平均SSIM: {ma['ssim']:.4f}\n")
-            fh.write(f"平均PCC:  {ma['pcc']:.4f}\n")
+            fh.write(f"mean PSNR: {ma['psnr']:.4f} dB\n")
+            fh.write(f"mean SSIM: {ma['ssim']:.4f}\n")
+            fh.write(f"mean PCC:  {ma['pcc']:.4f}\n")
             lpv = ma.get('lpips', -1.0)
             if lpv >= 0:
-                fh.write(f"平均LPIPS: {lpv:.4f}\n")
+                fh.write(f"mean LPIPS: {lpv:.4f}\n")
             else:
-                fh.write("平均LPIPS: N/A\n")
+                fh.write("mean LPIPS: N/A\n")
                 if _lpips_error_message:
-                    fh.write(f"LPIPS不可用原因: {_lpips_error_message}\n")
+                    fh.write(f"LPIPS unavailable: {_lpips_error_message}\n")
             nqv = ma.get('niqe', -1.0)
             if nqv >= 0:
-                fh.write(f"平均NIQE:  {nqv:.4f}\n")
+                fh.write(f"mean NIQE:  {nqv:.4f}\n")
             else:
-                fh.write("平均NIQE:  N/A\n")
+                fh.write("mean NIQE:  N/A\n")
                 if _niqe_error_message:
-                    fh.write(f"NIQE不可用原因: {_niqe_error_message}\n")
-            fh.write(f"平均MAE: {ma['mae']:.6f}\n")
-            fh.write(f"平均MSE: {ma['mse']:.6f}\n")
-            fh.write(f"有效通道: {ev['valid_channels']}/{ev['total_channels']}\n\n")
+                    fh.write(f"NIQE unavailable: {_niqe_error_message}\n")
+            fh.write(f"mean MAE: {ma['mae']:.6f}\n")
+            fh.write(f"mean MSE: {ma['mse']:.6f}\n")
+            fh.write(f"valid channels: {ev['valid_channels']}/{ev['total_channels']}\n\n")
 
         _write_eval_block(f, "All Valid", eval_all)
         _write_eval_block(f, eval_top['selection_tag'], eval_top)
-    print(f"评估结果已保存: {eval_path}")
-    # 是否绘图
+    print(f"evaluation saved: {eval_path}")
+    # optionally plot
     if len(sys.argv) == 1:
         root = Tk(); root.withdraw()
-        plot_opt = messagebox.askyesno("绘制指标分布", "是否生成各通道指标小提琴分布图？")
+        plot_opt = messagebox.askyesno("plot metric distribution", "generate per-channel metric violin plots?")
         root.destroy()
     else:
         plot_opt = True
     if plot_opt:
         plot_channel_metrics(eval_all['channel_metrics'], args.output, f"{args.method}_all")
         plot_channel_metrics(eval_top['channel_metrics'], args.output, f"{args.method}_topk")
-    # 保存插值生成的SR为imzML
-    print(f"保存{args.method} SR结果到imzML...")
+    # save the interpolated SR as imzML
+    print(f"saving {args.method} SR result to imzML...")
     save_imzml(hr_cube, reference_mzs, args.output, args.input, method=args.method)
-    print("完成。")
+    print("done.")
+
 
 if __name__ == "__main__":
     main()

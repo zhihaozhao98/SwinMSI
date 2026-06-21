@@ -8,7 +8,7 @@ import pickle
 from tqdm import tqdm
 import gc
 import difflib
-# 新增 pandas 用于读取 CSV 坐标
+# pandas for reading CSV coordinates
 import pandas as pd
 from .imzml_processing import load_imzml_to_cube, adjust_dimensions_for_superres, prepare_reference_mzs
 from config import (
@@ -28,17 +28,17 @@ from config import (
     PATCH_MIN_MAX_COMPONENT_RATIO,
     GLOBAL_LINEAR_HIGH_CLIP,
     GLOBAL_SCALE_FACTOR,
-    # === 新增：文件级自适应 global_scale ===
+    # file-level adaptive global_scale
     ENABLE_FILEWISE_GLOBAL_SCALE,
     FILEWISE_GLOBAL_SCALE_HIGH_CLIP,
     FILEWISE_GLOBAL_SCALE_MIN,
     FILEWISE_GLOBAL_SCALE_USE_SHARED_LR_HR,
-    NORM_HEADROOM_SCALE, # 新增导入
-    CHANNEL_SQRT_HIGH_CLIP,  # 新增：统一 channel_sqrt 的分位数口径
+    NORM_HEADROOM_SCALE,
+    CHANNEL_SQRT_HIGH_CLIP,  # unified percentile for channel_sqrt
     DATASET_NOISE_FLOOR,
     SANITIZE_NONFINITE_IN_DATASET,
-    USE_R_PROCESSED_DATA, # 新增导入
-    RESULTS_FOLDER,  # ✅ 新增: 用于 cleanup_memmap 安全判断
+    USE_R_PROCESSED_DATA,
+    RESULTS_FOLDER,  # used by the cleanup_memmap safety check
 )
 from .patch_operations import patch_has_sufficient_data
 import json
@@ -46,25 +46,25 @@ import shutil
 import tempfile
 import atexit
 
-# === 对齐参数（可调）===
+# alignment parameters (tunable)
 ALIGN_MZ_TOLERANCE = 0.1
 _ALIGN_LOGGED = False
 
 class LazyMemmapArray:
     """
-    一个 Windows 多进程安全的 np.memmap 包装器。
-    它只存储路径和元数据，不持有打开的文件句柄，因此可以安全地 Pickle 传给子进程。
-    只有在访问数据 (__getitem__) 时，才会打开文件。
+    A Windows multiprocessing-safe np.memmap wrapper.
+    It stores only the path and metadata, holding no open file handle, so it can be safely pickled to child processes.
+    The file is opened only when the data is accessed (__getitem__).
     """
     def __init__(self, filename, dtype, shape, mode='r'):
         self.filename = filename
         self.dtype = dtype
         self.shape = shape
         self.mode = mode
-        self.memmap_obj = None # 初始为空，甚至不打开
+        self.memmap_obj = None  # start empty, do not even open
 
     def _load(self):
-        # 如果尚未加载，则加载
+        # load if not loaded yet
         if self.memmap_obj is None:
             try:
                 self.memmap_obj = np.memmap(
@@ -74,12 +74,12 @@ class LazyMemmapArray:
                     shape=self.shape
                 )
             except Exception as e:
-                # 容错：如果读取失败，尝试重新打开
+                # fault tolerance: retry opening on read failure
                 print(f"LazyMemmap reload error: {e}, retrying...")
                 self.memmap_obj = np.memmap(
                     self.filename, 
                     dtype=self.dtype, 
-                    mode='r', # 强制只读重试
+                    mode='r',  # force read-only retry
                     shape=self.shape
                 )
         return self.memmap_obj
@@ -91,24 +91,24 @@ class LazyMemmapArray:
     def __len__(self):
         return self.shape[0]
         
-    # [关键] 告诉 pickle 只需要序列化路径和形状，不要序列化 memmap_obj (句柄)
+    # tell pickle to serialize only the path and shape, not memmap_obj (the handle)
     def __getstate__(self):
         return {
             'filename': self.filename,
             'dtype': self.dtype,
             'shape': self.shape,
             'mode': self.mode,
-            'memmap_obj': None # 传输时丢弃句柄
+            'memmap_obj': None  # drop the handle during transfer
         }
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self.memmap_obj = None # 接收后重置为未加载
+        self.memmap_obj = None  # reset to unloaded after receiving
 
-# === 新增函数：加载R导出数据 ===
+# load R-exported data
 def _pick_best_sidecar_file(base_dir, npy_path, candidates, preferred_suffix):
     """
-    在同目录候选 sidecar 文件中，按“与 npy 名称相似度”选择最优文件。
+    Pick the best sidecar file in the same directory by name similarity to the npy.
     """
     if not candidates:
         return None
@@ -116,7 +116,7 @@ def _pick_best_sidecar_file(base_dir, npy_path, candidates, preferred_suffix):
     npy_name = os.path.basename(npy_path)
     npy_stem = os.path.splitext(npy_name)[0].lower()
 
-    # 去掉常见后缀，提升匹配稳定性
+    # strip common suffixes to make matching more stable
     stem_core = npy_stem
     for tail in ["_matrix", "-matrix", ".matrix"]:
         if stem_core.endswith(tail):
@@ -128,10 +128,10 @@ def _pick_best_sidecar_file(base_dir, npy_path, candidates, preferred_suffix):
         cand_name = os.path.basename(cand)
         cand_lower = cand_name.lower()
         score = difflib.SequenceMatcher(None, stem_core, cand_lower).ratio()
-        # 如果包含核心名，给小幅加权
+        # small weight if it contains the core name
         if stem_core and stem_core in cand_lower:
             score += 0.15
-        # 优先匹配规范后缀
+        # prefer the canonical suffix
         if cand_lower.endswith(preferred_suffix.lower()):
             score += 0.05
         ranked.append((score, cand))
@@ -142,12 +142,12 @@ def _pick_best_sidecar_file(base_dir, npy_path, candidates, preferred_suffix):
 
 def _resolve_sidecar_files(npy_path):
     """
-    为给定 npy 解析配套 sidecar：metadata csv 与 mz txt。
-    优先精确同名，失败时在同目录按相似名自动搜索。
+    Resolve the sidecar files (metadata csv and mz txt) for a given npy.
+    Prefer an exact name match, else auto-search the same directory by similar name.
     """
     base_dir = os.path.dirname(npy_path)
 
-    # 1) 优先精确同名规则
+    # 1) prefer the exact-name rule
     if npy_path.endswith("_matrix.npy"):
         csv_path = npy_path.replace("_matrix.npy", "_metadata.csv")
         mz_txt_path = npy_path.replace("_matrix.npy", "_mz.txt")
@@ -155,7 +155,7 @@ def _resolve_sidecar_files(npy_path):
         csv_path = npy_path.replace(".npy", "_metadata.csv")
         mz_txt_path = npy_path.replace(".npy", "_mz.txt")
 
-    # 2) metadata 回退：同目录相似名检索
+    # 2) metadata fallback: similar-name search in the same directory
     if not os.path.exists(csv_path):
         csv_candidates = [
             os.path.join(base_dir, f)
@@ -169,10 +169,10 @@ def _resolve_sidecar_files(npy_path):
             preferred_suffix="_metadata.csv"
         )
         if best_csv is not None:
-            print(f"ℹ️ metadata 自动匹配: {os.path.basename(best_csv)}")
+            print(f"metadata auto-matched: {os.path.basename(best_csv)}")
             csv_path = best_csv
 
-    # 3) mz 回退：同目录相似名检索（可选）
+    # 3) mz fallback: similar-name search in the same directory (optional)
     if not os.path.exists(mz_txt_path):
         txt_candidates = [
             os.path.join(base_dir, f)
@@ -186,7 +186,7 @@ def _resolve_sidecar_files(npy_path):
             preferred_suffix="_mz.txt"
         )
         if best_txt is not None:
-            print(f"ℹ️ mz 自动匹配: {os.path.basename(best_txt)}")
+            print(f"mz auto-matched: {os.path.basename(best_txt)}")
             mz_txt_path = best_txt
 
     return csv_path, mz_txt_path
@@ -194,20 +194,20 @@ def _resolve_sidecar_files(npy_path):
 
 def load_r_processed_data(original_path, target_mzs=None, mz_tolerance=None):
     """
-    加载由 export_to_py.R 导出的 .npy 和 .csv 数据。
-    逻辑：根据原始 imzML 路径，推导 processed_results/data 下的对应文件。
-    如果提供了 target_mzs，则执行特征对齐。
+    Load the .npy and .csv data exported by export_to_py.R.
+    Logic: derive the corresponding files under processed_results/data from the original imzML path.
+    If target_mzs is provided, perform feature alignment.
     """
     npy_path = None
     csv_path = None
 
-    # 1. 路径解析逻辑
-    # 情况A: 直接传入了 .npy 文件
+    # 1. path resolution
+    # case A: a .npy file was passed directly
     if original_path.endswith('.npy') and os.path.exists(original_path):
         npy_path = original_path
         csv_path, mz_txt_path = _resolve_sidecar_files(npy_path)
     
-    # 情况B: 传入的是 .imzML 或其他，需要推导
+    # case B: an .imzML or other path was passed; derive it
     else:
         try:
             dir_name = os.path.dirname(original_path)
@@ -217,9 +217,9 @@ def load_r_processed_data(original_path, target_mzs=None, mz_tolerance=None):
             else:
                 name_no_ext = os.path.splitext(base_name)[0]
             
-            # 搜索可能的路径
+            # search candidate paths
             candidates = [
-                # 兼容 downsampling 脚本的输出目录结构
+                # support the downsampling script's output directory layout
                 os.path.join(dir_name, "processed_results", "data", f"{name_no_ext}_matrix.npy"),
                 os.path.join(dir_name, f"{name_no_ext}_matrix.npy")
             ]
@@ -236,20 +236,20 @@ def load_r_processed_data(original_path, target_mzs=None, mz_tolerance=None):
         except Exception:
             return None, 0, 0
 
-    # 2. 检查文件存在性
+    # 2. check that the files exist
     if not npy_path or not os.path.exists(npy_path):
         return None, 0, 0
     if not os.path.exists(csv_path):
-        print(f"⚠️  未找到配套元数据 csv: {csv_path}")
+        print(f"metadata csv not found: {csv_path}")
         return None, 0, 0
 
-    # 3. 加载与对齐逻辑
+    # 3. load and align
     try:
         spectra = np.load(npy_path)
         meta = pd.read_csv(csv_path)
         
         if len(meta) != spectra.shape[0]:
-            print(f"❌ 数据行数不匹配: .npy({spectra.shape[0]}) vs .csv({len(meta)})")
+            print(f"row count mismatch: .npy({spectra.shape[0]}) vs .csv({len(meta)})")
             return None, 0, 0
             
         xs = meta['x'].values
@@ -261,92 +261,92 @@ def load_r_processed_data(original_path, target_mzs=None, mz_tolerance=None):
         w = np.max(pixel_x) + 1
         c = spectra.shape[1]
         
-        # 重建原始 3D Cube (H, W, C)
-        # 注意：这里可能会占用较大内存，如果 C=35442
+        # rebuild the original 3D cube (H, W, C)
+        # note: this can use a lot of memory if C=35442
         cube = np.zeros((h, w, c), dtype=np.float32)
         cube[pixel_y, pixel_x, :] = spectra.astype(np.float32)
 
-        # 释放原始spectra内存
+        # free the original spectra memory
         del spectra, meta, xs, ys
-        # gc.collect() # 频繁GC影响性能，交给系统
+        # gc.collect()  # frequent GC hurts performance; leave it to the system
 
-        # === 关键新增：如果提供了全局参考Target，则进行对齐 ===
+        # if a global reference target is provided, align to it
         if target_mzs is not None:
-            # [新增] 打印一次对齐方法与参数
+            # print the alignment method and parameters once
             global _ALIGN_LOGGED
             if not _ALIGN_LOGGED:
                 tol = ALIGN_MZ_TOLERANCE if mz_tolerance is None else float(mz_tolerance)
-                print(f"[MZ Align] 方法: searchsorted最近邻, tolerance={tol}")
+                print(f"[MZ Align] method: searchsorted nearest-neighbor, tolerance={tol}")
                 _ALIGN_LOGGED = True
-            # 寻找该文件对应的 mz 列表
+            # find the mz list for this file
             if 'mz_txt_path' not in locals() or mz_txt_path is None:
                 _, mz_txt_path = _resolve_sidecar_files(npy_path)
             
             if os.path.exists(mz_txt_path):
                 try:
                     local_mzs = np.loadtxt(mz_txt_path)
-                    # 确保是数组
+                    # ensure it is an array
                     local_mzs = np.atleast_1d(local_mzs)
                     
                     if local_mzs.size != c:
-                        print(f"⚠️  {os.path.basename(npy_path)}: MZ列表数({local_mzs.size})!=数据列数({c})，跳过对齐")
-                        # [关键] 如果维度对不上，不要返回错误维度的cube，直接失败
+                        print(f"{os.path.basename(npy_path)}: mz count ({local_mzs.size}) != data columns ({c}), skipping alignment")
+                        # if dimensions mismatch, fail instead of returning a wrongly-shaped cube
                         return None, 0, 0
                     else:
-                        # --- 执行对齐 ---
+                        # --- perform alignment ---
                         new_c = len(target_mzs)
                         new_cube = np.zeros((h, w, new_c), dtype=np.float32)
                         
-                        # 查找最近邻
+                        # find nearest neighbors
                         idxs = np.searchsorted(target_mzs, local_mzs)
                         idxs = np.clip(idxs, 0, new_c - 1)
                         
-                        # 计算误差
+                        # compute the error
                         matched_targets = target_mzs[idxs]
                         diff = np.abs(matched_targets - local_mzs)
                         valid_mask = diff <= (ALIGN_MZ_TOLERANCE if mz_tolerance is None else mz_tolerance)
                         
-                        # 填充
+                        # fill
                         for i in range(len(local_mzs)):
                             if valid_mask[i]:
                                 target_idx = idxs[i]
                                 # Copy data
                                 new_cube[:, :, target_idx] = cube[:, :, i]
                         
-                        # [关键] 显式释放大cube内存，因为new_cube是深拷贝
-                        # 如果不做这一步，内存可能会瞬间翻倍导致崩溃
+                        # explicitly free the large cube (new_cube is a deep copy)
+                        # without this, memory could double instantly and crash
                         del cube 
                         
                         return new_cube, h, w
                 except Exception as e:
-                    print(f"⚠️  对齐计算出错: {e}")
+                    print(f"alignment error: {e}")
                     return None, 0, 0
             else:
-                # [关键修复] 如果missing mz list，必须返回None，否则返回huge cube导致OOM
-                print(f"⚠️  缺失MZ列表文件，无法对齐: {os.path.basename(mz_txt_path)}")
+                # if the mz list is missing, return None, otherwise a huge cube causes OOM
+                print(f"missing mz list file, cannot align: {os.path.basename(mz_txt_path)}")
                 return None, 0, 0
         
         return cube, h, w
 
     except Exception as e:
-        print(f"❌ 加载R数据失败 {npy_path}: {e}")
+        print(f"failed to load R data {npy_path}: {e}")
         return None, 0, 0
 
 def compute_global_log_range(cube, mask_thr=None, high_clip=99.5, expand_ratio=0.03, eps=1e-8):
     """
-    备选的 compute_global_log_range 实现（用于预计算 log 范围）。
-    参数:
-        cube: numpy array，形状 (H, W, C) 或 (H, W) 或 (H, W, channels)
-        mask_thr: 将低于该阈值视为背景/措码
-        high_clip: 计算上界时使用的百分位数（例如 99.5）
-        expand_ratio: 扩展范围的比例（例如 0.03 表示扩展3%）
-        eps: 对数稳定项
-    返回:
-        (min_log, max_log, eps) 三元组，均为 float
-    行为:
-        - 提取所有大于 mask_thr 的像素，做 log(1 + x + eps)，计算 min 和 high_clip 百分位作为范围。
-        - 应用 expand_ratio 扩展范围以避免边界裁剪。
-        - 如果没有有效像素，返回 (0.0, 1.0, eps) 的安全默认值。
+    Alternative compute_global_log_range implementation (precomputes the log range).
+    Args:
+        cube: numpy array of shape (H, W, C) or (H, W) or (H, W, channels)
+        mask_thr: values below this threshold are treated as background
+        high_clip: percentile used for the upper bound (e.g. 99.5)
+        expand_ratio: range expansion ratio (e.g. 0.03 expands by 3%)
+        eps: log stabilization term
+    Returns:
+        (min_log, max_log, eps) tuple, all floats
+    Behavior:
+        - take all pixels above mask_thr, apply log(1 + x + eps), use min and the high_clip percentile as the range.
+        - apply expand_ratio to widen the range and avoid boundary clipping.
+        - if there are no valid pixels, return the safe default (0.0, 1.0, eps).
     """
     try:
         if mask_thr is None:
@@ -355,17 +355,17 @@ def compute_global_log_range(cube, mask_thr=None, high_clip=99.5, expand_ratio=0
         if vals.size == 0:
             return 0.0, 1.0, eps
         
-        # 只保留大于阈值的值
+        # keep only values above the threshold
         vals = vals[vals > mask_thr]
         if vals.size == 0:
             return 0.0, 1.0, eps
         
-        # 计算对数值
+        # compute the log values
         logs = np.log(vals + 1.0 + eps)
         min_log = float(np.min(logs))
         max_log = float(np.percentile(logs, high_clip))
         
-        # === 新增：应用扩展比例 ===
+        # apply the expansion ratio
         if expand_ratio > 0:
             log_range = max_log - min_log
             expansion = log_range * expand_ratio
@@ -381,7 +381,7 @@ def compute_global_log_range(cube, mask_thr=None, high_clip=99.5, expand_ratio=0
         return 0.0, 1.0, float(eps)
 
 def _norm_path_key(p: str) -> str:
-    """把路径规范化为稳定 key，避免相对/绝对/分隔符差异导致 dict miss"""
+    """Normalize a path to a stable key, avoiding dict misses from relative/absolute/separator differences."""
     try:
         return os.path.normcase(os.path.abspath(os.path.normpath(p)))
     except Exception:
@@ -405,42 +405,41 @@ class MSIPatchDatasetOverlapping(Dataset):
         
         self.global_scale_factor = global_scale_factor
 
-        # ✅ 先保存方法名，再决定 reference 的预处理方式
-        self.downsample_method = downsample_method  # 存储下采样方法
-        print(f"使用下采样方法: {downsample_method}")
+        # save the method name first, then decide how to preprocess the reference
+        self.downsample_method = downsample_method  # store the downsampling method
+        print(f"using downsampling method: {downsample_method}")
 
         ref = np.asarray(reference_mzs, dtype=np.float32)
         ref = ref[np.isfinite(ref)]
         ref.sort()
 
-        # ✅ PSF/规则网格：不要 DBSCAN 合并（避免链式合并导致通道语义崩坏）
+        # PSF/regular grid: do not DBSCAN-merge (chain merging breaks channel semantics)
         if str(self.downsample_method).lower() == 'psf':
             self.global_reference_mzs = np.unique(ref)
         else:
             self.global_reference_mzs = prepare_reference_mzs(ref, mz_tolerance=0.05)
 
         self.file_pairs = file_pairs
-        # self.global_reference_mzs = reference_mzs  # 改为全局参考m/z
         self.patch_size_lr = patch_size_lr
         self.patch_size_hr = patch_size_hr
         self.step_lr = step_lr
         self.step_hr = step_hr
         self.downsample_factor = downsample_factor
-        self.downsample_method = downsample_method  # 存储下采样方法
+        self.downsample_method = downsample_method  # store the downsampling method
         self.data_format = data_format
-        print(f"数据格式: {data_format}")
+        print(f"data format: {data_format}")
 
         self.manual_filter = manual_filter
-        self.use_whole_image = use_whole_image  # 确保属性与参数一致
+        self.use_whole_image = use_whole_image  # keep the attribute consistent with the argument
         self.lr_memmap_meta = None
         self.hr_memmap_meta = None
         
-        # 新增：归一化策略
+        # normalization strategy
         self.norm_strategy = norm_strategy
-        print(f"使用归一化策略: {norm_strategy}")
+        print(f"normalization strategy: {norm_strategy}")
         if norm_strategy == 'absolute':
-            print(f"将保留绝对强度信息" + 
-                  (f", 全局缩放因子: {global_scale_factor}" if global_scale_factor else ""))
+            print(f"absolute intensity will be preserved" + 
+                  (f", global scale factor: {global_scale_factor}" if global_scale_factor else ""))
         
         # Store ratios
         if not (0 < train_ratio < 1 and 0 < val_ratio < 1 and (train_ratio + val_ratio) < 1):
@@ -454,41 +453,41 @@ class MSIPatchDatasetOverlapping(Dataset):
         self.original_shapes_hr = {} # key: hr_path, value: shape
         self.original_shapes_lr = {} # key: lr_path, value: shape
     
-        # 新增：存储不同级别的归一化参数
-        self.image_norm_params = {}  # 图像级归一化参数 {file_path: (min, max)}
-        self.channel_norm_params = {}  # 通道级归一化参数 {file_path: {channel_idx: (min, max)}}
-        self.patch_source_info = []  # 存储每个patch对应的源文件和m/z通道信息 [(hr_path, lr_path, channel_idx)]
-        # 兼容性字段：在 __init__ 中预先声明 patch_meta 以避免静态分析/访问时报错
+        # store normalization params at different levels
+        self.image_norm_params = {}  # image-level norm params {file_path: (min, max)}
+        self.channel_norm_params = {}  # channel-level norm params {file_path: {channel_idx: (min, max)}}
+        self.patch_source_info = []  # source file and m/z channel per patch [(hr_path, lr_path, channel_idx)]
+        # compatibility: declare patch_meta in __init__ to avoid static-analysis/access errors
         self.patch_meta = None
-        self.batch_norm_enabled = (norm_strategy == 'batch')  # 是否启用批次级归一化
+        self.batch_norm_enabled = (norm_strategy == 'batch')  # whether batch-level normalization is enabled
     
         # MODIFIED: Indices for train, validation, and test sets
         self.train_indices = []
         self.val_indices = []
         self.test_indices = []
-        self.train_indices_set = set() # 新增：用于快速查找训练样本
-        self.enable_augmentation = enable_augmentation # 新增
-        self.file_log_params = {}  # 存储每个文件的归一化参数 {file_path: (min, max)}
+        self.train_indices_set = set()  # for fast lookup of training samples
+        self.enable_augmentation = enable_augmentation
+        self.file_log_params = {}  # per-file norm params {file_path: (min, max)}
 
-        # ✅ 新增：让 channel_sqrt 的 sat_mean 低频打印真的能工作
+        # make the low-frequency sat_mean print for channel_sqrt actually work
         self._debug_sat_counter = 0
         
-        # === 新增：存储按文件过滤的参考m/z ===
+        # store per-file filtered reference m/z
         self.per_file_filtered_mzs = {}
-        # LR padding到16的倍数
+        # pad LR to a multiple of 16
         self.lr_pad_multiple = lr_pad_multiple
-        # HR padding到16*超分倍数的倍数
+        # pad HR to a multiple of 16 * the SR factor
         if hr_pad_multiple is None:
             from config import CURRENT_STAGE
-            self.hr_pad_multiple = lr_pad_multiple * CURRENT_STAGE  # 根据超分倍数自动计算
+            self.hr_pad_multiple = lr_pad_multiple * CURRENT_STAGE  # computed from the SR factor
         else:
             self.hr_pad_multiple = hr_pad_multiple
     
-        # 尝试加载预处理数据，如果失败则重新处理
+        # try to load preprocessed data, reprocess on failure
         if load_path and os.path.exists(load_path):
             load_success = self.load_processed_data(load_path)
             if not load_success:
-                print("加载预处理数据失败，将重新处理数据...")
+                print("failed to load preprocessed data; reprocessing...")
                 self._load_and_patch_data()
                 if auto_split:
                     self._split_data()
@@ -496,7 +495,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                 if save_path:
                     self.save_processed_data(save_path)
         else:
-            # 加载数据并划分训练/验证/测试集
+            # load the data and split into train/val/test
             self._load_and_patch_data()
             if auto_split:
                 self._split_data()
@@ -506,77 +505,77 @@ class MSIPatchDatasetOverlapping(Dataset):
     
 
     def save_processed_data(self, save_path):
-        """保存处理好的数据到磁盘"""
+        """Save the processed data to disk."""
         
-        # === 核心修复：持久化 Memmap 文件 ===
-        # 检查是否使用了 LazyMemmapArray (即 data stored in temp folder)
-        # 如果是，必须将它们移动到与 save_path 同级的持久化目录中
-        # 这样 pickle 指向的文件才不会在进程结束后被删除
+        # persist the memmap files
+        # check whether LazyMemmapArray is used (data stored in a temp folder)
+        # if so, move them to a persistent directory next to save_path
+        # so the files pickle points to are not deleted when the process ends
         import shutil
         
-        # 基于 save_path 创建一个专属的数据文件夹
-        # 例如: preprocessed.pkl -> preprocessed_data_bins/
+        # create a dedicated data folder based on save_path
+        # e.g. preprocessed.pkl -> preprocessed_data_bins/
         base_dir = os.path.dirname(save_path)
         base_name = os.path.splitext(os.path.basename(save_path))[0]
         persistent_dir = os.path.join(base_dir, f"{base_name}_bins")
         
         def persist_memmap(data_obj, name):
             if isinstance(data_obj, LazyMemmapArray):
-                # 原始临时文件路径
+                # original temp file path
                 src_path = data_obj.filename
                 
-                # 确保持久化目录存在
+                # ensure the persistent directory exists
                 if not os.path.exists(persistent_dir):
                     os.makedirs(persistent_dir, exist_ok=True)
                 
-                # 新的目标路径
+                # new destination path
                 dst_filename = f"{name}.dat"
                 dst_path = os.path.join(persistent_dir, dst_filename)
 
-                # 如果已经在持久化目录中，跳过
+                # skip if already in the persistent directory
                 if os.path.abspath(src_path) == os.path.abspath(dst_path):
                      return data_obj
                 
-                print(f"[Persist] 将临时 Memmap {name} 移动到持久化目录: {dst_path}")
+                print(f"[Persist] moving temp memmap {name} to the persistent directory: {dst_path}")
                 
-                # 复制文件
+                # copy the file
                 if os.path.exists(src_path):
                     shutil.copy2(src_path, dst_path)
-                    print(f"✓ 复制完成: {src_path} -> {dst_path}")
+                    print(f"copy done: {src_path} -> {dst_path}")
                 else:
-                    # 如果源文件不存在，检查目标文件是否已经存在 (可能是重入)
+                    # if the source is missing, check whether the destination already exists (possible re-entry)
                     if os.path.exists(dst_path):
-                        print(f"⚠️ [Persist] 源文件丢失但目标文件存在，直接使用目标文件: {dst_path}")
+                        print(f"[Persist] source missing but destination exists, using the destination: {dst_path}")
                     else:
-                        print(f"⚠️ [Persist] 源文件丢失且无法恢复: {src_path}")
-                        # 这种情况下无法挽救，只能让它崩或者是返回原对象听天由命
+                        print(f"[Persist] source missing and unrecoverable: {src_path}")
+                        # nothing can be done here; let it fail or return the original object
                         return data_obj
 
-                # 更新对象的 filename 指向新路径
-                # 我们创建一个新的 LazyMemmapArray 对象以避免修改原始对象导致副作用
+                # update the object's filename to the new path
+                # create a new LazyMemmapArray to avoid side effects from mutating the original
                 new_obj = LazyMemmapArray(dst_path, data_obj.dtype, data_obj.shape, data_obj.mode)
                 return new_obj
             return data_obj
 
-        # 持久化 LR 和 HR
-        # 注意：这里我们更新 self 属性，以便后续流程（如果有）也使用持久化文件
+        # persist LR and HR
+        # note: update the self attributes so later steps also use the persisted files
         self.lr_patches = persist_memmap(self.lr_patches, "lr_patches")
         self.hr_patches = persist_memmap(self.hr_patches, "hr_patches")
         # =================================
 
-        # === 新增：保存前验证参数 ===
-        print("\n=== 保存预处理数据 ===")
+        # validate the params before saving
+        print("\n=== saving preprocessed data ===")
         file_params = getattr(self, 'file_log_params', {})
-        print(f"file_log_params 数量: {len(file_params)}")
+        print(f"file_log_params count: {len(file_params)}")
         if file_params:
             sample_keys = list(file_params.keys())[:3]
-            print("示例键:")
+            print("example keys:")
             for key in sample_keys:
                 val = file_params[key]
                 print(f"  • {os.path.basename(key)}: {val}")
         # ===============================
         
-        # 创建要保存的数据字典
+        # build the dict to save
         data_to_save = {
             'lr_patches': self.lr_patches,
             'hr_patches': self.hr_patches,
@@ -591,10 +590,10 @@ class MSIPatchDatasetOverlapping(Dataset):
             'original_shapes_hr': self.original_shapes_hr,
             'original_shapes_lr': self.original_shapes_lr,
             'per_file_filtered_mzs': self.per_file_filtered_mzs,
-            'file_log_params': file_params,  # 使用验证后的参数
+            'file_log_params': file_params,  # use the validated params
             'config': {
-                'enable_augmentation': self.enable_augmentation, # 保存增强配置
-                'use_whole_image': self.use_whole_image, # 新增：保存整图模式状态
+                'enable_augmentation': self.enable_augmentation,  # save the augmentation config
+                'use_whole_image': self.use_whole_image,  # save the whole-image mode state
                 'norm_strategy': self.norm_strategy,
                 'patch_size_lr': self.patch_size_lr,
                 'patch_size_hr': self.patch_size_hr,
@@ -608,10 +607,10 @@ class MSIPatchDatasetOverlapping(Dataset):
                 'reference_mzs_hash': hash(tuple(sorted(self.global_reference_mzs))),
                 'ref_mz_count': len(self.global_reference_mzs),
                 'file_pairs_count': len(self.file_pairs),
-                'file_log_params': file_params  # config 中也保存
+                'file_log_params': file_params  # also saved in config
             }
         }
-        # 新增：同时保存数据集级全局归一化参数，避免下次加载重复计算
+        # also save dataset-level global norm params to avoid recomputing on next load
         if hasattr(self, 'global_min'):
             data_to_save['global_min'] = self.global_min
         if hasattr(self, 'global_max'):
@@ -619,14 +618,14 @@ class MSIPatchDatasetOverlapping(Dataset):
         if hasattr(self, 'global_log_params'):
             data_to_save['global_log_params'] = self.global_log_params
         
-        print(f"正在保存预处理数据到: {save_path}")
+        print(f"saving preprocessed data to: {save_path}")
         with open(save_path, 'wb') as f:
             pickle.dump(data_to_save, f, protocol=4)
         
-        print(f"✓ 数据保存成功! 文件大小: {os.path.getsize(save_path) / (1024*1024):.2f} MB")
+        print(f"data saved successfully! file size: {os.path.getsize(save_path) / (1024*1024):.2f} MB")
         
-        # === 新增：保存后立即验证 ===
-        print("\n=== 验证保存结果 ===")
+        # verify immediately after saving
+        print("\n=== verifying the saved result ===")
         with open(save_path, 'rb') as f:
             verify_data = pickle.load(f)
         
@@ -635,24 +634,24 @@ class MSIPatchDatasetOverlapping(Dataset):
         
         if saved_params:
             sample_key = list(saved_params.keys())[0]
-            print(f"示例: {os.path.basename(sample_key)} -> {saved_params[sample_key]}")
+            print(f"example: {os.path.basename(sample_key)} -> {saved_params[sample_key]}")
         print("=" * 50 + "\n")
         # ===============================
 
     def load_processed_data(self, load_path, validate_config=True):
-        """加载预处理好的数据"""
+        """Load the preprocessed data."""
 
-        print(f"正在加载预处理数据: {load_path}")
-        print("提示: 加载的是未归一化的原始patch数据")
+        print(f"loading preprocessed data: {load_path}")
+        print("note: loading raw, un-normalized patch data")
         try:
             with open(load_path, 'rb') as f:
                 loaded_data = pickle.load(f)
             
-            # 验证配置匹配
+            # verify the config matches
             if validate_config:
                 current_config = {
                     'norm_strategy': self.norm_strategy,
-                    'use_whole_image': self.use_whole_image, # 新增
+                    'use_whole_image': self.use_whole_image,
                     'patch_size_lr': self.patch_size_lr,
                     'patch_size_hr': self.patch_size_hr,
                     'step_lr': self.step_lr,
@@ -661,63 +660,63 @@ class MSIPatchDatasetOverlapping(Dataset):
                     'train_ratio': self.train_ratio,
                     'val_ratio': self.val_ratio,
                     'random_seed': self.random_seed,
-                    'reference_mzs_hash': hash(tuple(sorted(self.global_reference_mzs))),  # 改为全局参考m/z
+                    'reference_mzs_hash': hash(tuple(sorted(self.global_reference_mzs))),  # uses the global reference m/z
                     'ref_mz_count': len(self.global_reference_mzs),
                     'file_pairs_count': len(self.file_pairs)
                 }
                 
                 loaded_config = loaded_data['config']
                 
-                # 检查关键配置是否匹配
+                # check whether the key config matches
                 mismatch = []
-                # 定义需要检查的键
+                # keys to check
                 keys_to_check = ['downsample_factor', 'reference_mzs_hash']
                 
-                # 仅在非整图模式下检查 patch_size
-                # 如果当前是整图模式，patch_size 参数仅作为占位符，不影响数据结构，因此忽略差异
+                # only check patch_size when not in whole-image mode
+                # in whole-image mode patch_size is just a placeholder and does not affect the data structure, so ignore the difference
                 if not self.use_whole_image:
                     keys_to_check.extend(['patch_size_lr', 'patch_size_hr'])
                 else:
-                    # 如果是整图模式，检查加载的数据是否也是整图模式生成的
-                    # 注意：旧版数据可能没有 use_whole_image 键，默认为 False (或者根据 patch 数量/形状推断，这里简单处理)
+                    # in whole-image mode, check the loaded data was also generated in whole-image mode
+                    # note: old data may lack the use_whole_image key, defaulting to False
                     loaded_use_whole = loaded_config.get('use_whole_image', False)
                     if not loaded_use_whole:
-                         # 如果当前是整图模式，但加载的数据不是，这确实是个问题
-                         mismatch.append(f"模式不匹配: 当前=整图模式, 加载数据=Patch模式")
+                         # current is whole-image but loaded data is not: a real problem
+                         mismatch.append(f"mode mismatch: current=whole-image, loaded=patch")
 
                 for key in keys_to_check:
                     if key in loaded_config and loaded_config[key] != current_config[key]:
-                        mismatch.append(f"{key}: 当前={current_config[key]}, 文件中={loaded_config[key]}")
+                        mismatch.append(f"{key}: current={current_config[key]}, in file={loaded_config[key]}")
                 
                 if mismatch:
-                    print("警告: 加载的数据与当前配置不匹配:")
+                    print("warning: the loaded data does not match the current config:")
                     for msg in mismatch:
                         print(f"  - {msg}")
-                    user_input = input("是否继续使用加载的数据？[y/N]: ")
+                    user_input = input("continue using the loaded data? [y/N]: ")
                     if user_input.lower() != 'y':
                         return False
             
-            # 加载数据
+            # load the data
             self.lr_patches = loaded_data['lr_patches']
             self.hr_patches = loaded_data['hr_patches']
             
-            # === 修复：LazyMemmapArray 路径迁移鲁棒性 ===
-            # 如果加载的是 LazyMemmapArray，检查其路径是否存在
-            # 如果不存在，尝试在 pickle 文件同级目录下的 _bins 文件夹中查找
+            # robust LazyMemmapArray path migration
+            # if a LazyMemmapArray is loaded, check whether its path exists
+            # if not, look in the _bins folder next to the pickle file
             def fix_memmap_path(obj, pkl_path):
                 if isinstance(obj, LazyMemmapArray):
                     if not os.path.exists(obj.filename):
-                        # 尝试构建相对路径: pkl_dir/pkl_name_bins/filename_basename
+                        # build the relative path: pkl_dir/pkl_name_bins/filename_basename
                         pkl_dir = os.path.dirname(pkl_path)
                         pkl_name = os.path.splitext(os.path.basename(pkl_path))[0]
                         candidate_dir = os.path.join(pkl_dir, f"{pkl_name}_bins")
                         candidate_path = os.path.join(candidate_dir, os.path.basename(obj.filename))
                         
                         if os.path.exists(candidate_path):
-                            print(f"⚠️ [PathFix] 原始路径丢失 ({obj.filename})，已修正为: {candidate_path}")
+                            print(f"[PathFix] original path lost ({obj.filename}), fixed to: {candidate_path}")
                             obj.filename = candidate_path
                         else:
-                            print(f"❌ [PathFix] 无法定位 Memmap 文件: {candidate_path} (原始: {obj.filename})")
+                            print(f"[PathFix] cannot locate the memmap file: {candidate_path} (original: {obj.filename})")
                 return obj
 
             self.lr_patches = fix_memmap_path(self.lr_patches, load_path)
@@ -728,33 +727,33 @@ class MSIPatchDatasetOverlapping(Dataset):
             self.val_indices = loaded_data['val_indices']
             self.test_indices = loaded_data['test_indices']
             
-            # 新增：重建训练集索引集合，用于增强判断
+            # rebuild the training index set for augmentation checks
             self.train_indices_set = set(self.train_indices)
 
             self.image_norm_params = loaded_data['image_norm_params']
             self.channel_norm_params = loaded_data['channel_norm_params']
             self.patch_source_info = loaded_data['patch_source_info']
 
-            # === 新增：在加载后裁剪HR patches到下采样因子的倍数 ===
-            print("\n检查并裁剪HR patches到下采样因子的倍数...")
+            # after loading, crop HR patches to a multiple of the downsampling factor
+            print("\nchecking and cropping HR patches to a multiple of the downsampling factor...")
             cropped_count = 0
             try:
-                for i in tqdm(range(len(self.hr_patches)), desc="裁剪HR patches"):
+                for i in tqdm(range(len(self.hr_patches)), desc="cropping HR patches"):
                     hr_patch = self.hr_patches[i]
                     lr_patch = self.lr_patches[i]
                     
-                    # 获取HR尺寸
+                    # get the HR size
                     hr_h, hr_w = hr_patch.shape if isinstance(hr_patch, np.ndarray) else hr_patch.shape[-2:]
                     
-                    # 计算裁剪后的尺寸（向下取整到下采样因子的倍数）
+                    # compute the cropped size (floor to a multiple of the downsampling factor)
                     cropped_h = (hr_h // self.downsample_factor) * self.downsample_factor
                     cropped_w = (hr_w // self.downsample_factor) * self.downsample_factor
                     
-                    # 如果需要裁剪
+                    # if cropping is needed
                     if cropped_h != hr_h or cropped_w != hr_w:
-                        # [Fix] LazyMemmapArray 不支持原地修改
+                        # [Fix] LazyMemmapArray does not support in-place modification
                         if not isinstance(self.hr_patches, list) and not isinstance(self.hr_patches, np.ndarray):
-                            print("警告: 预加载数据为 LazyMemmapArray 且尺寸需调整(未对齐)，不支持原地修改。放弃加载，重新生成。")
+                            print("warning: preloaded data is a LazyMemmapArray needing resize (unaligned); in-place modification unsupported. Discarding and regenerating.")
                             return False
 
                         if isinstance(hr_patch, np.ndarray):
@@ -764,12 +763,12 @@ class MSIPatchDatasetOverlapping(Dataset):
                     
                         cropped_count += 1
                 
-                    # 同时检查LR是否需要调整
+                    # also check whether LR needs adjusting
                     lr_h, lr_w = lr_patch.shape if isinstance(lr_patch, np.ndarray) else lr_patch.shape[-2:]
                     expected_lr_h = cropped_h // self.downsample_factor
                     expected_lr_w = cropped_w // self.downsample_factor
                     
-                    # 如果LR尺寸不匹配，也进行裁剪
+                    # if the LR size mismatches, crop it too
                     if lr_h != expected_lr_h or lr_w != expected_lr_w:
                         if isinstance(lr_patch, np.ndarray):
                             self.lr_patches[i] = lr_patch[:expected_lr_h, :expected_lr_w]
@@ -777,72 +776,72 @@ class MSIPatchDatasetOverlapping(Dataset):
                             self.lr_patches[i] = lr_patch[:expected_lr_h, :expected_lr_w]
 
             except (FileNotFoundError, OSError) as e:
-                print(f"\n[!] 预加载数据引用的临时文件已丢失: {e}")
-                print("    这通常是因为之前的运行使用了临时存储，但文件已被系统清理。")
-                print("    正在切换为重新生成数据集...")
+                print(f"\n[!] temp file referenced by the preloaded data is missing: {e}")
+                print("    this usually means a previous run used temp storage that the system has since cleaned up.")
+                print("    switching to regenerating the dataset...")
                 return False
             
-            print(f"✓ 裁剪完成: {cropped_count}/{len(self.hr_patches)} 个patches被裁剪")
+            print(f"cropping done: {cropped_count}/{len(self.hr_patches)} patches cropped")
             
-            # 验证裁剪结果
+            # verify the cropping result
             if cropped_count > 0:
                 sample_idx = 0
                 hr_h, hr_w = self.hr_patches[sample_idx].shape if isinstance(self.hr_patches[sample_idx], np.ndarray) else self.hr_patches[sample_idx].shape[-2:]
                 lr_h, lr_w = self.lr_patches[sample_idx].shape if isinstance(self.lr_patches[sample_idx], np.ndarray) else self.lr_patches[sample_idx].shape[-2:]
-                print(f"验证裁剪结果（sample 0）:")
-                print(f"  HR尺寸: {hr_h}x{hr_w} (是{self.downsample_factor}的倍数: {hr_h % self.downsample_factor == 0 and hr_w % self.downsample_factor == 0})")
-                print(f"  LR尺寸: {lr_h}x{lr_w}")
-                print(f"  比例关系: HR={hr_h}x{hr_w}, LR×{self.downsample_factor}={lr_h*self.downsample_factor}x{lr_w*self.downsample_factor}")
+                print(f"verifying the cropping result (sample 0):")
+                print(f"  HR size: {hr_h}x{hr_w} (multiple of {self.downsample_factor}: {hr_h % self.downsample_factor == 0 and hr_w % self.downsample_factor == 0})")
+                print(f"  LR size: {lr_h}x{lr_w}")
+                print(f"  ratio: HR={hr_h}x{hr_w}, LR×{self.downsample_factor}={lr_h*self.downsample_factor}x{lr_w*self.downsample_factor}")
             # ================================================
             
-            # 新增：加载全局最小值和最大值
+            # load the global min and max
             if 'global_min' in loaded_data:
                 self.global_min = loaded_data['global_min']
-                # 新增映射
+                # add the mapping
                 self.global_min_intensity = self.global_min
             if 'global_max' in loaded_data:
                 self.global_max = loaded_data['global_max']
-                # 新增映射
+                # add the mapping
                 self.global_max_intensity = self.global_max
             if 'global_log_params' in loaded_data:
                 self.global_log_params = loaded_data['global_log_params']
                 try:
-                    print(f"已加载数据集级log范围: "
+                    print(f"loaded dataset-level log range: "
                           f"[{self.global_log_params['min_log']:.3f}, {self.global_log_params['max_log']:.3f}]")
                 except Exception:
                     pass
             
-            # [修改] 强制重新计算全局范围，确保代码中的统计逻辑变更（如 np.max）能立即生效
-            # 即使加载了旧的 pkl 文件，也会使用新的逻辑重新统计，保证日志准确
-            print("正在刷新数据集全局统计信息 (确保使用真实最大值)...")
-            # 清除旧属性以防万一，触发 _compute_dataset_global_ranges 的重算逻辑
+            # force recomputation of the global range so code changes (e.g. np.max) take effect immediately
+            # even when loading an old pkl, recompute with the new logic for accurate logs
+            print("refreshing the dataset global statistics (ensuring the true maximum)...")
+            # clear the old attributes to trigger recomputation in _compute_dataset_global_ranges
             if hasattr(self, 'global_max_intensity'): del self.global_max_intensity
             if hasattr(self, 'global_log_params'): del self.global_log_params
             
             self._compute_dataset_global_ranges()
             
             patch_count = len(self.lr_patches)
-            print(f"成功加载数据! 总共 {patch_count} 对patches（原始未归一化数据）")
-            print(f"当前归一化策略: {self.norm_strategy}")
+            print(f"data loaded successfully! {patch_count} patch pairs total (raw, un-normalized)")
+            print(f"current normalization strategy: {self.norm_strategy}")
             
-            # === [核心优化] 转换格式以加速多进程加载 ===
+            # convert the format to speed up multiprocess loading
             self._convert_to_numpy_if_possible()
             # ========================================
 
-            # [新增] 打印运行时 Patch 切分信息，回答用户疑虑
+            # print runtime patch-cropping info
             if self.use_whole_image:
-                print(f"⚠️  整图训练模式: 硬盘数据为整张/大块图像 (例如 58x46)")
-                print(f"    运行时切片 (Runtime Cropping): Enabled")
+                print(f"whole-image training mode: on-disk data is whole/large images (e.g. 58x46)")
+                print(f"    runtime cropping: enabled")
                 print(f"    LR Patch: {self.patch_size_lr}x{self.patch_size_lr} | HR Patch: {self.patch_size_hr}x{self.patch_size_hr}")
             else:
-                print(f"    Patch 模式: 数据已预先切分为小块")
+                print(f"    patch mode: data is pre-cropped into small patches")
 
-            print(f"训练集: {len(self.train_indices)} 样本, 验证集: {len(self.val_indices)} 样本, 测试集: {len(self.test_indices)} 样本")
+            print(f"train: {len(self.train_indices)} samples, val: {len(self.val_indices)} samples, test: {len(self.test_indices)} samples")
             
             return True
         
         except Exception as e:
-            print(f"加载数据时出错: {e}")
+            print(f"error loading the data: {e}")
             import traceback
             traceback.print_exc()
             return False    
@@ -850,25 +849,25 @@ class MSIPatchDatasetOverlapping(Dataset):
     # MODIFIED: Splits into train, validation, and test based on PATCHES (Random Shuffle) to ensure consistent distribution
     def _split_data(self):
         """
-        【修改】放弃按文件划分，改为全局 Patch 随机打散划分。
-        原因：解决 Train/Val/Test Loss 分布不一致问题，确保验证集能代表训练难度。
+        Switch from per-file splitting to a global random patch shuffle split.
+        Reason: fixes the train/val/test loss distribution mismatch so the val set reflects training difficulty.
         """
-        # 注意：如果已经转换为 numpy array，len() 依然有效
+        # note: len() still works if already converted to a numpy array
         if len(self.lr_patches) == 0:
             print("Warning: No patches loaded, cannot split data.")
             return
 
         num_patches = len(self.lr_patches)
-        print(f"\n=== 数据集划分 (全局 Patch 随机打散) ===")
-        print(f"总 Patch 数: {num_patches}")
-        print("注意：已禁用文件级互斥划分，以解决 Loss 分布不一致问题。")
+        print(f"\n=== dataset split (global random patch shuffle) ===")
+        print(f"total patches: {num_patches}")
+        print("note: per-file exclusive splitting is disabled to fix the loss distribution mismatch.")
 
-        # 生成所有索引并打乱
+        # generate all indices and shuffle
         indices = np.arange(num_patches)
         np.random.seed(self.random_seed)
         np.random.shuffle(indices)
 
-        # 计算划分点
+        # compute the split points
         train_end = int(num_patches * self.train_ratio)
         val_end = train_end + int(num_patches * self.val_ratio)
 
@@ -876,28 +875,28 @@ class MSIPatchDatasetOverlapping(Dataset):
         self.val_indices = indices[train_end:val_end].tolist()
         self.test_indices = indices[val_end:].tolist()
 
-        # 创建集合用于快速查找
+        # build sets for fast lookup
         self.train_indices_set = set(self.train_indices)
 
-        print(f"Patch 分配 -> 训练: {len(self.train_indices)}, 验证: {len(self.val_indices)}, 测试: {len(self.test_indices)}")
+        print(f"patch allocation -> train: {len(self.train_indices)}, val: {len(self.val_indices)}, test: {len(self.test_indices)}")
 
     def get_train_dataset(self):
-        """返回一个只包含训练数据的Dataset视图"""
+        """Return a dataset view containing only the training data."""
         return MSIPatchSubset(self, self.train_indices)
 
     # NEW: Getter for validation dataset
     def get_val_dataset(self):
-        """返回一个只包含验证数据的Dataset视图"""
+        """Return a dataset view containing only the validation data."""
         return MSIPatchSubset(self, self.val_indices)
 
     def get_test_dataset(self):
-        """返回一个只包含测试数据的Dataset视图"""
+        """Return a dataset view containing only the test data."""
         return MSIPatchSubset(self, self.test_indices)
 
     # MODIFIED: Adjusted print statements, added patch filtering logic
     def _load_and_patch_data(self):
-        """加载数据并提取patches（增加内存优化：流式写入）"""
-        # [Fix] 强制重置
+        """Load data and extract patches (memory-optimized streaming write)."""
+        # [Fix] force reset
         self.lr_patches = []
         self.hr_patches = []
         self.patch_source_info = []
@@ -907,28 +906,28 @@ class MSIPatchDatasetOverlapping(Dataset):
         skipped_hr = 0
         skipped_lr = 0
         
-        # [新增] 记录第一个加载文件的通道数，用于强制一致性
+        # record the channel count of the first loaded file to enforce consistency
         self._expected_channels = None
 
-        # 使用类实例变量
+        # use the instance variable
         LR_PAD_MULTIPLE = self.lr_pad_multiple
 
-        # === 修改：调用新的辅助函数来做预计算（如果需要） ===
+        # call the helper to precompute (if needed)
         if self.norm_strategy == 'log_unified_diffusion_norm':
             self._precompute_log_params()
         # ==================================
         
         if self.use_whole_image:
-            print(f"整图模式: LR padding到{LR_PAD_MULTIPLE}的倍数，HR自动调整为LR的{self.downsample_factor}倍")
+            print(f"whole-image mode: pad LR to a multiple of {LR_PAD_MULTIPLE}, HR auto-set to {self.downsample_factor}x LR")
         else:
-            print(f"滑动窗口模式: LR大小={self.patch_size_lr}, 步长={self.step_lr}, HR大小={self.patch_size_hr}, 步长={self.step_hr}")
-            print(f"Padding策略: LR padding到{LR_PAD_MULTIPLE}的倍数")
+            print(f"sliding-window mode: LR size={self.patch_size_lr}, stride={self.step_lr}, HR size={self.patch_size_hr}, stride={self.step_hr}")
+            print(f"padding: pad LR to a multiple of {LR_PAD_MULTIPLE}")
 
         if USE_R_PROCESSED_DATA:
-            print("🔵 模式启用: 使用 R/Cardinal 预处理的 .npy 数据代替原始 imzML 读取")
+            print("mode enabled: use R/Cardinal-preprocessed .npy data instead of reading raw imzML")
 
-        # === [内存优化] 准备流式写入 ===
-        # 仅在非整图模式下启用（因为整图模式数据量相对可控，且shape不规则难以统一Memmap）
+        # prepare streaming write (memory optimization)
+        # enabled only outside whole-image mode (whole-image data is manageable and irregular in shape)
         streaming_mode = not self.use_whole_image
         f_hr_bin = None
         f_lr_bin = None
@@ -941,14 +940,14 @@ class MSIPatchDatasetOverlapping(Dataset):
             hr_bin_path = os.path.join(temp_dir, "hr_patches.dat")
             lr_bin_path = os.path.join(temp_dir, "lr_patches.dat")
             
-            # 使用 'ab' 模式追加，但在循环开始前我们先清空（或者确保是新目录）
-            # 由于 temp_dir 带 pid 和 random_seed，基本是唯一的
+            # append with 'ab', but clear first before the loop (or ensure a fresh directory)
+            # temp_dir includes pid and random_seed, so it is essentially unique
             f_hr_bin = open(hr_bin_path, 'wb')
             f_lr_bin = open(lr_bin_path, 'wb')
-            print(f"🔥 [性能优化] 启用流式写入模式，Patches 将直接写入临时磁盘: {temp_dir}")
-            print("   这可能需要几分钟，但能彻底避免内存溢出。请耐心等待...")
+            print(f"[performance] streaming write enabled; patches go straight to temp disk: {temp_dir}")
+            print("   this may take a few minutes but avoids OOM entirely. Please wait...")
 
-            # === 注册清理 ===
+            # register cleanup
             def cleanup_stream_dir(dir_path):
                 if os.path.exists(dir_path):
                     try:
@@ -961,9 +960,9 @@ class MSIPatchDatasetOverlapping(Dataset):
 
         # [Fix] Loop restored to 8-space indentation
         for hr_path, lr_path in tqdm(self.file_pairs, desc="Loading Files"):
-            # === 修改：支持 R 数据加载 并传入全局参考M/Z ===
+            # support R-data loading and pass the global reference m/z
             if USE_R_PROCESSED_DATA:
-                # 传入 self.global_reference_mzs 以启用自动对齐
+                # pass self.global_reference_mzs to enable auto-alignment
                 hr_cube, hr_h, hr_w = load_r_processed_data(hr_path, target_mzs=self.global_reference_mzs, mz_tolerance=ALIGN_MZ_TOLERANCE)
                 lr_cube, lr_h, lr_w = load_r_processed_data(lr_path, target_mzs=self.global_reference_mzs, mz_tolerance=ALIGN_MZ_TOLERANCE)
             else:
@@ -976,35 +975,35 @@ class MSIPatchDatasetOverlapping(Dataset):
             if hr_cube is None or lr_cube is None:
                 continue
             
-            # === [重要修复] R 数据特征对齐检查 ===
-            # 现在经过 load_r_processed_data 的对齐，所有 Cube 的通道数应该都等于 len(global_reference_mzs)
-            # 这里的检查变成了一个双重确认
+            # R-data feature alignment check
+            # after load_r_processed_data alignment, every cube's channel count should equal len(global_reference_mzs)
+            # this check is a double-confirmation
             current_c = hr_cube.shape[2]
             if self._expected_channels is None:
                 self._expected_channels = current_c
-                print(f"🔒 锁定全数据集特征通道数: {self._expected_channels}")
+                print(f"locked the dataset feature channel count: {self._expected_channels}")
             elif current_c != self._expected_channels:
-                print(f"⚠️  通道数仍然不匹配! {os.path.basename(hr_path)}")
-                print(f"    预期: {self._expected_channels}, 实际: {current_c}")
-                print(f"    这通常意味着该文件的 _mz.txt 缺失或无法读取，导致无法对齐到全局参考。跳过。")
+                print(f"channel count still mismatched! {os.path.basename(hr_path)}")
+                print(f"    expected: {self._expected_channels}, actual: {current_c}")
+                print(f"    this usually means the file's _mz.txt is missing or unreadable, so it cannot align to the global reference. Skipping.")
                 continue
             # =============================================
             
-            # === 新增：数据清洗 ===
-            # 检测并裁剪异常值
-            # [Fix] 优化: 避免对巨大数组做全量 boolean mask 导致 OOM (Unable to allocate Memory)
-            # 原代码: hr_non_zero = hr_cube[hr_cube > 0] -> 产生数亿元素的 True/False 数组
+            # data cleaning
+            # detect and clip outliers
+            # [Fix] avoid a full boolean mask on a huge array (causes OOM)
+            # old code: hr_non_zero = hr_cube[hr_cube > 0] -> a boolean array of hundreds of millions of elements
             try:
-                # 阈值调低，更早触发采样保护
+                # lower the threshold to trigger the sampling guard earlier
                 if hr_cube.size > 2e7: 
-                    # 采样 20w 个点来估算分位数
+                    # sample 200k points to estimate the percentile
                     sample_size = 200000
                     
-                    # 使用 ravel() 获取视图而不是 flatten() 获取副本，节省内存
+                    # use ravel() (a view) instead of flatten() (a copy) to save memory
                     hr_view = hr_cube.ravel()
                     
                     if hr_view.size > sample_size:
-                        # [Fix] Windows下默认int为int32，当size > 21亿时会报错，必须强制指定 int64
+                        # [Fix] default int is int32 on Windows; force int64 when size > 2.1B
                         indices = np.random.randint(0, hr_view.size, sample_size, dtype=np.int64)
                         sampled = hr_view[indices]
                     else:
@@ -1013,24 +1012,24 @@ class MSIPatchDatasetOverlapping(Dataset):
                     valid_sampled = sampled[sampled > 0]
                     if valid_sampled.size > 0:
                          hr_99p = np.percentile(valid_sampled, 99.9)
-                         # 仅当检测到极端异常值(>1e6)时才执行修正
+                         # only correct when an extreme outlier (>1e6) is detected
                          if hr_99p > 1e6:
-                             # 原地修改，避免复制
+                             # in-place modification to avoid a copy
                              np.clip(hr_cube, 0, hr_99p, out=hr_cube)
                 else:
-                    # 原始逻辑，适用于小数据
+                    # original logic, for small data
                     hr_non_zero = hr_cube[hr_cube > 0]
                     if len(hr_non_zero) > 0:
                         hr_99p = np.percentile(hr_non_zero, 99.9)
                         if hr_99p > 1e6:
                             np.clip(hr_cube, 0, hr_99p, out=hr_cube)
                 
-                # LR 同理
+                # same for LR
                 if lr_cube.size > 2e7:
                     sample_size = 200000
                     lr_view = lr_cube.ravel()
                     if lr_view.size > sample_size:
-                        # [Fix] Windows下默认int为int32，当size > 21亿时会报错，必须强制指定 int64
+                        # [Fix] default int is int32 on Windows; force int64 when size > 2.1B
                         idx = np.random.randint(0, lr_view.size, sample_size, dtype=np.int64)
                         sam = lr_view[idx]
                     else:
@@ -1048,14 +1047,14 @@ class MSIPatchDatasetOverlapping(Dataset):
                             np.clip(lr_cube, 0, lr_99p, out=lr_cube)
 
             except MemoryError:
-                print(f"⚠️  内存不足，跳过文件 {os.path.basename(hr_path)} 的异常值检测")
+                print(f"out of memory; skipping outlier detection for {os.path.basename(hr_path)}")
                 gc.collect()
             except Exception as e:
-                print(f"⚠️  异常值检测出错: {e}")
+                print(f"outlier detection error: {e}")
             # =======================
 
-            # 计算图像级归一化参数（使用鲁棒百分位）
-            # 【修改】当 norm_strategy=global_scale 且启用 file-wise 时，用 FILEWISE_GLOBAL_SCALE_HIGH_CLIP 做文件max
+            # compute image-level norm params (robust percentile)
+            # when norm_strategy=global_scale with file-wise enabled, use FILEWISE_GLOBAL_SCALE_HIGH_CLIP for the per-file max
             clip_for_file_max = GLOBAL_LINEAR_HIGH_CLIP
             if self.norm_strategy == 'global_scale' and ENABLE_FILEWISE_GLOBAL_SCALE:
                 clip_for_file_max = float(FILEWISE_GLOBAL_SCALE_HIGH_CLIP)
@@ -1067,7 +1066,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                     hr_max = float(np.percentile(valid_hr, clip_for_file_max)) if valid_hr.size >= 50 else float(valid_hr.max())
                     if hr_max <= hr_min: hr_max = hr_min + 1.0
                     self.image_norm_params[hr_path] = (hr_min, hr_max)
-                    # 同时保存规范化 key，避免后续 __getitem__ 查不到
+                    # also store the normalized key so later __getitem__ can find it
                     self.image_norm_params[_norm_path_key(hr_path)] = (hr_min, hr_max)
                 else:
                     self.image_norm_params[hr_path] = (0.0, 1.0)
@@ -1085,54 +1084,54 @@ class MSIPatchDatasetOverlapping(Dataset):
                     self.image_norm_params[lr_path] = (0.0, 1.0)
                     self.image_norm_params[_norm_path_key(lr_path)] = (0.0, 1.0)
 
-            # 集成尺寸调整
+            # integrated size adjustment
             adjusted_lr_cube, adjusted_hr_cube, adjustment_info = adjust_dimensions_for_superres(
                 lr_cube, hr_cube, downsample_factor=self.downsample_factor, mode='pad'
             )
             if not adjustment_info.get("success", True):
-                print(f"尺寸调整失败: {adjustment_info.get('message', '')}，跳过该文件对")
+                print(f"size adjustment failed: {adjustment_info.get('message', '')}; skipping this file pair")
                 continue
             lr_cube = adjusted_lr_cube
             hr_cube = adjusted_hr_cube
 
-            # === 新增：根据筛选模式计算当前文件的阈值 ===
+            # compute this file's threshold based on the filtering mode
             if PATCH_FILTER_MODE == 'relative_image':
-                # 计算当前图像的全局最大值
+                # compute the global max of the current image
                 hr_max = np.max(hr_cube) if hr_cube.size > 0 else 1.0
                 lr_max = np.max(lr_cube) if lr_cube.size > 0 else 1.0
                 
-                # 计算相对阈值 (例如 0.01 * Max)
+                # compute the relative threshold (e.g. 0.01 * max)
                 curr_hr_min_thr = hr_max * PATCH_HR_MIN_INTENSITY_THRESHOLD
                 curr_lr_min_thr = lr_max * PATCH_LR_MIN_INTENSITY_THRESHOLD
                 
-                # 处理最大阈值 (通常为0表示不限制)
+                # handle the upper threshold (0 usually means no limit)
                 curr_hr_max_thr = hr_max * PATCH_HR_MAX_INTENSITY_THRESHOLD if PATCH_HR_MAX_INTENSITY_THRESHOLD > 0 else 0
                 curr_lr_max_thr = lr_max * PATCH_LR_MAX_INTENSITY_THRESHOLD if PATCH_LR_MAX_INTENSITY_THRESHOLD > 0 else 0
                 
-                print(f"  [筛选阈值] 模式: relative_image")
+                print(f"  [filter threshold] mode: relative_image")
                 print(f"    HR Max: {hr_max:.2e} -> Min Thr: {curr_hr_min_thr:.2e}")
                 print(f"    LR Max: {lr_max:.2e} -> Min Thr: {curr_lr_min_thr:.2e}")
             else:
-                # 绝对模式，直接使用配置值
+                # absolute mode: use the configured value directly
                 curr_hr_min_thr = PATCH_HR_MIN_INTENSITY_THRESHOLD
                 curr_lr_min_thr = PATCH_LR_MIN_INTENSITY_THRESHOLD
                 curr_hr_max_thr = PATCH_HR_MAX_INTENSITY_THRESHOLD
                 curr_lr_max_thr = PATCH_LR_MAX_INTENSITY_THRESHOLD
             # ==========================================
 
-            # 统计信息
+            # statistics
             file_valid_patches = 0
             file_skipped_hr = 0
             file_skipped_lr = 0
 
             if self.use_whole_image:
-                # ========== 整图模式 ==========
-                # 对每个m/z通道，将整个通道图像作为一个"patch"
+                # ========== whole-image mode ==========
+                # for each m/z channel, treat the whole channel image as one "patch"
                 for channel_idx in range(hr_cube.shape[2]):
                     lr_channel = lr_cube[:, :, channel_idx]
                     hr_channel = hr_cube[:, :, channel_idx]
                     
-                    # 筛选有效的通道（整个通道）
+                    # filter valid channels (the whole channel)
                     hr_valid = patch_has_sufficient_data(
                         hr_channel,
                         PATCH_HR_MIN_NONZERO_RATIO,
@@ -1159,45 +1158,44 @@ class MSIPatchDatasetOverlapping(Dataset):
                         file_skipped_lr += 1
                         continue
                     
-                    # === [新增] HR-LR 均值一致性检查 ===
+                    # HR-LR mean consistency check
                     if PATCH_MAX_MEAN_DIFF_RATIO is not None and PATCH_MAX_MEAN_DIFF_RATIO < 10.0:
-                        mean_lr = float(np.mean(lr_channel)) # 滑动窗口循环中是 lr_patch
-                        mean_hr = float(np.mean(hr_channel)) # 滑动窗口循环中是 hr_patch
+                        mean_lr = float(np.mean(lr_channel))  # lr_patch in the sliding-window loop
+                        mean_hr = float(np.mean(hr_channel))  # hr_patch in the sliding-window loop
                         
-                        # 避免分母为0
+                        # avoid a zero denominator
                         eps = 1e-9
                         
-                        # 核心修改：使用 max(mean_lr, mean_hr) 作为分母
-                        # 这样无论 HR 大 还是 LR 大，判定标准都是基于最强的那个信号，更公平
+                        # use max(mean_lr, mean_hr) as the denominator
+                        # so the criterion is based on the stronger signal regardless of which is larger, which is fairer
                         denom = max(mean_lr, mean_hr) + eps
                         
                         diff_ratio = abs(mean_hr - mean_lr) / denom
                         
                         if diff_ratio > PATCH_MAX_MEAN_DIFF_RATIO:
-                            # 视作被过滤掉
+                            # treat as filtered out
                             skipped_lr += 1
                             file_skipped_lr += 1
                             continue
                     # =================================
 
-                    # 将整个通道作为一个样本添加到数据集
+                    # add the whole channel as one sample to the dataset
                     self.hr_patches.append(hr_channel)
                     self.lr_patches.append(lr_channel)
-                    # 记录源信息（整图模式下坐标为(0,0)）
+                    # record source info (coordinates are (0,0) in whole-image mode)
                     self.patch_source_info.append((hr_path, lr_path, channel_idx, (0, 0), (0, 0)))
                     
                     total_patches_added += 1
                     file_valid_patches += 1
                 
-                # print(f"文件: {os.path.basename(hr_path)} / {os.path.basename(lr_path)} 提取有效通道数（整图模式）: {file_valid_patches} (跳过HR: {file_skipped_hr}, 跳过LR: {file_skipped_lr})")
             else:
-                # ========== 滑动窗口模式 ==========
+                # ========== sliding-window mode ==========
                 
-                # [新增] 自动Padding策略：解决小图小于PatchSize无法训练的问题
+                # auto-padding: handles images smaller than the patch size
                 pad_h_needed = max(0, self.patch_size_lr - lr_cube.shape[0])
                 pad_w_needed = max(0, self.patch_size_lr - lr_cube.shape[1])
                 
-                # [修改] 优化内存：不再对整个大 Cube (3D) 进行 Padding，改在循环内对单通道 (2D) 进行
+                # memory optimization: pad per single channel (2D) inside the loop instead of the whole 3D cube
                 needs_padding = (pad_h_needed > 0 or pad_w_needed > 0)
                 lr_pad_width = ((0, pad_h_needed), (0, pad_w_needed))
                 
@@ -1205,17 +1203,17 @@ class MSIPatchDatasetOverlapping(Dataset):
                     # mode='reflect' -> mode='constant', constant_values=0
                     pad_mode = 'constant'
                     
-                    # 仅计算参数，不立即执行大内存操作
+                    # only compute parameters, defer the large-memory operation
                     hr_pad_h = pad_h_needed * self.downsample_factor
                     hr_pad_w = pad_w_needed * self.downsample_factor
                     hr_pad_width = ((0, hr_pad_h), (0, hr_pad_w))
 
-                # 对每个m/z通道，使用滑动窗口提取patch
+                # for each m/z channel, extract patches with a sliding window
                 for channel_idx in range(hr_cube.shape[2]):
                     lr_channel = lr_cube[:, :, channel_idx]
                     hr_channel = hr_cube[:, :, channel_idx]
                     
-                    # [新增] 在这里逐通道 Padding，内存占用极低
+                    # pad per channel here, using very little memory
                     if needs_padding:
                         lr_channel = np.pad(lr_channel, lr_pad_width, mode=pad_mode, constant_values=0)
                         hr_channel = np.pad(hr_channel, hr_pad_width, mode=pad_mode, constant_values=0)
@@ -1223,25 +1221,25 @@ class MSIPatchDatasetOverlapping(Dataset):
                     lr_h, lr_w = lr_channel.shape
                     hr_h, hr_w = hr_channel.shape
                     
-                    # 使用滑动窗口提取小patch
+                    # extract small patches with a sliding window
                     for y in range(0, lr_h - self.patch_size_lr + 1, self.step_lr):
                         for x in range(0, lr_w - self.patch_size_lr + 1, self.step_lr):
-                            # 提取LR patch
+                            # extract the LR patch
                             lr_patch = lr_channel[y:y + self.patch_size_lr, x:x + self.patch_size_lr]
                             
-                            # 计算HR patch的对应位置
+                            # compute the corresponding HR patch position
                             hr_y = y * self.downsample_factor
                             hr_x = x * self.downsample_factor
                             hr_patch_size = self.patch_size_lr * self.downsample_factor
                             
-                            # 确保不超出HR图像边界
+                            # ensure it stays within the HR image bounds
                             if hr_y + hr_patch_size > hr_h or hr_x + hr_patch_size > hr_w:
                                 continue
                             
-                            # 提取HR patch
+                            # extract the HR patch
                             hr_patch = hr_channel[hr_y:hr_y + hr_patch_size, hr_x:hr_x + hr_patch_size]
                             
-                            # 筛选有效的patch对
+                            # filter valid patch pairs
                             hr_valid = patch_has_sufficient_data(
                                 hr_patch,
                                 PATCH_HR_MIN_NONZERO_RATIO,
@@ -1268,7 +1266,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                                 file_skipped_lr += 1
                                 continue
                             
-                            # === [新增] HR-LR 均值一致性检查 ===
+                            # HR-LR mean consistency check
                             if PATCH_MAX_MEAN_DIFF_RATIO is not None and PATCH_MAX_MEAN_DIFF_RATIO < 10.0:
                                 mean_lr = float(np.mean(lr_channel)) 
                                 mean_hr = float(np.mean(hr_channel))
@@ -1280,87 +1278,86 @@ class MSIPatchDatasetOverlapping(Dataset):
                                     continue
                             # =================================
                             
-                            # 添加有效patch对到数据集
+                            # add the valid patch pair to the dataset
                             if streaming_mode and f_hr_bin and f_lr_bin:
-                                # [流式写入]
+                                # [streaming write]
                                 f_hr_bin.write(hr_patch.astype(np.float32).tobytes())
                                 f_lr_bin.write(lr_patch.astype(np.float32).tobytes())
                             else:
-                                # [普通模式] - 整图
+                                # [normal mode] - whole image
                                 self.hr_patches.append(hr_patch)
                                 self.lr_patches.append(lr_patch)
 
-                            # 记录patch源信息（包含坐标信息）
+                            # record patch source info (including coordinates)
                             self.patch_source_info.append((hr_path, lr_path, channel_idx, (hr_y, hr_x), (y, x)))
                             
                             total_patches_added += 1
                             file_valid_patches += 1
                 
-                        # print(f"文件... (跳过HR: {file_skipped_hr}, 跳过LR: {file_skipped_lr})")
 
-        # === 循环结束后的处理 ===
+        # post-loop processing
         if streaming_mode and f_hr_bin and f_lr_bin:
             f_hr_bin.close()
             f_lr_bin.close()
             
             if total_patches_added > 0:
-                print(f"✅ [流式写入完成] 将二进制文件包装为 LazyMemmapArray (总数: {total_patches_added})")
+                print(f"[streaming write done] wrapping the binary files as LazyMemmapArray (total: {total_patches_added})")
                 
                 hr_shape = (total_patches_added, self.patch_size_hr, self.patch_size_hr)
                 lr_shape = (total_patches_added, self.patch_size_lr, self.patch_size_lr)
                 
-                # 包装
+                # wrap
                 self.hr_patches = LazyMemmapArray(hr_bin_path, np.float32, hr_shape)
                 self.lr_patches = LazyMemmapArray(lr_bin_path, np.float32, lr_shape)
                 
-                # [Fix] 禁用原本的 _convert_to_numpy_if_possible，因为已经处理完了
-                self.use_whole_image = True # 欺骗该函数直接返回 (HACK)
+                # [Fix] disable _convert_to_numpy_if_possible since processing is already done
+                self.use_whole_image = True  # trick that function into returning early (HACK)
             else:
                 self.hr_patches = []
                 self.lr_patches = []
         
-        # 恢复 use_whole_image 状态 (如果需要)
+        # restore the use_whole_image state (if needed)
         
         if streaming_mode and total_patches_added > 0:
-             # Hack: 防止 _convert_to_numpy_if_possible 再次执行
-             # 我们通过一个 flag 来控制
+             # Hack: prevent _convert_to_numpy_if_possible from running again
+             # controlled via a flag
              self._skip_convert = True
         else:
              self._skip_convert = False
 
         # (Except block removed)
 
-        mode_str = "通道图像" if self.use_whole_image else "patches"
-        print(f"总共加载了 {total_patches_added} 对 LR/HR {mode_str} 用于训练/验证/测试。")
+        mode_str = "channel images" if self.use_whole_image else "patches"
+        print(f"loaded {total_patches_added} LR/HR {mode_str} pairs for train/val/test.")
         
-        # === [核心优化] 转换格式以加速多进程加载 ===
+        # convert the format to speed up multiprocess loading
         if not getattr(self, '_skip_convert', False):
              self._convert_to_numpy_if_possible()
         # ========================================
 
-        # === 新增：详细解释样本数与Patch Size的关系，消除疑惑 ===
+        # explain the relationship between sample count and patch size
         if self.use_whole_image:
             print("-" * 60)
-            print(f"【解释】当前处于 '整图+随机切片' 模式 (USE_WHOLE_IMAGE_MODE=True)：")
-            print(f"  1. 数据集大小 ({total_patches_added}) = 有效的 m/z 通道图像总数。")
-            print(f"  2. Patch切分 ({self.patch_size_lr}x{self.patch_size_lr}) 发生在 训练运行时(Runtime) 的每一步。")
-            print(f"  3. 因此，改变 Patch Size 不会改变数据集显示的样本总数，但会改变每次喂给模型的视野大小。")
-            print(f"  4. 每一轮(Epoch)训练时，模型都会从这 {total_patches_added} 张图中随机切不同的位置，实现全图覆盖。")
+            print(f"[note] in 'whole-image + random crop' mode (USE_WHOLE_IMAGE_MODE=True):")
+            print(f"  1. dataset size ({total_patches_added}) = total number of valid m/z channel images.")
+            print(f"  2. patch cropping ({self.patch_size_lr}x{self.patch_size_lr}) happens at each training step (runtime).")
+            print(f"  3. so changing the patch size does not change the reported sample count, only the field of view fed to the model.")
+            print(f"  4. each epoch, the model crops different positions from these {total_patches_added} images, covering the whole image over time.")
             print("-" * 60)
         else:
-            print(f"【解释】当前处于 '滑动窗口' 模式：数据集已预先切分为固定小块。")
+            print(f"[note] in 'sliding-window' mode: the dataset is pre-cropped into fixed small patches.")
         # ========================================================
 
         if len(self.lr_patches) == 0:
-            raise ValueError(f"未能提取任何有效的 {mode_str}。请检查文件路径、格式、尺寸和过滤条件。")
-        # 在生成全部 patches 后统一计算全局范围（仅原始强度）
+            raise ValueError(f"no valid {mode_str} extracted. Check the file paths, format, sizes and filter conditions.")
+        # compute the global range after all patches are generated (raw intensity only)
         self._compute_dataset_global_ranges()
 
-        # 人工筛选逻辑保持不变
+        # manual filtering logic unchanged
         if self.manual_filter:
-            print("\n=== 开始人工筛选patch对 ===")
-            print(f"总共提取了 {len(self.lr_patches)} 对 LR/HR patches")
-            print("现在将逐对显示patch，请决定是否保留")
+            print("\n=== starting manual patch-pair filtering ===")
+            print(f"extracted {len(self.lr_patches)} LR/HR patch pairs in total")
+            print("showing patch pairs one by one; decide whether to keep each")
             filtered_lr_patches = []
             filtered_hr_patches = []
             filtered_patch_source_info = []
@@ -1369,22 +1366,22 @@ class MSIPatchDatasetOverlapping(Dataset):
                     filtered_lr_patches.append(self.lr_patches[idx])
                     filtered_hr_patches.append(self.hr_patches[idx])
                     filtered_patch_source_info.append(self.patch_source_info[idx])
-            print(f"人工筛选完成，保留 {len(filtered_lr_patches)} 对patch (舍弃 {len(self.lr_patches) - len(filtered_lr_patches)} 对)")
+            print(f"manual filtering done: kept {len(filtered_lr_patches)} patch pairs (discarded {len(self.lr_patches) - len(filtered_lr_patches)})")
             self.lr_patches = filtered_lr_patches
             self.hr_patches = filtered_hr_patches
             self.patch_source_info = filtered_patch_source_info
-        print(f"{'人工筛选后' if self.manual_filter else ''}最终可用{mode_str}数: {len(self.lr_patches)}")
+        print(f"{'after manual filtering ' if self.manual_filter else ''}final usable {mode_str}: {len(self.lr_patches)}")
 
     def _show_and_confirm_patch(self, idx):
-        """显示单个patch对并让用户决定是否保留"""
+        """Show a single patch pair and let the user decide whether to keep it."""
         import matplotlib.pyplot as plt
         from matplotlib.widgets import Button
 
-        # 1. 创建一个更合理尺寸的图形窗口
+        # 1. create a reasonably sized figure window
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 8))
         fig.suptitle(f"Patch Pair {idx+1}/{len(self.lr_patches)}", fontsize=16)
 
-        # 获取patch元数据
+        # get the patch metadata
         meta = self.patch_source_info[idx]
         hr_path = meta[0]
         lr_path = meta[1]
@@ -1392,15 +1389,15 @@ class MSIPatchDatasetOverlapping(Dataset):
         hr_file = os.path.basename(hr_path)
         lr_file = os.path.basename(lr_path)
 
-        # 获取patch数据
+        # get the patch data
         lr_patch = self.lr_patches[idx]
         hr_patch = self.hr_patches[idx]
 
-        # 计算强度范围（统一使用相同的颜色范围）
+        # compute the intensity range (use the same color range for both)
         min_intensity = min(np.min(lr_patch), np.min(hr_patch))
         max_intensity = max(np.max(lr_patch), np.max(hr_patch))
 
-        # 计算统计信息
+        # compute statistics
         lr_mean, lr_std = np.mean(lr_patch), np.std(lr_patch)
         hr_mean, hr_std = np.mean(hr_patch), np.std(hr_patch)
 
@@ -1419,23 +1416,23 @@ class MSIPatchDatasetOverlapping(Dataset):
         ax2.set_title(f"HR Patch\n{hr_file}\nmz={mz_val if mz_val is not None else 'NA'}\nmean={hr_mean:.2f}, std={hr_std:.2f}")
         ax2.set_xlabel(f"Channel: {channel_idx}")
 
-        # 2. 手动调整布局，为标题和按钮留出空间
-        # 参数：left, bottom, right, top, wspace, hspace
+        # 2. manually adjust the layout to leave room for the title and buttons
+        # params: left, bottom, right, top, wspace, hspace
         fig.subplots_adjust(left=0.05, right=0.9, bottom=0.2, top=0.85, wspace=0.3)
 
-        # 添加共享的颜色条到图的右侧
+        # add a shared colorbar on the right
         cax = fig.add_axes((0.92, 0.2, 0.02, 0.65)) # [left, bottom, width, height]
         fig.colorbar(im1, cax=cax)
 
-        # 3. 将按钮放置在图像下方的预留空间
+        # 3. place the buttons in the reserved space below the image
         ax_keep = fig.add_axes((0.3, 0.05, 0.15, 0.075))
         ax_discard = fig.add_axes((0.55, 0.05, 0.15, 0.075))
         
         btn_keep = Button(ax_keep, 'Keep')
         btn_discard = Button(ax_discard, 'Discard')
 
-        # 按钮回调函数
-        # 使用布尔默认值 False 作为可变容器的初始值，避免类型检查器把列表元素限定为 None
+        # button callbacks
+        # use False as the initial value of the mutable container to avoid the type checker narrowing list elements to None
         result = [False]
         def keep(event):
             result[0] = True
@@ -1457,7 +1454,7 @@ class MSIPatchDatasetOverlapping(Dataset):
         return len(self.lr_patches)
 
     def _pad_patch(self, patch, pad_multiple):
-        """将patch padding到pad_multiple的整数倍"""
+        """Pad a patch to an integer multiple of pad_multiple."""
         import torch
         import numpy as np
         h, w = patch.shape[-2:]
@@ -1467,81 +1464,81 @@ class MSIPatchDatasetOverlapping(Dataset):
             return patch
         pad = (0, pad_w, 0, pad_h)  # (left, right, top, bottom)
         if isinstance(patch, np.ndarray):
-            patch = torch.from_numpy(patch.astype(np.float32))  # 明确指定数据类型为float32
+            patch = torch.from_numpy(patch.astype(np.float32))  # explicitly cast to float32
         return torch.nn.functional.pad(patch, pad)
 
     def _convert_to_numpy_if_possible(self):
         """
-        性能优化：将 list/ndarray 转换为 LazyMemmapArray。
-        完全解决 Windows 下 num_workers > 0 导致的 Pickle/OOM 问题。
+        Performance optimization: convert list/ndarray to LazyMemmapArray.
+        Fully resolves the Pickle/OOM issue with num_workers > 0 on Windows.
         """
         if self.use_whole_image:
             return 
         
-        # 记录 PID
+        # record the PID
         self._memmap_creator_pid = os.getpid()
         self.memmap_dir = os.path.join(tempfile.gettempdir(), f"msi_memmap_{self.random_seed}_{self._memmap_creator_pid}")
         os.makedirs(self.memmap_dir, exist_ok=True)
 
-        # === 新增：注册程序退出时的自动清理函数 ===
+        # register an automatic cleanup function at program exit
         def cleanup_memmap_dir(dir_path):
-            # 添加保护逻辑：如果文件已经被持久化保存，则不应该被强制清理（甚至这个目录可能已经被持久化逻辑清空了）
-            # 我们通过检查 RESULTS_FOLDER 来做双重保险，但最核心的是，
-            # 一旦 dataset 被 save_processed_data 持久化，我们就应该解除这个清理钩子。
-            # 但 atexit 很难解除。
-            # 这里的策略是：只有当这些文件还在 temp 目录时才清理。
-            # 如果它们被 save_processed_data 移动走了，dir_path 可能已经空了或不存在了，shutil.rmtree 会处理。
+            # guard: do not force-clean files that have been persisted (the directory may already be emptied by the persist logic)
+            # we double-check via RESULTS_FOLDER, but most importantly,
+            # once the dataset is persisted by save_processed_data, this cleanup hook should be removed.
+            # but atexit hooks are hard to unregister.
+            # the strategy: only clean files that are still in the temp directory.
+            # if save_processed_data moved them away, dir_path may be empty or gone, and shutil.rmtree handles that.
             
-            # 【核心修改】只清理依然在 Temp 路径下的文件
-            # 这样避免误删（虽然 save_processed_data 是 copy 不是 move，所以源文件被删也没事）
+            # only clean files still under the temp path
+            # avoids accidental deletion (save_processed_data copies, not moves, so deleting the source is fine)
             if os.path.exists(dir_path):
                 try:
-                    # 稍微等待一下确保句柄释放
+                    # wait briefly to ensure handles are released
                     import time
                     time.sleep(0.5) 
-                    # 再次确认这是临时目录，防止误删用户数据
+                    # re-confirm this is a temp directory to avoid deleting user data
                     if tempfile.gettempdir() in os.path.abspath(dir_path):
                         shutil.rmtree(dir_path, ignore_errors=True)
-                        print(f"✓ [Cleanup] 已清理临时 Memmap 目录: {dir_path}")
+                        print(f"[Cleanup] cleaned the temp memmap directory: {dir_path}")
                 except Exception as e:
-                    print(f"⚠️ [Cleanup] 清理临时目录失败 (可能文件仍被占用): {e}")
+                    print(f"[Cleanup] failed to clean the temp directory (files may still be in use): {e}")
 
-        # 注册清理函数，确保脚本结束(无论正常还是报错)都执行
+        # register the cleanup function so it runs when the script ends (normally or on error)
         atexit.register(cleanup_memmap_dir, self.memmap_dir)
         # ========================================
 
         def create_lazy_memmap(data_obj, name):
-            # 处理空数据
+            # handle empty data
             if hasattr(data_obj, '__len__') and len(data_obj) == 0:
                 return data_obj, None
 
-            # 情况1：已经是目标对象 (LazyMemmapArray)，直接提取元数据返回
+            # case 1: already the target object (LazyMemmapArray); extract metadata and return
             if isinstance(data_obj, LazyMemmapArray):
                  meta = (data_obj.filename, data_obj.dtype, data_obj.shape)
                  return data_obj, meta
 
-            # 情况2：已经是 np.memmap (打开的文件句柄)，包装为 Lazy 对象以便 Pickle
+            # case 2: already an np.memmap (open handle); wrap as a Lazy object for pickling
             if isinstance(data_obj, np.memmap):
                 if data_obj.mode == 'w+': data_obj.flush()
                 filename = data_obj.filename
                 dtype = data_obj.dtype
                 shape = data_obj.shape
-                # 包装
+                # wrap
                 lazy_obj = LazyMemmapArray(filename, dtype, shape, mode='r')
                 meta = (filename, dtype, shape)
                 return lazy_obj, meta
 
-            # 情况3：需要转换的普通数据 (List 或 普通 ndarray)
-            # 核心修复：增加对 np.ndarray 的支持
+            # case 3: plain data needing conversion (list or regular ndarray)
+            # add support for np.ndarray
             is_valid_type = isinstance(data_obj, list) or (isinstance(data_obj, np.ndarray) and not isinstance(data_obj, np.memmap))
             
             if not is_valid_type:
-                # 其他乱七八糟的类型，不做处理
+                # leave other miscellaneous types untouched
                 return data_obj, None
 
-            # 开始转换
+            # start converting
             try:
-                # 获取属性
+                # get attributes
                 if isinstance(data_obj, list):
                     first_elem = data_obj[0]
                     total_len = len(data_obj)
@@ -1559,17 +1556,17 @@ class MSIPatchDatasetOverlapping(Dataset):
                 target_shape = (total_len,) + first_elem.shape
                 filename = os.path.join(self.memmap_dir, f"{name}.dat")
                 
-                print(f"[Memmap] 正在将 {name} ({total_len} 样本) 写入临时文件: {filename} ...")
+                print(f"[Memmap] writing {name} ({total_len} samples) to a temp file: {filename} ...")
 
-                # 创建 memmap
+                # create the memmap
                 mm_write = np.memmap(filename, dtype=target_dtype, mode='w+', shape=target_shape)
                 
-                # 写入数据
+                # write the data
                 if isinstance(data_obj, np.ndarray):
-                    # 如果已经是 ndarray，直接赋值最快
+                    # if already an ndarray, direct assignment is fastest
                     mm_write[:] = data_obj.astype(target_dtype)
                 else:
-                    # 如果是 List，分批写入以省内存
+                    # if it is a list, write in batches to save memory
                     batch_size = 10000 
                     for i in range(0, total_len, batch_size):
                         end = min(i + batch_size, total_len)
@@ -1579,61 +1576,61 @@ class MSIPatchDatasetOverlapping(Dataset):
                         mm_write[i:end] = np.array(batch, dtype=target_dtype)
                 
                 mm_write.flush()
-                # 显式删除引用以关闭文件句柄，避免 [Errno 22]
+                # explicitly drop references to close handles and avoid [Errno 22]
                 del mm_write
                 
-                print(f"[Memmap] {name} 写入完成。")
+                print(f"[Memmap] {name} write complete.")
                 lazy = LazyMemmapArray(filename, target_dtype, target_shape, mode='r')
                 meta = (filename, target_dtype, target_shape)
                 return lazy, meta
                 
             except Exception as e:
-                print(f"⚠️ 无法创建内存映射 {name}: {e}。回退到原始数据。")
+                print(f"could not create the memmap {name}: {e}. Falling back to raw data.")
                 import traceback
                 traceback.print_exc()
                 return data_obj, None
 
         try:
-            # 转换 LR
+            # convert LR
             self.lr_patches, self.lr_memmap_meta = create_lazy_memmap(self.lr_patches, "lr_patches")
             
-            # 转换 HR
+            # convert HR
             self.hr_patches, self.hr_memmap_meta = create_lazy_memmap(self.hr_patches, "hr_patches")
                 
-            print(f"✓ 已启用 Lazy Memmap 模式，数据已就绪。")
+            print(f"Lazy Memmap mode enabled; data is ready.")
             if self.lr_memmap_meta:
-                print(f"  LR memmap 路径: {self.lr_memmap_meta[0]}")
+                print(f"  LR memmap path: {self.lr_memmap_meta[0]}")
 
         except Exception as e:
             msg = str(e)
-            print(f"⚠️ [性能优化] 转换失败: {msg}")
+            print(f"[performance] conversion failed: {msg}")
 
-    # 新增析构函数以清理临时文件 (可选，但在 Jupyter 或长时间运行中很有用)
+    # destructor to clean temp files (optional, useful in Jupyter or long runs)
     def __del__(self):
         pass
 
     def _compute_dataset_global_ranges(self):
-        """从已加载的原始未归一化 patches 计算数据集级线性与 log 范围，并写入 JSON"""
-        # 修改早退条件：仅当已经有 global_max_intensity 和 global_log_params 时跳过
+        """Compute dataset-level linear and log ranges from the loaded raw patches and write a JSON."""
+        # early-exit only when both global_max_intensity and global_log_params already exist
         if hasattr(self, 'global_max_intensity') and hasattr(self, 'global_log_params'):
             return
             
-        print("正在计算数据集全局统计信息...")
+        print("computing dataset global statistics...")
         
         eps = 1e-8
         thr = MSI_ZERO_MASK_THRESHOLD
         
-        # === [核心优化] 采样统计，避免 OOM ===
-        # 没有必要用 60万个 patch (30GB+) 来算 percentile，采样 2万个足以拟合分布
+        # sampled statistics to avoid OOM
+        # no need to use 600k patches (30GB+) for the percentile; 20k samples fit the distribution well
         total_patches = len(self.lr_patches)
         SAMPLE_MAX = 20000 
         
         if total_patches > SAMPLE_MAX:
-            print(f"  [Stats] 数据集过大 ({total_patches})，随机采样 {SAMPLE_MAX} 个样本用于快速统计...")
+            print(f"  [Stats] dataset too large ({total_patches}); randomly sampling {SAMPLE_MAX} for quick statistics...")
             rng = np.random.RandomState(self.random_seed)
             indices = rng.choice(total_patches, SAMPLE_MAX, replace=False)
             
-            # 辅助函数：支持 list 或 numpy 的索引
+            # helper: index either a list or a numpy array
             def get_subset(data, idxs):
                 if isinstance(data, np.ndarray):
                     return data[idxs]
@@ -1649,11 +1646,11 @@ class MSIPatchDatasetOverlapping(Dataset):
         lr_vals = []
         hr_vals = []
         
-        # 收集像素 (进一步优化：如果 Patch 很大，内部也做降采样)
+        # collect pixels (further optimization: subsample within large patches)
         for a in sample_lr:
-            # 展平
+            # flatten
             v = a.ravel() if isinstance(a, np.ndarray) else np.array(a).ravel()
-            # 如果像素过多，进一步稀疏采样 (每隔3个取1个)
+            # if too many pixels, subsample further (take 1 of every 3)
             if v.size > 2000: v = v[::3]
             
             v = v[v > thr]
@@ -1669,16 +1666,16 @@ class MSIPatchDatasetOverlapping(Dataset):
                 hr_vals.append(v.astype(np.float32))
                 
         if not lr_vals and not hr_vals:
-            print("全局范围回退: 无有效像素")
+            print("global range fallback: no valid pixels")
             self.global_min = 0.0
             self.global_max = 1.0
             self.global_log_params = dict(min_log=0.0, max_log=1.0, eps=eps)
             return
 
-        # Concatenate 此时处理的数据量大大减小，不会爆内存
+        # the data to concatenate is now much smaller and will not blow up memory
         all_lin = np.concatenate(lr_vals + hr_vals) if hr_vals else np.concatenate(lr_vals)
 
-        # === 【修改】全局线性范围：用鲁棒 percentile 取上界，避免 outlier 污染 ===
+        # global linear range: use a robust percentile for the upper bound to avoid outlier contamination
         if all_lin.size < 50:
             gmin = float(all_lin.min())
             gmax = float(all_lin.max())
@@ -1704,7 +1701,7 @@ class MSIPatchDatasetOverlapping(Dataset):
         self.global_min = gmin
         self.global_max = gmax
 
-        # === 【修改】log 范围也用 percentile，而不是 np.max（避免 log 上界爆炸） ===
+        # log range also uses a percentile instead of np.max (avoids an exploding log upper bound)
         all_log = np.log(all_lin + 1.0 + eps)
         min_log = float(np.min(all_log))
         max_log = float(np.percentile(all_log, LOG_HIGH_CLIP)) if all_log.size >= 50 else float(np.max(all_log))
@@ -1724,12 +1721,12 @@ class MSIPatchDatasetOverlapping(Dataset):
 
         self.global_log_params = dict(min_log=min_log, max_log=max_log, eps=eps)
 
-        # === 新增：sqrt_unified 参数（推理端需要可复现） ===
+        # sqrt_unified params (must be reproducible at inference)
         global_sqrt_max = float(np.sqrt(self.global_max_intensity))
         # ==============================================
 
-        print(f"[数据集全局线性范围] min={gmin:.3f} max={gmax:.3f}")
-        print(f"[数据集全局log范围] min_log={min_log:.3f} max_log={max_log:.3f}")
+        print(f"[dataset global linear range] min={gmin:.3f} max={gmax:.3f}")
+        print(f"[dataset global log range] min_log={min_log:.3f} max_log={max_log:.3f}")
         out_json = os.path.join(os.getcwd(), "global_norm_params.json")
         try:
             with open(out_json, 'w') as f:
@@ -1744,69 +1741,68 @@ class MSIPatchDatasetOverlapping(Dataset):
                         'global_sqrt_max': global_sqrt_max
                     }
                 }, f, indent=2)
-            print(f"✓ 全局归一化参数已写入 {out_json}")
+            print(f"global normalization params written to {out_json}")
         except Exception as e:
-            print(f"写入全局归一化 JSON 失败: {e}")
+            print(f"failed to write the global normalization JSON: {e}")
 
     def _augment_pair(self, lr, hr):
-        """对LR和HR patch对进行同步数据增强"""
-        # 确保是numpy数组
+        """Apply synchronized data augmentation to the LR/HR patch pair."""
+        # ensure numpy arrays
         if not isinstance(lr, np.ndarray): lr = np.array(lr)
         if not isinstance(hr, np.ndarray): hr = np.array(hr)
         
-        # 1. 几何变换 (Flip & Rotate)
+        # 1. geometric transforms (flip & rotate)
         if AUGMENTATION_FLIP:
-            # 水平翻转 (50%概率)
+            # horizontal flip (50% probability)
             if random.random() < 0.5:
                 lr = np.flip(lr, axis=1)
                 hr = np.flip(hr, axis=1)
-            # 垂直翻转 (50%概率)
+            # vertical flip (50% probability)
             if random.random() < 0.5:
                 lr = np.flip(lr, axis=0)
                 hr = np.flip(hr, axis=0)
         
         if AUGMENTATION_ROTATION:
-            # 随机旋转 0, 90, 180, 270 度
+            # random rotation of 0, 90, 180, 270 degrees
             k = random.randint(0, 3)
             if k > 0:
                 lr = np.rot90(lr, k)
                 hr = np.rot90(hr, k)
         
-        # 2. 强度变换 (Intensity) - 仅在启用时应用
+        # 2. intensity transform - applied only when enabled
         if AUGMENTATION_INTENSITY and random.random() < AUGMENTATION_PROB:
-            # [修改] 扩大随机对比度/缩放范围 (0.5 ~ 1.5)
+            # widen the random contrast/scale range (0.5 ~ 1.5)
             alpha = random.uniform(0.5, 1.5)
             lr = lr * alpha
-            hr = hr * alpha # 保持LR/HR比例一致
+            hr = hr * alpha  # keep the LR/HR ratio consistent
 
-            # [新增] 高斯噪声注入 (仅LR，模拟仪器噪声，增强抗过拟合能力)
-            # 仅对非零像素添加噪声，保持稀疏性结构
+            # Gaussian noise injection (LR only, simulates instrument noise, reduces overfitting)
+            # add noise to non-zero pixels only, preserving the sparse structure
             if lr.max() > 0:
-                noise_level = 0.04 * lr.max() # [修改] 2% -> 4% 增强噪声
+                noise_level = 0.04 * lr.max()  # 2% -> 4% stronger noise
                 mask = lr > 0
                 noise = np.random.normal(0, noise_level, lr.shape)
                 lr[mask] = lr[mask] + noise[mask]
-                lr[mask] = np.clip(lr[mask], 0, None) # 保持非负
+                lr[mask] = np.clip(lr[mask], 0, None)  # keep non-negative
         
-        # 确保内存连续，避免torch转换报错
+        # ensure contiguous memory to avoid torch conversion errors
         return np.ascontiguousarray(lr), np.ascontiguousarray(hr)
 
     def __getitem__(self, idx):
-        """获取数据集中的一项，并应用数据增强"""
-        # 确保索引有效
+        """Get one dataset item and apply data augmentation."""
+        # ensure the index is valid
         if idx >= len(self.lr_patches):
             raise IndexError(f"Index {idx} out of bounds for dataset with length {len(self.lr_patches)}")
-        
-        # 获取原始patch
+
         lr_patch = self.lr_patches[idx]
         hr_patch = self.hr_patches[idx]
 
-        # === 1. 数据增强 ===
-        # 仅对训练集数据应用增强，且根据配置决定
+        # === 1. data augmentation ===
+        # augment only training data, gated by the config
         if self.enable_augmentation and (idx in self.train_indices_set):
             lr_patch, hr_patch = self._augment_pair(lr_patch, hr_patch)
 
-        # === 2. 统一构造为 [C,H,W] 的张量 ===
+        # === 2. build a [C,H,W] tensor ===
         if isinstance(lr_patch, np.ndarray):
             lr_tensor = torch.from_numpy(lr_patch.astype(np.float32))
         else:
@@ -1822,25 +1818,25 @@ class MSIPatchDatasetOverlapping(Dataset):
         if hr_tensor.ndim == 2:
             hr_tensor = hr_tensor.unsqueeze(0)
             
-        # === [修改] 随机 Patch 切片逻辑 (用于 Whole Image 模式下的训练) ===
-        # 根据专家建议：无论原图大小，都随机切取固定大小 (如32x32) 的 Patch 进行训练
+        # random patch-crop logic (for training in whole-image mode)
+        # always crop a fixed-size patch (e.g. 32x32) for training regardless of image size
         if self.use_whole_image:
-            # [修改] 使用新的 32 Patch Size
-            patch_size_lr = self.patch_size_lr # config设置为32
+            # use the new 32 patch size
+            patch_size_lr = self.patch_size_lr  # set to 32 in config
             
             h, w = lr_tensor.shape[-2], lr_tensor.shape[-1]
 
-            # 此时大多数图 (58x46) 都比 Patch (32) 大，不需要大量 Padding
-            # 只做必要的安全 Padding
+            # most images (58x46) are larger than the patch (32), so little padding is needed
+            # only do the necessary safety padding
             pad_h_need = max(0, patch_size_lr - h)
             pad_w_need = max(0, patch_size_lr - w)
             
-            # 训练集轻微扰动
+            # slight perturbation for the training set
             extra_pad = 4 if (idx in self.train_indices_set) else 0
             pad_h = pad_h_need + extra_pad
             pad_w = pad_w_need + extra_pad
 
-            # Padding 逻辑
+            # padding logic
             if pad_h > 0 or pad_w > 0:
                 if h > pad_h and w > pad_w:
                     pad_mode = 'reflect'
@@ -1852,72 +1848,72 @@ class MSIPatchDatasetOverlapping(Dataset):
                 hr_pad_w = pad_w * self.downsample_factor
                 hr_pad_h = pad_h * self.downsample_factor
                 
-                # HR 对应 padding 模式检查
+                # check the corresponding HR padding mode
                 hr_h, hr_w = hr_tensor.shape[-2:]
                 hr_pad_mode = 'reflect' if (hr_h > hr_pad_h and hr_w > hr_pad_w) else 'replicate'
 
                 hr_tensor = F.pad(hr_tensor.unsqueeze(0), (0, hr_pad_w, 0, hr_pad_h), mode=hr_pad_mode).squeeze(0)
 
-            # 更新 Padding 后的宽高
+            # update width/height after padding
             h_new, w_new = lr_tensor.shape[-2], lr_tensor.shape[-1]
             
-            # 随机切片坐标
-            # 确保有空间可切
+            # random crop coordinates
+            # ensure there is room to crop
             if h_new >= patch_size_lr and w_new >= patch_size_lr:
-                # 训练集随机，验证测试集优先中心但兼容随机(简化逻辑)
+                # random for training; val/test prefer center but allow random (simplified)
                 if idx in self.train_indices_set:
                     y = random.randint(0, h_new - patch_size_lr)
                     x = random.randint(0, w_new - patch_size_lr)
                 else:
-                    # 验证集取中间 (相对稳定)
+                    # val set takes the center (more stable)
                     y = (h_new - patch_size_lr) // 2
                     x = (w_new - patch_size_lr) // 2
                 
                 lr_tensor = lr_tensor[..., y:y+patch_size_lr, x:x+patch_size_lr]
                 
-                # HR 坐标对应
+                # corresponding HR coordinates
                 y_hr = y * self.downsample_factor
                 x_hr = x * self.downsample_factor
                 patch_size_hr = patch_size_lr * self.downsample_factor
                 hr_tensor = hr_tensor[..., y_hr:y_hr+patch_size_hr, x_hr:x_hr+patch_size_hr]
 
-        # === 3. 几何处理 (Padding & Cropping) - 旧逻辑仅作防御 ===
-        # padding 后计算目标 HR 尺寸
+        # === 3. geometric handling (padding & cropping) - legacy defensive logic ===
+        # compute the target HR size after padding
         lr_tensor = self._pad_patch(lr_tensor, self.lr_pad_multiple)
         lr_h, lr_w = lr_tensor.shape[-2:]
         target_hr_h = lr_h * self.downsample_factor
         target_hr_w = lr_w * self.downsample_factor
 
-        # 对 HR 进行 pad 或中心裁剪保证与目标对应
+        # pad or center-crop HR to match the target
         h_hr, w_hr = hr_tensor.shape[-2:]
-        # 先裁剪过大的
+        # crop if too large first
         if h_hr > target_hr_h or w_hr > target_hr_w:
             crop_top = max(0, (h_hr - target_hr_h) // 2)
             crop_left = max(0, (w_hr - target_hr_w) // 2)
             hr_tensor = hr_tensor[..., crop_top:crop_top + target_hr_h, crop_left:crop_left + target_hr_w]
             h_hr, w_hr = hr_tensor.shape[-2:]
-        # 再pad不足的
+        # then pad if too small
         pad_h_hr = target_hr_h - h_hr
         pad_w_hr = target_hr_w - w_hr
         if pad_h_hr > 0 or pad_w_hr > 0:
             hr_tensor = F.pad(hr_tensor, (0, pad_w_hr, 0, pad_h_hr))
 
-        # === 4. 掩码生成 (基于几何处理后的张量) ===
-        # 背景掩码（仅用于把背景映射到 -1，不影响通道数）
+        # === 4. mask generation (on the geometrically processed tensor) ===
+        # background mask (only maps background to -1, does not change channel count)
         lr_mask = (lr_tensor > MSI_ZERO_MASK_THRESHOLD)
         hr_mask = (hr_tensor > MSI_ZERO_MASK_THRESHOLD)
 
-        # === 5. 归一化策略 (统一分支) ===
+        # === 5. normalization strategy (unified branch) ===
         meta = {}
 
-        # 策略 A: Log Unified Diffusion Norm (数据集级/文件级 Log)
+        # strategy A: Log Unified Diffusion Norm (dataset-level / file-level log)
         if self.norm_strategy == 'log_unified_diffusion_norm':
-            # 获取该patch对应的LR文件路径
+            # get the LR file path for this patch
             lr_path = None
             if idx < len(self.patch_source_info):
                 lr_path = self.patch_source_info[idx][1]
 
-            # 优先使用 file_log_params
+            # prefer file_log_params
             if lr_path and hasattr(self, 'file_log_params') and lr_path in self.file_log_params:
                 min_log, max_log, eps = self.file_log_params[lr_path]
                 min_log, max_log, eps = float(min_log), float(max_log), float(eps)
@@ -1926,18 +1922,18 @@ class MSIPatchDatasetOverlapping(Dataset):
                 max_log = float(self.global_log_params.get('max_log', 1.0))
                 eps = float(self.global_log_params.get('eps', 1e-8))
 
-                # === 【关键新增】log 上限安全截断，防止异常值污染 ===
+                # safe upper clamp on log to prevent outlier contamination
                 if LOG_HIGH_CLIP is not None and LOG_HIGH_CLIP > 0:
-                    # 用当前 patch 的 LR + HR 做一个轻量 percentile 估计（兜底）
+                    # use the current patch's LR + HR for a lightweight percentile estimate (fallback)
                     with torch.no_grad():
-                        # 仅使用有效像素
+                        # use valid pixels only
                         lr_valid = lr_tensor[lr_mask]
                         hr_valid = hr_tensor[hr_mask]
                         
                         if lr_valid.numel() > 0 or hr_valid.numel() > 0:
                             both = torch.cat([lr_valid.flatten(), hr_valid.flatten()], dim=0)
                             if both.numel() > 0:
-                                # 限制采样量，避免过慢
+                                # limit the sample size to avoid slowness
                                 if both.numel() > 200_000:
                                     idxs = torch.randperm(both.numel())[:200_000]
                                     both = both[idxs]
@@ -1948,7 +1944,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                                 if safe_log_max < max_log:
                                     max_log = safe_log_max
             else:
-                # 回退：基于当前LR计算
+                # fallback: compute from the current LR
                 try:
                     arr = lr_tensor.cpu().numpy()
                     from .dataset import compute_global_log_range as _compute_log
@@ -1962,7 +1958,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                 if m.any():
                     valid = torch.clamp(tensor_in[m], min=0.0)
                     logs = torch.log(valid + 1.0 + eps)
-                    # === 新增：绝对保险丝 ===
+                    # absolute fuse
                     logs = torch.clamp(logs, min=min_log, max=max_log)
                     # ======================
                     den = (max_log - min_log + 1e-12)
@@ -1980,7 +1976,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                 'used_mask': True
             }
 
-        # 策略 B: Sqrt Unified Diffusion Norm (数据集级 Sqrt)
+        # strategy B: Sqrt Unified Diffusion Norm (dataset-level sqrt)
         elif self.norm_strategy == 'sqrt_unified_diffusion_norm':
             g_max = self.global_max_intensity if hasattr(self, 'global_max_intensity') else 1.0
             global_sqrt_max = float(np.sqrt(g_max))
@@ -2003,7 +1999,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                 'global_sqrt_max': global_sqrt_max
             }
 
-        # 策略 C: Log Image Norm (文件级 Log)
+        # strategy C: Log Image Norm (file-level log)
         elif self.norm_strategy == 'log_image_norm':
             lr_max = 1.0; hr_max = 1.0
             if idx < len(self.patch_source_info):
@@ -2028,7 +2024,7 @@ class MSIPatchDatasetOverlapping(Dataset):
             hr_tensor = norm_log_file(hr_tensor, hr_mask, hr_max)
             meta = {'norm_type': 'log_image_norm', 'lr_max': lr_max, 'hr_max': hr_max}
 
-        # 策略 D: Sqrt Image Norm (文件级 Sqrt)
+        # strategy D: Sqrt Image Norm (file-level sqrt)
         elif self.norm_strategy == 'sqrt_image_norm':
             lr_max = 1.0; hr_max = 1.0
             if idx < len(self.patch_source_info):
@@ -2036,9 +2032,9 @@ class MSIPatchDatasetOverlapping(Dataset):
                 if src_meta[1] in self.image_norm_params: _, lr_max = self.image_norm_params[src_meta[1]]
                 if src_meta[0] in self.image_norm_params: _, hr_max = self.image_norm_params[src_meta[0]]
 
-            # 【修改】使用共享最大值 (Shared Max)
-            # 这样 LR 和 HR 使用相同的分母进行归一化，保留了它们之间的相对强度比例
-            # 模型将学习到 LR_norm < HR_norm，从而学会放大强度
+            # use a shared max
+            # so LR and HR use the same denominator, preserving their relative intensity ratio
+            # the model learns LR_norm < HR_norm and thus learns to amplify intensity
             shared_max = max(lr_max, hr_max)
 
             def norm_sqrt_file(tensor_in, mask_in, max_val):
@@ -2053,15 +2049,15 @@ class MSIPatchDatasetOverlapping(Dataset):
                     out[m] = norm01 * 2.0 - 1.0
                 return out
 
-            # 使用 shared_max 对两者进行归一化
+            # normalize both with shared_max
             lr_tensor = norm_sqrt_file(lr_tensor, lr_mask, shared_max)
             hr_tensor = norm_sqrt_file(hr_tensor, hr_mask, shared_max)
             meta = {'norm_type': 'sqrt_image_norm', 'lr_max': shared_max, 'hr_max': shared_max}
 
-        # 策略 E: Unified Diffusion Norm (数据集级线性)
+        # strategy E: Unified Diffusion Norm (dataset-level linear)
         elif self.norm_strategy == 'unified_diffusion_norm':
             if not hasattr(self, 'global_max_intensity') or self.global_max_intensity is None:
-                raise ValueError("unified_diffusion_norm 需要在 dataset 上设置 'global_max_intensity'")
+                raise ValueError("unified_diffusion_norm requires 'global_max_intensity' to be set on the dataset")
             gmax = self.global_max_intensity
 
             def norm_linear_with_mask(tensor_in, mask_in):
@@ -2077,7 +2073,7 @@ class MSIPatchDatasetOverlapping(Dataset):
             hr_tensor = norm_linear_with_mask(hr_tensor, hr_mask)
             meta = {'min_val': 0.0, 'max_val': gmax, 'unified_norm': True}
 
-        # 策略 F: Patch Z-Score
+        # strategy F: Patch Z-Score
         elif self.norm_strategy == 'patch_zscore':
             padded = F.pad(lr_tensor, (0, (-(-lr_tensor.shape[-1]//16)*16) - lr_tensor.shape[-1], 0, (-(-lr_tensor.shape[-2]//16)*16) - lr_tensor.shape[-2]), mode='reflect')
             mean = padded.mean(dim=(-1, -2), keepdim=True)
@@ -2085,7 +2081,7 @@ class MSIPatchDatasetOverlapping(Dataset):
             lr_tensor = (lr_tensor - mean) / std
             hr_tensor = (hr_tensor - mean) / std
 
-        # 策略 G: Patch MinMax
+        # strategy G: Patch MinMax
         elif self.norm_strategy == 'patch_minmax':
             padded = F.pad(lr_tensor, (0, (-(-lr_tensor.shape[-1]//16)*16) - lr_tensor.shape[-1], 0, (-(-lr_tensor.shape[-2]//16)*16) - lr_tensor.shape[-2]), mode='reflect')
             mn = padded.amin(dim=(-1, -2), keepdim=True)
@@ -2094,7 +2090,7 @@ class MSIPatchDatasetOverlapping(Dataset):
             lr_tensor = (lr_tensor - mn) / diff
             hr_tensor = (hr_tensor - mn) / diff
 
-        # 策略 H: Image Level Norm (线性)
+        # strategy H: Image Level Norm (linear)
         elif self.norm_strategy == 'image':
             if idx < len(self.patch_source_info):
                 src_meta = self.patch_source_info[idx]
@@ -2111,9 +2107,9 @@ class MSIPatchDatasetOverlapping(Dataset):
                 mn_h, mx_h = hr_tensor.min(), hr_tensor.max()
                 hr_tensor = (hr_tensor - mn_h) / (mx_h - mn_h + 1e-8) if mx_h > mn_h else torch.zeros_like(hr_tensor)
 
-        # 策略 I: Absolute (保留绝对强度)
+        # strategy I: Absolute (preserve absolute intensity)
         elif self.norm_strategy == 'absolute':
-            # 处理 NaN/Inf
+            # handle NaN/Inf
             for t in [lr_tensor, hr_tensor]:
                 if torch.isnan(t).any() or torch.isinf(t).any():
                     finite_mask = ~torch.isinf(t)
@@ -2124,7 +2120,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                 lr_tensor = lr_tensor * self.global_scale_factor
                 hr_tensor = hr_tensor * self.global_scale_factor
 
-        # 策略 I2: Global Scale (文件级自适应 - 全局sqrt映射但分母由文件决定)
+        # strategy I2: Global Scale (file-adaptive - global sqrt mapping but the denominator is per-file)
         elif self.norm_strategy == 'global_scale':
             eps = 1e-8
             scale = None
@@ -2137,7 +2133,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                 lr_max = None
                 hr_max = None
                 if isinstance(self.image_norm_params, dict):
-                    # 先试原始 key，再试规范化 key
+                    # try the raw key first, then the normalized key
                     if lr_path in self.image_norm_params:
                         _, lr_max = self.image_norm_params[lr_path]
                     elif lr_key in self.image_norm_params:
@@ -2159,11 +2155,11 @@ class MSIPatchDatasetOverlapping(Dataset):
                 else:
                     file_max = lr_max if (lr_max is not None and np.isfinite(lr_max) and lr_max > 0) else None
 
-                # fallback：只有在“真的查不到文件级max”时才用 patch quantile
+                # fallback: use the patch quantile only when the file-level max really cannot be found
                 if file_max is None:
                     if not getattr(self, '_filewise_scale_fallback_warned', False):
-                        print("[Warn][global_scale][filewise] 未命中 image_norm_params 的文件级max，已回退到 patch quantile。"
-                              " 请检查是否存在路径不一致(相对/绝对/盘符/分隔符)导致 key miss。")
+                        print("[Warn][global_scale][filewise] file-level max not found in image_norm_params; fell back to patch quantile."
+                              " Check for path inconsistencies (relative/absolute/drive/separator) causing a key miss.")
                         self._filewise_scale_fallback_warned = True
                     with torch.no_grad():
                         lr_valid = lr_tensor[lr_mask]
@@ -2177,13 +2173,13 @@ class MSIPatchDatasetOverlapping(Dataset):
                 scale = float(np.sqrt(max(file_max, 0.0)))
 
             if (scale is None) or (not np.isfinite(scale)) or (scale <= 0):
-                # 优先使用配置的全局因子，如果为None则回退到当前Patch的动态最大值
+                # prefer the configured global factor; if None, fall back to the current patch's dynamic max
                 fallback = self.global_scale_factor if self.global_scale_factor is not None else GLOBAL_SCALE_FACTOR
                 if fallback is not None:
                     scale = float(fallback)
                 else:
-                    # 最后的兜底：使用当前Patch对的最大值（避免Crash，同时保证输入在合理范围）
-                    # 这符合 "Pair-wise" 的动态归一化思想，确保数据被撑开
+                    # last resort: use the current patch pair's max (avoids a crash and keeps the input in a reasonable range)
+                    # this follows the pair-wise dynamic normalization idea, ensuring the data is stretched
                     current_max = max(float(lr_tensor.max()), float(hr_tensor.max()))
                     scale = float(np.sqrt(current_max)) if current_max > 0 else 1.0
 
@@ -2202,7 +2198,7 @@ class MSIPatchDatasetOverlapping(Dataset):
             hr_tensor = _norm_global_sqrt(hr_tensor, hr_mask)
             meta = {'norm_type': 'global_scale', 'global_scale_factor': scale, 'filewise': bool(ENABLE_FILEWISE_GLOBAL_SCALE)}
 
-        # 策略 J: Joint Scale (联合缩放)
+        # strategy J: Joint Scale
         elif self.norm_strategy == 'joint_scale':
             joint_min = min(torch.min(lr_tensor).item(), torch.min(hr_tensor).item())
             joint_max = max(torch.max(lr_tensor).item(), torch.max(hr_tensor).item())
@@ -2212,9 +2208,9 @@ class MSIPatchDatasetOverlapping(Dataset):
             else:
                 lr_tensor.zero_(); hr_tensor.zero_()
 
-        # 策略 K: Channel (通道级 - 实际回退到图像级)
+        # strategy K: Channel (channel-level - actually falls back to image-level)
         elif self.norm_strategy == 'channel':
-            # 逻辑同 'image'
+            # same logic as 'image'
             if idx < len(self.patch_source_info):
                 src_meta = self.patch_source_info[idx]
                 if src_meta[0] in self.image_norm_params:
@@ -2224,7 +2220,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                     lr_min, lr_max = self.image_norm_params[src_meta[1]]
                     lr_tensor = (lr_tensor - lr_min) / (lr_max - lr_min + 1e-8) if lr_max > lr_min else torch.zeros_like(lr_tensor)
 
-        # 策略 L: Batch (仅处理异常值，归一化在 collate_fn)
+        # strategy L: Batch (only handles outliers; normalization happens in collate_fn)
         elif self.norm_strategy == 'batch':
             for t in [lr_tensor, hr_tensor]:
                 if torch.isnan(t).any() or torch.isinf(t).any():
@@ -2232,12 +2228,12 @@ class MSIPatchDatasetOverlapping(Dataset):
                     posinf_val = float(t[finite_mask].max()) if finite_mask.any() else 0.0
                     t.copy_(torch.nan_to_num(t, nan=0.0, posinf=posinf_val, neginf=0.0))
 
-        # 策略 M: Log + Absolute
+        # strategy M: Log + Absolute
         elif self.norm_strategy == 'log+absolute':
             epsilon = 1e-8
             lr_tensor = torch.log1p(lr_tensor + epsilon)
             hr_tensor = torch.log1p(hr_tensor + epsilon)
-            # 处理 NaN/Inf
+            # handle NaN/Inf
             for t in [lr_tensor, hr_tensor]:
                 if torch.isnan(t).any() or torch.isinf(t).any():
                     finite_mask = torch.isfinite(t)
@@ -2247,7 +2243,7 @@ class MSIPatchDatasetOverlapping(Dataset):
                 lr_tensor *= self.global_scale_factor
                 hr_tensor *= self.global_scale_factor
 
-        # 策略 N: Log + Batch
+        # strategy N: Log + Batch
         elif self.norm_strategy == 'log+batch':
             epsilon = 1e-8
             lr_tensor = torch.log1p(lr_tensor + epsilon)
@@ -2258,14 +2254,14 @@ class MSIPatchDatasetOverlapping(Dataset):
                     posinf_val = float(t[finite_mask].max()) if finite_mask.any() else 0.0
                     t.copy_(torch.nan_to_num(t, nan=0.0, posinf=posinf_val, neginf=0.0))
 
-        # 策略 O: Channel Sqrt (新增 - 推荐)
+        # strategy O: Channel Sqrt (recommended)
         elif self.norm_strategy == 'channel_sqrt':
             eps = 1e-8
             C = lr_tensor.shape[0]
             lr_out = torch.full_like(lr_tensor, -1.0)
             hr_out = torch.full_like(hr_tensor, -1.0)
 
-            # ✅ 修复：不要从空 meta 取，直接使用配置
+            # do not read from empty meta; use the config directly
             clip_pct = float(CHANNEL_SQRT_HIGH_CLIP)
             noise_floor = float(DATASET_NOISE_FLOOR)
 
@@ -2276,22 +2272,22 @@ class MSIPatchDatasetOverlapping(Dataset):
                 hr_c = hr_tensor[c]
                 mask_lr = (lr_c > MSI_ZERO_MASK_THRESHOLD)
                 
-                # === LR 处理 ===
+                # === LR processing ===
                 if not mask_lr.any():
                     max_val_lr = 1.0
                 else:
                     vals = lr_c[mask_lr]
-                    # [关键] 使用 98.0 分位数
+                    # use the 98.0 percentile
                     q = min(clip_pct, 99.99) / 100.0
                     local_max = float(torch.quantile(vals.flatten(), q).item()) if vals.numel() > 10 else float(vals.max().item())
-                    # [关键] 引入底噪限制：max_val 至少是 100
+                    # floor the noise: max_val is at least 100
                     max_val_lr = max(local_max, noise_floor)
                 sqrt_max_shared = np.sqrt(max_val_lr)
 
-                # === HR 使用与 LR 完全一致的分母（Run16稳态：训练/推理口径一致） ===
+                # === HR uses exactly the same denominator as LR (consistent train/inference) ===
                 mask_hr = (hr_c > MSI_ZERO_MASK_THRESHOLD)
 
-                # 归一化计算
+                # normalization
                 lr_norm = (torch.sqrt(torch.clamp(lr_c, min=0)) / (sqrt_max_shared + eps)) * NORM_HEADROOM_SCALE
                 hr_norm = (torch.sqrt(torch.clamp(hr_c, min=0)) / (sqrt_max_shared + eps)) * NORM_HEADROOM_SCALE
 
@@ -2306,30 +2302,30 @@ class MSIPatchDatasetOverlapping(Dataset):
             meta['channel_sqrt_max'] = channel_params
             meta['channel_sqrt_high_clip'] = float(CHANNEL_SQRT_HIGH_CLIP)
 
-        # 补充元数据
+        # add metadata
         if idx < len(self.patch_source_info):
             meta['source_info'] = self.patch_source_info[idx]
 
-        # --- [新增] 数据侧非有限值消毒（防止脏数据触发 NaN loss）---
+        # --- sanitize non-finite values (prevents dirty data from causing NaN loss) ---
         if SANITIZE_NONFINITE_IN_DATASET:
             lr_tensor = torch.nan_to_num(lr_tensor, nan=0.0, posinf=0.0, neginf=0.0)
             hr_tensor = torch.nan_to_num(hr_tensor, nan=0.0, posinf=0.0, neginf=0.0)
         # -----------------------------------------------------------
 
-        # === Skip 模式专用：构造 Inpainting 输入 (Sparse LR + Mask) ===
+        # === skip mode only: build the inpainting input (sparse LR + mask) ===
         if self.downsample_method == 'skip':
             s = self.downsample_factor
 
-            # 1. 确保 HR 和 LR 尺寸严格对齐 (同前)
+            # 1. ensure HR and LR sizes match exactly (as before)
             expected_hr_h = lr_tensor.shape[-2] * s
             expected_hr_w = lr_tensor.shape[-1] * s
             
             if hr_tensor.shape[-2] != expected_hr_h or hr_tensor.shape[-1] != expected_hr_w:
                 hr_tensor = hr_tensor[..., :expected_hr_h, :expected_hr_w]
             
-            # 2. 【核心修改】上采样 LR -> 改用 bicubic
-            # 原来是 mode='nearest'，这会导致方块效应。
-            # 改为 'bicubic' 会得到一张模糊但平滑的图，没有网格，非常适合 ResNet 学习复原。
+            # 2. upsample LR -> use bicubic
+            # was mode='nearest', which caused blocky artifacts.
+            # 'bicubic' gives a blurry but smooth image without a grid, ideal for ResNet to restore.
             lr_upsampled = F.interpolate(
                 lr_tensor.unsqueeze(0),
                 size=(expected_hr_h, expected_hr_w),
@@ -2337,16 +2333,15 @@ class MSIPatchDatasetOverlapping(Dataset):
                 align_corners=False
             ).squeeze(0)
 
-            # [新增] 插值可能产生轻微过冲；并且做非有限值消毒
+            # interpolation may slightly overshoot; also sanitize non-finite values
             lr_upsampled = torch.nan_to_num(lr_upsampled, nan=-1.0, posinf=1.0, neginf=-1.0).clamp(-1.5, 1.5)
 
-            # 3. 生成 Mask
+            # 3. generate the mask
             mask = torch.zeros_like(hr_tensor)
             mask[..., ::s, ::s] = 1.0
 
-            # [修改] 移除 Mask 输入通道：只返回 1 通道 bicubic 图
-            # model_input = torch.cat([lr_upsampled.to(torch.float32), mask.to(torch.float32)], dim=0)  # 旧: [2,H,W]
-            model_input = lr_upsampled.to(torch.float32)  # 新: [1,H,W]
+            # remove the mask input channel: return only the 1-channel bicubic image
+            model_input = lr_upsampled.to(torch.float32)  # new: [1,H,W]
 
             meta = meta if isinstance(meta, dict) else {}
             meta['mask'] = mask
@@ -2359,10 +2354,10 @@ class MSIPatchDatasetOverlapping(Dataset):
             }
 
         # ---------------------------------------------------------------------
-        # 非 Skip 模式 (如 PSF)，保持原有返回逻辑
+        # non-skip mode (e.g. PSF): keep the original return logic
         # ---------------------------------------------------------------------
         
-        # 补充元数据
+        # add metadata
         if idx < len(self.patch_source_info):
             meta['source_info'] = self.patch_source_info[idx]
             
@@ -2372,7 +2367,7 @@ class MSIPatchDatasetOverlapping(Dataset):
         item = self[idx]
         if isinstance(item, dict):
             return item.get('lr'), item.get('hr'), item.get('meta', {})
-        # 兼容旧返回(tuple/list)
+        # support the old tuple/list return
         lr_patch = item[0]
         hr_patch = item[1]
         meta = item[2] if len(item) > 2 else {}
@@ -2380,39 +2375,39 @@ class MSIPatchDatasetOverlapping(Dataset):
 
     def manual_patch_filter(self, save_selected_idx_path=None, max_per_file=None):
         """
-        人工筛选patch对。弹窗显示每对patch，通过图形界面按钮选择保留或舍弃。
-        参数:
-            save_selected_idx_path: 保存保留patch索引的路径（可选）
-            max_per_file: 每个文件最多筛选多少patch（可选，默认不限制）
-        返回:
-            selected_indices: 保留的patch索引列表
+        Manually filter patch pairs. A dialog shows each pair; GUI buttons choose keep or discard.
+        Args:
+            save_selected_idx_path: path to save the kept patch indices (optional)
+            max_per_file: max patches to keep per file (optional, no limit by default)
+        Returns:
+            selected_indices: list of kept patch indices
         """
         selected_indices = []
         total = len(self.lr_patches)
-        print(f"开始人工筛选patch对，总数: {total}")
-        print("将逐对显示patch，请通过弹窗中的按钮决定是否保留。")
+        print(f"starting manual patch-pair filtering, total: {total}")
+        print("showing patch pairs one by one; use the dialog buttons to keep or discard.")
 
         for idx in range(total):
-            # 调用新的、基于GUI的筛选函数
+            # call the new GUI-based filtering function
             if self._show_and_confirm_patch(idx):
                 selected_indices.append(idx)
-                print(f"Patch {idx+1}/{total}: 已保留")
+                print(f"Patch {idx+1}/{total}: kept")
             else:
-                print(f"Patch {idx+1}/{total}: 已舍弃")
+                print(f"Patch {idx+1}/{total}: discarded")
 
-        print(f"人工筛选完成，保留patch数: {len(selected_indices)}")
+        print(f"manual filtering done; kept patches: {len(selected_indices)}")
         if save_selected_idx_path:
             import pickle
             with open(save_selected_idx_path, 'wb') as f:
                 pickle.dump(selected_indices, f)
-            print(f"已保存保留patch索引到: {save_selected_idx_path}")
+            print(f"saved the kept patch indices to: {save_selected_idx_path}")
         return selected_indices
 
     def filter_by_selected_indices(self, selected_indices):
         """
-        根据人工筛选结果，仅保留指定索引的patch
+        Keep only the patches at the given indices (from manual filtering).
         """
-        # ✅ 若已经是 np.ndarray，保持 ndarray（避免退回 list，减少碎片/更利于后续 DataLoader）
+        # if already an np.ndarray, keep it as ndarray (avoids fragmentation and helps the DataLoader)
         if isinstance(self.lr_patches, np.ndarray):
             self.lr_patches = self.lr_patches[selected_indices]
         else:
@@ -2424,54 +2419,54 @@ class MSIPatchDatasetOverlapping(Dataset):
             self.hr_patches = [self.hr_patches[i] for i in selected_indices]
 
         self.patch_source_info = [self.patch_source_info[i] for i in selected_indices]
-        # 重新划分数据集
+        # re-split the dataset
         self._split_data()
-        print(f"根据人工筛选结果，数据集已缩减为 {len(self.lr_patches)} 对patch。")
+        print(f"after manual filtering, the dataset is reduced to {len(self.lr_patches)} patch pairs.")
 
-    # === 新增：预计算文件级 log 参数的辅助方法 ===
+    # helper to precompute file-level log params
     def _precompute_log_params(self):
         """
-        辅助函数：遍历 self.file_pairs，为 'log_unified_diffusion_norm' 策略
-        预先计算并填充 self.file_log_params 字典。
+        Helper: iterate self.file_pairs and precompute self.file_log_params
+        for the 'log_unified_diffusion_norm' strategy.
         """
         if not hasattr(self, 'file_pairs') or not self.file_pairs:
-            print("警告: 无法预计算log参数，'self.file_pairs' 为空。")
+            print("warning: cannot precompute log params; 'self.file_pairs' is empty.")
             return
 
-        print("正在预计算 'log_unified_diffusion_norm' 的文件级参数...")
+        print("precomputing file-level params for 'log_unified_diffusion_norm'...")
         if not hasattr(self, 'file_log_params'):
             self.file_log_params = {}
 
-        for hr_path, lr_path in tqdm(self.file_pairs, desc="预计算Log范围"):
+        for hr_path, lr_path in tqdm(self.file_pairs, desc="precomputing log ranges"):
             if not self.file_log_params:
-                print(f"\n=== 键格式示例 ===")
-                print(f"完整路径: {lr_path}")
-                print(f"文件名: {os.path.basename(lr_path)}")
-                print(f"将使用完整路径作为键\n")
+                print(f"\n=== key format example ===")
+                print(f"full path: {lr_path}")
+                print(f"filename: {os.path.basename(lr_path)}")
+                print(f"using the full path as the key\n")
             
             if lr_path in self.file_log_params:
                 continue
             try:
                 lr_cube, _, _ = load_imzml_to_cube(lr_path, self.global_reference_mzs)
                 if lr_cube is None:
-                    raise RuntimeError("加载返回 None")
+                    raise RuntimeError("load returned None")
 
-                # === 修复：使用导入的配置变量 ===
+                # use the imported config variables
                 g_min_log, g_max_log, g_eps = compute_global_log_range(
                     lr_cube,
-                    mask_thr=MSI_ZERO_MASK_THRESHOLD,  # 使用导入的变量
-                    high_clip=LOG_HIGH_CLIP,            # 使用导入的变量
-                    expand_ratio=LOG_EXPAND_RATIO,      # 使用导入的变量
+                    mask_thr=MSI_ZERO_MASK_THRESHOLD,  # imported variable
+                    high_clip=LOG_HIGH_CLIP,            # imported variable
+                    expand_ratio=LOG_EXPAND_RATIO,      # imported variable
                     eps=1e-8
                 )
                 # ===================================
                 
                 self.file_log_params[lr_path] = (float(g_min_log), float(g_max_log), float(g_eps))
             except Exception as e:
-                print(f"\n警告: 在预计算 {os.path.basename(lr_path)} 的 log 参数时失败: {e}")
+                print(f"\nwarning: failed to precompute log params for {os.path.basename(lr_path)}: {e}")
 
-        print(f"✓ log 参数预计算完成，已处理 {len(self.file_log_params)} 个文件。")
-        print("\n保存的键列表:")
+        print(f"log param precomputation done; processed {len(self.file_log_params)} files.")
+        print("\nsaved key list:")
         for key in list(self.file_log_params.keys())[:3]:
             print(f"  - {key}")
 
@@ -2490,7 +2485,7 @@ class MSIPatchSubset(Dataset):
     def __getitem__(self, idx):
         if not isinstance(idx, int):
             raise TypeError("Index must be an integer")
-        # 兼容主数据集返回三元组
+        # support the main dataset returning a triple
         return self.dataset[self.indices[idx]]
     def __len__(self):
         return len(self.indices)

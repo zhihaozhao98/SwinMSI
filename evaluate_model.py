@@ -7,7 +7,6 @@ import argparse
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 from pyimzml.ImzMLParser import ImzMLParser
-# Change import to match models/unet.py
 from models.unet import DiffusionSuperResolution
 from data_utils import load_imzml_to_cube
 from data_utils.dataset import load_r_processed_data
@@ -21,7 +20,7 @@ from config import (
     EVAL_SORT_METRIC, EVAL_USE_TOP_K, EVAL_TOP_K_NUM,
     EVAL_PROTOCOL, EVAL_MOSR_HOTSPOT_PERCENTILE,
     DOWNSAMPLE_FACTOR, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, PATCH_SIZE_LR,
-    DIFFUSION_ETA, DIFFUSION_SAMPLING_STEPS, INFERENCE_CHANNEL_BATCH_SIZE, 
+    DIFFUSION_ETA, DIFFUSION_SAMPLING_STEPS, INFERENCE_CHANNEL_BATCH_SIZE,
     LOG_EXPAND_RATIO, MZ_TOLERANCE, MSI_ZERO_MASK_THRESHOLD, LOG_HIGH_CLIP,
     INFERENCE_EMPTY_CHANNEL_MIN_ACTIVE_RATIO, DESPIKE_MEDIAN_K,
     INFERENCE_LR_INTENSITY_GATE, INFERENCE_LR_GATE_POWER, SAVE_MIN_INTENSITY,
@@ -39,7 +38,7 @@ from config import (
 
 )
 
-# ================= LPIPS 懒加载单例 =================
+# ----- LPIPS lazy singleton -----
 _lpips_model = None
 _lpips_available = None
 _lpips_error_message = ""
@@ -49,17 +48,17 @@ _metric_warn_count = {"LPIPS": 0, "NIQE": 0}
 
 
 def _warn_metric_runtime(metric_name, message):
-    """打印有限次数的指标运行时警告，避免日志刷屏。"""
+    """Print a limited number of per-metric runtime warnings to avoid log spam."""
     current = _metric_warn_count.get(metric_name, 0)
     if current < _METRIC_WARN_MAX:
         print(f"[{metric_name}] {message}")
         if current == _METRIC_WARN_MAX - 1:
-            print(f"[{metric_name}] 后续同类警告将省略")
+            print(f"[{metric_name}] further warnings of this kind will be suppressed")
     _metric_warn_count[metric_name] = current + 1
 
 
 def _prepare_metric_tensor(img_01, min_size=32, to_minus_one_to_one=False):
-    """将 2D [0,1] 图像转为 (1,3,H,W)，必要时上采样到最小尺寸。"""
+    """Convert a 2D [0,1] image to (1,3,H,W), upsampling to min_size if needed."""
     arr = np.clip(np.asarray(img_01, dtype=np.float32), 0.0, 1.0)
     t = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0).float()
     h, w = int(t.shape[-2]), int(t.shape[-1])
@@ -74,7 +73,7 @@ def _prepare_metric_tensor(img_01, min_size=32, to_minus_one_to_one=False):
 
 
 def _get_lpips_model(device='cpu'):
-    """懒加载 LPIPS 模型（VGG），全局只加载一次。"""
+    """Lazily load the LPIPS (VGG) model once."""
     global _lpips_model, _lpips_available, _lpips_error_message
     if _lpips_available is not None:
         return _lpips_model, _lpips_available
@@ -88,22 +87,22 @@ def _get_lpips_model(device='cpu'):
         _lpips_model.eval()
         _lpips_available = True
         _lpips_error_message = ""
-        print("LPIPS (VGG) 模型加载成功")
+        print("LPIPS (VGG) model loaded")
     except Exception as e:
         _lpips_available = False
         _lpips_model = None
         _lpips_error_message = str(e)
-        print(f"LPIPS 不可用 (pip install lpips 可启用): {e}")
+        print(f"LPIPS unavailable (pip install lpips to enable): {e}")
     return _lpips_model, _lpips_available
 
 
-# ================= NIQE 懒加载单例 =================
+# ----- NIQE lazy singleton -----
 _niqe_model = None
 _niqe_available = None
 
 
 def _get_niqe_model(device='cpu'):
-    """懒加载 NIQE 无参考图像质量评估器（pyiqa），全局只加载一次。"""
+    """Lazily load the NIQE no-reference quality metric (pyiqa) once."""
     global _niqe_model, _niqe_available, _niqe_error_message
     if _niqe_available is not None:
         return _niqe_model, _niqe_available
@@ -112,148 +111,146 @@ def _get_niqe_model(device='cpu'):
         _niqe_model = pyiqa.create_metric('niqe', device=device)
         _niqe_available = True
         _niqe_error_message = ""
-        print("NIQE (pyiqa) 模型加载成功")
+        print("NIQE (pyiqa) model loaded")
     except Exception as e:
         _niqe_available = False
         _niqe_model = None
         _niqe_error_message = str(e)
-        print(f"NIQE 不可用 (pip install pyiqa 可启用): {e}")
+        print(f"NIQE unavailable (pip install pyiqa to enable): {e}")
     return _niqe_model, _niqe_available
 
 
-# 添加环境变量设置，解决OpenMP错误
+# avoid the OpenMP duplicate-runtime error
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
-# --- 配置参数 ---
+# --- config ---
 PATCH_SIZE_HR = PATCH_SIZE_LR * DOWNSAMPLE_FACTOR
 OVERLAP_FACTOR = 0.25
 STEP_LR = int(PATCH_SIZE_LR * (1 - OVERLAP_FACTOR))
 STEP_HR = int(PATCH_SIZE_HR * (1 - OVERLAP_FACTOR))
 
+
 def parse_args():
-    parser = argparse.ArgumentParser(description='评估超分辨率模型性能')
-    parser.add_argument('--lr', type=str, required=False, help='低分辨率输入路径（支持 .imzML/.npy/.RData/_metadata.csv/_mz.txt）')
-    parser.add_argument('--hr', type=str, required=False, help='高分辨率参考路径（支持 .imzML/.npy/.RData/_metadata.csv/_mz.txt）')
-    parser.add_argument('--pred', type=str, required=False, help='待评估预测路径（支持 .imzML/.npy/.RData/_metadata.csv/_mz.txt）')
-    parser.add_argument('--ref_mz', type=str, required=False, help='参考m/z数组文件路径')
-    parser.add_argument('--model', type=str, required=False, help='模型文件路径')
-    parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'], help='使用设备')
-    parser.add_argument('--output_dir', type=str, required=False, help='输出结果的目录')
-    
-    # 如果没有提供参数，则启用GUI模式
+    parser = argparse.ArgumentParser(description='Evaluate super-resolution model performance')
+    parser.add_argument('--lr', type=str, required=False, help='LR input path (.imzML/.npy/.RData/_metadata.csv/_mz.txt)')
+    parser.add_argument('--hr', type=str, required=False, help='HR reference path (.imzML/.npy/.RData/_metadata.csv/_mz.txt)')
+    parser.add_argument('--pred', type=str, required=False, help='prediction path to evaluate (.imzML/.npy/.RData/_metadata.csv/_mz.txt)')
+    parser.add_argument('--ref_mz', type=str, required=False, help='reference m/z array path')
+    parser.add_argument('--model', type=str, required=False, help='model checkpoint path')
+    parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'], help='device')
+    parser.add_argument('--output_dir', type=str, required=False, help='output directory')
+
+    # with no arguments, fall back to GUI mode
     if len(sys.argv) == 1:
-        print("GUI模式启动...")
-        
-        # 创建临时参数对象
+        print("starting GUI mode...")
+
         args = parser.parse_args([])
-        
-        # 设置默认设备
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
-        
-        # 通过文件对话框选择文件
+
         root = Tk()
         root.withdraw()
-        
-        # 选择评估模式
+
+        # choose the evaluation mode
         mode_options = [
-            "1. 直接比较两个imzML文件 (基准GT vs 待评估Pred)",
-            "2. 使用模型从LR生成预测HR并评估 (需LR、原始HR和模型文件)",
+            "1. directly compare two imzML files (reference GT vs prediction)",
+            "2. generate the predicted HR from LR with a model and evaluate (needs LR, HR and the model)",
         ]
-        
+
         mode = simpledialog.askinteger(
-            "评估模式",
-            "请选择评估模式:\n\n" + "\n".join(mode_options),
+            "evaluation mode",
+            "choose an evaluation mode:\n\n" + "\n".join(mode_options),
             minvalue=1, maxvalue=2
         )
-        
+
         if mode is None:
-            print("未选择评估模式，程序退出")
+            print("no evaluation mode selected, exiting")
             sys.exit(0)
-        
+
         if mode == 1:
-            print("您选择了直接比较模式")
+            print("direct comparison mode selected")
             support_types = [
-                ("支持的评估文件", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
-                ("imzML文件", "*.imzML"),
-                ("NumPy矩阵", "*.npy"),
-                ("RData文件", "*.RData"),
-                ("CSV元数据", "*_metadata.csv"),
-                ("MZ文本", "*_mz.txt"),
-                ("所有文件", "*.*"),
+                ("supported evaluation files", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
+                ("imzML files", "*.imzML"),
+                ("NumPy matrix", "*.npy"),
+                ("RData files", "*.RData"),
+                ("CSV metadata", "*_metadata.csv"),
+                ("m/z text", "*_mz.txt"),
+                ("all files", "*.*"),
             ]
 
-            print("请选择【基准】高分辨率参考文件 (Ground Truth)...")
-            args.hr = filedialog.askopenfilename(title="选择基准imzML文件 (GT)", 
+            print("select the reference HR file (ground truth)...")
+            args.hr = filedialog.askopenfilename(title="select the reference imzML (GT)",
                                               filetypes=support_types)
             if not args.hr:
                 sys.exit(0)
-                
-            print("请选择【待评估】预测文件 (Prediction)...")
-            args.pred = filedialog.askopenfilename(title="选择待评估imzML文件", 
+
+            print("select the prediction file to evaluate...")
+            args.pred = filedialog.askopenfilename(title="select the prediction imzML",
                                                 filetypes=support_types)
             if not args.pred:
                 sys.exit(0)
-                
+
         elif mode == 2:
-            print("您选择了从LR生成预测HR并评估模式")
+            print("generate-and-evaluate-from-LR mode selected")
             support_types = [
-                ("支持的评估文件", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
-                ("imzML文件", "*.imzML"),
-                ("NumPy矩阵", "*.npy"),
-                ("RData文件", "*.RData"),
-                ("CSV元数据", "*_metadata.csv"),
-                ("MZ文本", "*_mz.txt"),
-                ("所有文件", "*.*"),
+                ("supported evaluation files", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
+                ("imzML files", "*.imzML"),
+                ("NumPy matrix", "*.npy"),
+                ("RData files", "*.RData"),
+                ("CSV metadata", "*_metadata.csv"),
+                ("m/z text", "*_mz.txt"),
+                ("all files", "*.*"),
             ]
 
-            print("请选择低分辨率输入文件...")
-            args.lr = filedialog.askopenfilename(title="选择低分辨率imzML文件", 
+            print("select the LR input file...")
+            args.lr = filedialog.askopenfilename(title="select the LR imzML",
                                               filetypes=support_types)
             if not args.lr:
                 sys.exit(0)
-                
-            print("请选择原始高分辨率参考文件...")
-            args.hr = filedialog.askopenfilename(title="选择原始高分辨率imzML文件", 
+
+            print("select the original HR reference file...")
+            args.hr = filedialog.askopenfilename(title="select the original HR imzML",
                                               filetypes=support_types)
             if not args.hr:
                 sys.exit(0)
-                
-            print("请选择训练好的模型文件...")
-            args.model = filedialog.askopenfilename(title="选择训练好的模型文件", 
-                                                 filetypes=[("PyTorch模型", "*.pth")])
+
+            print("select the trained model file...")
+            args.model = filedialog.askopenfilename(title="select the trained model file",
+                                                 filetypes=[("PyTorch model", "*.pth")])
             if not args.model:
                 sys.exit(0)
-        
-        # 选择参考m/z数组文件
-        print("请选择参考m/z数组文件...")
-        args.ref_mz = filedialog.askopenfilename(title="选择参考m/z数组文件", 
-                                             filetypes=[("NumPy数组", "*.npy")])
+
+        # choose the reference m/z array
+        print("select the reference m/z array file...")
+        args.ref_mz = filedialog.askopenfilename(title="select the reference m/z array",
+                                             filetypes=[("NumPy array", "*.npy")])
         if not args.ref_mz:
             sys.exit(0)
-            
-        # 选择输出结果的目录
-        print("请选择输出结果的目录...")
-        args.output_dir = filedialog.askdirectory(title="选择输出结果的目录")
+
+        # choose the output directory
+        print("select the output directory...")
+        args.output_dir = filedialog.askdirectory(title="select the output directory")
         if not args.output_dir:
-            print("未选择输出目录，将使用当前目录")
+            print("no output directory selected, using the current directory")
             args.output_dir = "."
-            
+
         root.destroy()
         return args, mode
     else:
         args = parser.parse_args()
-        # 根据提供的参数判断评估模式
+        # infer the evaluation mode from the provided arguments
         if args.hr and args.pred:
-            return args, 1  # 比较原始HR和预测HR
+            return args, 1  # compare reference HR and prediction
         elif args.lr and args.hr and args.model:
-            return args, 2  # 从LR生成预测HR并评估
+            return args, 2  # generate the predicted HR from LR and evaluate
         else:
-            parser.error("请提供正确的参数组合: 要么提供--hr和--pred，要么提供--lr、--hr和--model")
+            parser.error("provide a valid argument combination: either --hr and --pred, or --lr, --hr and --model")
 
-# --- 移植自 apply_superres_unet.py 的辅助函数 ---
+
+# --- helpers ported from apply_superres_unet.py ---
 
 def _align_and_filter_state_dict(model, state_dict):
-    """辅助函数：健壮的模型权重加载"""
+    """Robust model-weight loading helper."""
     model_state_dict = model.state_dict()
     filtered_state_dict = {}
     for k, v in state_dict.items():
@@ -263,8 +260,9 @@ def _align_and_filter_state_dict(model, state_dict):
                 filtered_state_dict[k] = v
     return filtered_state_dict
 
+
 def load_model(model_path, device):
-    """加载模型，并自动读取训练配置参数 (移植自 apply_superres_unet.py)"""
+    """Load a model and read its training config (ported from apply_superres_unet.py)."""
     import warnings
     import inspect
     import models.unet as unet_mod
@@ -304,18 +302,18 @@ def load_model(model_path, device):
             downsample_method = config.get('downsample_method', 'skip')
             model_config = config.get('model_config', {})
             dropout_rate = model_config.get('dropout_rate', config.get('dropout_rate', 0.0))
-            
-            # BBDM Config
+
+            # BBDM config
             try: from config import USE_BBDM as USE_BBDM_CFG
             except Exception: USE_BBDM_CFG = False
             use_bbdm = bool(config.get('use_bbdm', USE_BBDM_CFG))
             bbdm_model_mean_type = config.get('bbdm_model_mean_type', 'epsilon')
             bbdm_model_var_type = config.get('bbdm_model_var_type', 'fixed_small')
-            
+
             timesteps = config.get('diffusion_timesteps', config.get('timesteps', 1000))
             beta_schedule = config.get('beta_schedule', 'cosine')
 
-            print(f"加载模型配置: SR={sr_factor}x, Norm={norm_strategy}, BBDM={use_bbdm}")
+            print(f"loaded model config: SR={sr_factor}x, norm={norm_strategy}, BBDM={use_bbdm}")
 
             _patch_gaussian_diffusion_kwargs_compat()
             model = DiffusionSuperResolution(
@@ -335,13 +333,14 @@ def load_model(model_path, device):
             except RuntimeError:
                 filtered_sd = _align_and_filter_state_dict(model, state_dict)
                 model.load_state_dict(filtered_sd, strict=False)
-                print("使用兼容模式加载权重")
+                print("loaded weights in compatibility mode")
 
             return model, norm_strategy, global_scale_factor, sr_factor, downsample_method, file_log_params, global_norm_from_ckpt
-            
+
         except Exception as e:
-            print(f"加载模型时出错: {str(e)}")
+            print(f"error loading model: {str(e)}")
             return None, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, DOWNSAMPLE_FACTOR, 'skip', {}, None
+
 
 def compute_global_minmax(lr_cube, mask_thr=1e-6, high_clip=99.5):
     vals = lr_cube[lr_cube > mask_thr]
@@ -350,6 +349,7 @@ def compute_global_minmax(lr_cube, mask_thr=1e-6, high_clip=99.5):
     vmax = float(np.percentile(vals, high_clip))
     if vmax <= vmin: vmax = vmin + 1.0
     return vmin, vmax
+
 
 def load_global_norm_json(path="global_norm_params.json"):
     if not os.path.isfile(path): return None
@@ -360,7 +360,7 @@ def load_global_norm_json(path="global_norm_params.json"):
 
 
 def _resolve_r_export_anchor(source_path):
-    """将 .npy/.RData/_metadata.csv/_mz.txt 入口归一为可读 anchor。"""
+    """Normalize a .npy/.RData/_metadata.csv/_mz.txt entry to a readable anchor."""
     p = os.path.abspath(source_path)
     lower = p.lower()
 
@@ -377,8 +377,8 @@ def _resolve_r_export_anchor(source_path):
     return p
 
 
-def load_cube_from_source(source_path, reference_mzs, source_name="输入"):
-    """统一加载 imzML 或 R 导出入口（.npy/.RData/_metadata.csv/_mz.txt）。"""
+def load_cube_from_source(source_path, reference_mzs, source_name="input"):
+    """Load an imzML file or an R-exported entry (.npy/.RData/_metadata.csv/_mz.txt)."""
     if not source_path:
         return None, 0, 0, None
 
@@ -392,11 +392,12 @@ def load_cube_from_source(source_path, reference_mzs, source_name="输入"):
     anchor = _resolve_r_export_anchor(src)
     cube, h, w = load_r_processed_data(anchor, target_mzs=reference_mzs, mz_tolerance=MZ_TOLERANCE)
     if cube is None:
-        print(f"{source_name} 加载失败: {src}")
-        print("支持 .imzML，或 R 导出后的 .npy/.RData/_metadata.csv/_mz.txt 入口。")
+        print(f"{source_name} load failed: {src}")
+        print("supported: .imzML, or R-exported .npy/.RData/_metadata.csv/_mz.txt entry.")
         return None, 0, 0, src
 
     return cube, h, w, anchor
+
 
 def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                          downsample_method='skip',
@@ -408,17 +409,18 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                          eta=None,
                          allow_norm_fallback=False,
                          global_norm=None):
-    """整图推理：批量按通道归一化并重建 (移植自 apply_superres_unet.py)"""
+    """Whole-image inference: per-channel normalization + batched reconstruction
+    (ported from apply_superres_unet.py)."""
     if downsample_factor is None: downsample_factor = DOWNSAMPLE_FACTOR
     if norm_strategy is None: norm_strategy = NORM_STRATEGY
     if global_scale_factor is None: global_scale_factor = GLOBAL_SCALE_FACTOR
-   
+
     if hasattr(model, "update_sr_factor"):
         current_factor = getattr(model, 'sr_factor', None)
         if current_factor != downsample_factor:
             model.update_sr_factor(downsample_factor)
             model.to(device).eval()
-    
+
     is_diffusion_model = isinstance(model, DiffusionSuperResolution)
     sampling_steps_use = sampling_steps if sampling_steps is not None else DIFFUSION_SAMPLING_STEPS
     eta_use = eta if eta is not None else DIFFUSION_ETA
@@ -434,7 +436,7 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
     hr_w_padded = w_padded * downsample_factor
     hr_cube = np.zeros((hr_h_padded, hr_w_padded, c), dtype=np.float32)
 
-    # 预计算归一化参数
+    # precompute the normalization parameters
     norm_ctx = {'strategy': norm_strategy, 'eps': 1e-8}
     if norm_strategy == 'log_unified_diffusion_norm':
         file_max = float(np.percentile(lr_cube, LOG_HIGH_CLIP))
@@ -443,7 +445,7 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
             train_log_max = global_norm['log_unified']['global_log_max']
         else:
             train_log_max = np.log(file_max + 1.0 + 1e-8)
-        
+
         current_file_max_log = np.log(file_max + 1.0 + 1e-8)
         final_max_log = max(train_log_max, current_file_max_log) * 1.05
         norm_ctx['log_max'] = final_max_log
@@ -451,11 +453,11 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
         vals = lr_cube[lr_cube > MSI_ZERO_MASK_THRESHOLD]
         file_linear_p = float(np.percentile(vals, float(FILEWISE_GLOBAL_SCALE_HIGH_CLIP))) if vals.size > 0 else 1.0
         file_sqrt = float(max(FILEWISE_GLOBAL_SCALE_MIN, np.sqrt(max(file_linear_p, 0.0))))
-        
+
         trained_sqrt = None
         if global_norm and 'sqrt_unified' in global_norm:
             trained_sqrt = global_norm['sqrt_unified'].get('global_sqrt_max')
-            
+
         if ENABLE_FILEWISE_GLOBAL_SCALE:
             norm_ctx['sqrt_max'] = file_sqrt
         elif trained_sqrt is None:
@@ -464,12 +466,12 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
             norm_ctx['sqrt_max'] = trained_sqrt
 
     CHANNEL_BATCH_SIZE = INFERENCE_CHANNEL_BATCH_SIZE
-    for batch_start in tqdm(range(0, c, CHANNEL_BATCH_SIZE), desc=f"处理通道批次"):
+    for batch_start in tqdm(range(0, c, CHANNEL_BATCH_SIZE), desc=f"processing channel batches"):
         batch_end = min(batch_start + CHANNEL_BATCH_SIZE, c)
         batch_channels = range(batch_start, batch_end)
         batch_inputs, batch_denorm_params, batch_has_data = [], [], []
         batch_raw_sums = []
-        
+
         for channel_idx in batch_channels:
             channel_image = padded_lr_cube[:, :, channel_idx]
             batch_raw_sums.append(float(channel_image.sum()))
@@ -477,11 +479,11 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
             active_ratio = float(lr_mask.mean())
             has_data = (float(channel_image.max()) > MSI_ZERO_MASK_THRESHOLD) and (active_ratio >= INFERENCE_EMPTY_CHANNEL_MIN_ACTIVE_RATIO)
             batch_has_data.append(has_data)
-           
+
             if not has_data:
                 batch_inputs.append(None); batch_denorm_params.append(None)
                 continue
-               
+
             input_tensor = torch.from_numpy(channel_image.astype(np.float32)).unsqueeze(0).unsqueeze(0)
             denorm_params = None
 
@@ -498,14 +500,14 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                 input_tensor = torch.clamp(v * 2 - 1, -1, 1).float()
                 denorm_params = ('log_unified', norm_ctx['log_max'], norm_ctx['eps'])
             else:
-                # Fallback MinMax
+                # fallback min-max
                 mn = float(input_tensor.min()); mx = float(input_tensor.max())
                 v = (input_tensor - mn)/(mx - mn + 1e-8)
                 input_tensor = torch.clamp(v*2 - 1, -1, 1).float()
                 denorm_params = ('minmax', mn, mx)
-                
+
             batch_inputs.append(input_tensor); batch_denorm_params.append(denorm_params)
-        
+
         if any(inp is not None for inp in batch_inputs):
             with torch.no_grad():
                 valid_inputs = [inp for inp in batch_inputs if inp is not None]
@@ -518,7 +520,7 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                     verbose=False,
                     target_hr_size=(hr_h_padded, hr_w_padded),
                 ).float().cpu()
-                
+
                 bidx = 0
                 for ci, has_data in enumerate(batch_has_data):
                     if not has_data: continue
@@ -526,7 +528,7 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                     raw_out = hr_norm[bidx, 0]
                     out_norm = torch.clamp(raw_out, -1.0, 1.0)
                     tag = denorm_params[0] if denorm_params else None
-                    
+
                     if tag == 'global_scale':
                         _, s_max = denorm_params
                         out01 = (out_norm + 1.0) * 0.5
@@ -537,9 +539,9 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                         out_int = torch.exp(out01 * log_max) - 1.0 - eps
                         out_int = torch.clamp(out_int, min=0.0)
                     else:
-                        out_int = torch.clamp(out_norm, min=0.0) # Fallback
-                    
-                    # 强度校准
+                        out_int = torch.clamp(out_norm, min=0.0)  # fallback
+
+                    # intensity calibration
                     if ENABLE_INTENSITY_CALIBRATION and batch_inputs[ci] is not None:
                         try:
                             lr_sum = batch_raw_sums[ci]
@@ -550,62 +552,62 @@ def apply_model_to_image(model, lr_cube, patch_size, step, batch_size, device,
                             elif ratio <= 0.5: out_int = out_int * min(1.0 / (ratio + 1e-8), 5.0)
                             elif ratio >= 2.0: out_int = out_int / ratio
                         except Exception: pass
-                        
+
                     hr_cube[..., batch_start + ci] = out_int.numpy()
                     bidx += 1
-        
+
         if (batch_start // CHANNEL_BATCH_SIZE) % 10 == 0:
             if torch.cuda.is_available(): torch.cuda.empty_cache()
             gc.collect()
-            
+
     return hr_cube[0:h_orig * downsample_factor, 0:w_orig * downsample_factor, :]
 
+
 def calculate_image_quality_score(image, method='intensity'):
-    """
-    计算单张离子图像的质量分数，用于排序。
-    """
-    if image is None: 
+    """Quality score of a single ion image, used for ranking."""
+    if image is None:
         return 0.0
-    
+
     total_intensity = np.sum(image)
-    
+
     if method == 'intensity':
         return total_intensity
-        
+
     elif method == 'structure':
         threshold = np.max(image) * 0.01
         binary_mask = image > threshold
         pixel_count = np.sum(binary_mask)
-        
+
         if pixel_count == 0:
             return 0.0
-            
+
         labeled_mask, num_components = ndimage.label(binary_mask, structure=ndimage.generate_binary_structure(2, 1))
-        
+
         if num_components == 0:
             return 0.0
-            
+
         component_sizes = ndimage.sum(binary_mask, labeled_mask, range(1, num_components + 1))
         max_component_size = np.max(component_sizes) if len(component_sizes) > 0 else 0
-        
+
         connectivity_ratio = max_component_size / (pixel_count + 1e-8)
         score = total_intensity * connectivity_ratio
         return score
-    
+
     return 0.0
 
+
 def calculate_metrics(original, prediction, mask=None):
-    """
-    根据配置计算图像质量指标。
-    - legacy_masked: 原有 masked 评估口径
-    - mosr: MOSR/BasicSR 口径（全图 + p分位热点移除 + 255域PSNR/SSIM）
+    """Compute image-quality metrics according to EVAL_PROTOCOL.
+
+    - legacy_masked: the original masked evaluation.
+    - mosr: MOSR/BasicSR convention (whole image + p-percentile hotspot removal + [0,255] PSNR/SSIM).
     """
     global _lpips_error_message, _niqe_error_message
     original = np.asarray(original, dtype=np.float64)
     prediction = np.asarray(prediction, dtype=np.float64)
-    
+
     if original.shape != prediction.shape:
-        raise ValueError("original 和 prediction 的形状必须相同")
+        raise ValueError("original and prediction must have the same shape")
 
     protocol = str(EVAL_PROTOCOL).strip().lower()
     if protocol == 'mosr':
@@ -698,12 +700,12 @@ def calculate_metrics(original, prediction, mask=None):
         except Exception:
             pcc_value = 0.0
 
-    # === LPIPS (Learned Perceptual Image Patch Similarity) ===
-    lpips_value = -1.0  # -1 表示未计算
+    # LPIPS (learned perceptual image patch similarity)
+    lpips_value = -1.0  # -1 means not computed
     try:
         lpips_net, lpips_ok = _get_lpips_model('cpu')
         if lpips_ok and lpips_net is not None:
-            # LPIPS 官方输入范围为 [-1, 1]，且小图会在深层下采样时报错。
+            # LPIPS expects [-1, 1]; tiny images break the deep downsampling
             a_lp = _prepare_metric_tensor(pred_norm_01, min_size=32, to_minus_one_to_one=True)
             b_lp = _prepare_metric_tensor(orig_norm_01, min_size=32, to_minus_one_to_one=True)
             with torch.no_grad():
@@ -711,27 +713,27 @@ def calculate_metrics(original, prediction, mask=None):
             if np.isfinite(lpips_raw) and lpips_raw >= 0:
                 lpips_value = lpips_raw
             else:
-                _warn_metric_runtime("LPIPS", f"计算结果无效: {lpips_raw}")
+                _warn_metric_runtime("LPIPS", f"invalid result: {lpips_raw}")
     except Exception as e:
-        _lpips_error_message = f"运行时错误: {e}"
+        _lpips_error_message = f"runtime error: {e}"
         _warn_metric_runtime("LPIPS", _lpips_error_message)
         lpips_value = -1.0
 
-    # === NIQE (Natural Image Quality Evaluator, 无参考指标，越低越好) ===
-    niqe_value = -1.0  # -1 表示未计算
+    # NIQE (no-reference; lower is better)
+    niqe_value = -1.0  # -1 means not computed
     try:
         niqe_net, niqe_ok = _get_niqe_model('cpu')
         if niqe_ok and niqe_net is not None:
-            # NIQE 对小图敏感，统一上采样到至少 96x96 保证可计算性。
+            # NIQE is sensitive to small images; upsample to at least 96x96
             pred_t = _prepare_metric_tensor(pred_norm_01, min_size=96, to_minus_one_to_one=False)
             with torch.no_grad():
                 niqe_raw = float(niqe_net(pred_t).item())
             if np.isfinite(niqe_raw):
                 niqe_value = niqe_raw
             else:
-                _warn_metric_runtime("NIQE", f"计算结果无效: {niqe_raw}")
+                _warn_metric_runtime("NIQE", f"invalid result: {niqe_raw}")
     except Exception as e:
-        _niqe_error_message = f"运行时错误: {e}"
+        _niqe_error_message = f"runtime error: {e}"
         _warn_metric_runtime("NIQE", _niqe_error_message)
         niqe_value = -1.0
 
@@ -745,24 +747,21 @@ def calculate_metrics(original, prediction, mask=None):
         'niqe': niqe_value
     }
 
+
 def evaluate_hr_cube(hr_cube, original_hr_cube=None, use_top_k=None, top_k_num=None):
-    """
-    评估HR图像立方体质量。
-    hr_cube: 预测值
-    original_hr_cube: 真值 (Ground Truth)
-    """
+    """Evaluate an HR ion-image cube. hr_cube = prediction, original_hr_cube = ground truth."""
     if original_hr_cube is None:
         return {}
-    
+
     h, w, c = hr_cube.shape
     orig_h, orig_w, orig_c = original_hr_cube.shape
-    
+
     if h != orig_h or w != orig_w or c != orig_c:
-        print(f"警告：裁剪维度以匹配: ({h}x{w}x{c}) vs ({orig_h}x{orig_w}x{orig_c})")
+        print(f"warning: cropping to align: ({h}x{w}x{c}) vs ({orig_h}x{orig_w}x{orig_c})")
         min_h, min_w, min_c = min(h, orig_h), min(w, orig_w), min(c, orig_c)
         hr_cube = hr_cube[:min_h, :min_w, :min_c]
         original_hr_cube = original_hr_cube[:min_h, :min_w, :min_c]
-    
+
     h, w, c = hr_cube.shape
     detailed_results = []
 
@@ -771,24 +770,24 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, use_top_k=None, top_k_num=N
     if top_k_num is None:
         top_k_num = int(EVAL_TOP_K_NUM)
 
-    print(f"开始评估 {c} 个通道 (筛选模式: {EVAL_SORT_METRIC if use_top_k else 'ALL'})...")
-    print(f"评估协议: {EVAL_PROTOCOL} (MOSR热点分位={EVAL_MOSR_HOTSPOT_PERCENTILE})")
+    print(f"evaluating {c} channels (selection: {EVAL_SORT_METRIC if use_top_k else 'ALL'})...")
+    print(f"protocol: {EVAL_PROTOCOL} (MOSR hotspot percentile={EVAL_MOSR_HOTSPOT_PERCENTILE})")
 
-    for i in tqdm(range(c), desc="计算指标"):
+    for i in tqdm(range(c), desc="computing metrics"):
         hr_channel = hr_cube[:, :, i]
         orig_channel = original_hr_cube[:, :, i]
-        
+
         ch_max = orig_channel.max()
         q_score = calculate_image_quality_score(orig_channel, method=EVAL_SORT_METRIC)
-        
+
         if ch_max <= 1e-6:
             metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0, 'pcc': 0.0, 'lpips': -1.0, 'niqe': -1.0}
             detailed_results.append({'metrics': metrics, 'quality_score': 0.0, 'channel_idx': i})
             continue
-            
+
         protocol = str(EVAL_PROTOCOL).strip().lower()
         if protocol == 'mosr':
-            # MOSR 口径：全图评估，不用前景 mask 过滤像素。
+            # MOSR convention: whole-image evaluation, no foreground mask
             metrics = calculate_metrics(orig_channel, hr_channel, mask=None)
         else:
             threshold = ch_max * 0.001
@@ -798,20 +797,20 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, use_top_k=None, top_k_num=N
                 metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0, 'pcc': 0.0, 'lpips': -1.0, 'niqe': -1.0}
             else:
                 metrics = calculate_metrics(orig_channel, hr_channel, mask)
-            
+
         detailed_results.append({
-            'metrics': metrics, 
-            'quality_score': q_score, 
+            'metrics': metrics,
+            'quality_score': q_score,
             'channel_idx': i
         })
 
     detailed_results.sort(key=lambda x: x['quality_score'], reverse=True)
-    
+
     total_valid = len([r for r in detailed_results if r['metrics']['psnr'] > 0])
-    
+
     if use_top_k:
         top_k = min(top_k_num, total_valid)
-        print(f"正在筛选 Top {top_k} (Total Valid: {total_valid}) 个最佳通道进行平均计算...")
+        print(f"selecting the Top {top_k} channels (total valid: {total_valid}) for averaging...")
         selected_results = detailed_results[:top_k]
         selection_tag = f"Top {top_k}"
     else:
@@ -823,7 +822,7 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, use_top_k=None, top_k_num=N
     lpips_count = 0
     niqe_count = 0
     final_channel_metrics = []
-    
+
     for item in selected_results:
         m = item['metrics']
         if m['psnr'] > 0:
@@ -842,7 +841,7 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, use_top_k=None, top_k_num=N
             m_out['quality_score'] = item['quality_score']
             final_channel_metrics.append(m_out)
             count += 1
-            
+
     if count > 0:
         for k in avg_metrics:
             if k in ('lpips', 'niqe'):
@@ -851,7 +850,7 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, use_top_k=None, top_k_num=N
         avg_metrics['lpips'] = avg_metrics['lpips'] / lpips_count if lpips_count > 0 else -1.0
         avg_metrics['niqe'] = avg_metrics['niqe'] / niqe_count if niqe_count > 0 else -1.0
 
-    print(f"评估完成。筛选范围: {selection_tag}, 实际计算通道数: {count}")
+    print(f"evaluation done. selection: {selection_tag}, channels computed: {count}")
 
     return {
         'type': 'full_comparison',
@@ -862,12 +861,13 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, use_top_k=None, top_k_num=N
         'selection_tag': selection_tag
     }
 
+
 def save_evaluation_csv(channel_metrics, reference_mzs, output_dir, suffix=None):
-    """保存详细评估结果到CSV"""
+    """Save detailed per-channel evaluation results to CSV."""
     suffix_tag = f"_{suffix}" if suffix else ""
     csv_path = os.path.join(output_dir, f'evaluation_details{suffix_tag}.csv')
-    print(f"正在保存详细评估结果到 CSV: {csv_path}")
-    
+    print(f"saving detailed evaluation to CSV: {csv_path}")
+
     try:
         with open(csv_path, 'w', newline='') as csvfile:
             fieldnames = ['Channel Index', 'm/z', 'PSNR', 'SSIM', 'PCC', 'LPIPS', 'NIQE', 'MAE', 'MSE', 'Quality Score']
@@ -877,7 +877,7 @@ def save_evaluation_csv(channel_metrics, reference_mzs, output_dir, suffix=None)
             for item in channel_metrics:
                 idx = item.get('channel_idx')
                 mz_val = reference_mzs[idx] if idx is not None and idx < len(reference_mzs) else 0.0
-                
+
                 writer.writerow({
                     'Channel Index': idx,
                     'm/z': f"{mz_val:.4f}",
@@ -890,12 +890,13 @@ def save_evaluation_csv(channel_metrics, reference_mzs, output_dir, suffix=None)
                     'MSE': f"{item['mse']:.6f}",
                     'Quality Score': f"{item.get('quality_score', 0):.4f}"
                 })
-        print(f"CSV 保存成功。")
+        print(f"CSV saved.")
     except Exception as e:
-        print(f"保存 CSV 失败: {e}")
+        print(f"failed to save CSV: {e}")
+
 
 def plot_channel_metrics(channel_metrics, output_dir, suffix=None):
-    """绘制指标分布图"""
+    """Draw the metric distribution figure."""
     psnr_all = [m['psnr'] for m in channel_metrics if m['psnr'] > 0]
     ssim_all = [m['ssim'] for m in channel_metrics if m['ssim'] is not None and m['ssim'] > 0]
     pcc_all = [m.get('pcc', 0) for m in channel_metrics if m['psnr'] > 0]
@@ -943,62 +944,62 @@ def plot_channel_metrics(channel_metrics, output_dir, suffix=None):
     plot_path = os.path.join(output_dir, f'channel_metrics{suffix_tag}.png')
     plt.savefig(plot_path, dpi=300, bbox_inches='tight')
     plt.close()
-    print(f"通道指标分析图已保存到: {plot_path}")
+    print(f"metric distribution figure saved to: {plot_path}")
 
 
 def print_eval_summary(title, eval_results):
     m = eval_results['average_metrics']
     print(f"{title}:")
-    print(f"  平均PSNR: {m['psnr']:.2f} dB")
-    print(f"  平均SSIM: {m['ssim']:.4f}")
-    print(f"  平均PCC:  {m.get('pcc', 0):.4f}")
+    print(f"  mean PSNR: {m['psnr']:.2f} dB")
+    print(f"  mean SSIM: {m['ssim']:.4f}")
+    print(f"  mean PCC:  {m.get('pcc', 0):.4f}")
     lpv = m.get('lpips', -1.0)
     if lpv >= 0:
-        print(f"  平均LPIPS: {lpv:.4f}")
+        print(f"  mean LPIPS: {lpv:.4f}")
     else:
-        print("  平均LPIPS: N/A")
+        print("  mean LPIPS: N/A")
         if _lpips_error_message:
-            print(f"    └─ LPIPS不可用原因: {_lpips_error_message}")
+            print(f"    └─ LPIPS unavailable: {_lpips_error_message}")
     nqv = m.get('niqe', -1.0)
     if nqv >= 0:
-        print(f"  平均NIQE:  {nqv:.4f}")
+        print(f"  mean NIQE:  {nqv:.4f}")
     else:
-        print("  平均NIQE:  N/A")
+        print("  mean NIQE:  N/A")
         if _niqe_error_message:
-            print(f"    └─ NIQE不可用原因: {_niqe_error_message}")
-    print(f"  平均MAE: {m['mae']:.6f}")
-    print(f"  平均MSE: {m['mse']:.6f}")
-    print(f"  有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}")
+            print(f"    └─ NIQE unavailable: {_niqe_error_message}")
+    print(f"  mean MAE: {m['mae']:.6f}")
+    print(f"  mean MSE: {m['mse']:.6f}")
+    print(f"  valid channels: {eval_results['valid_channels']}/{eval_results['total_channels']}")
 
 
 def _write_eval_block_to_file(fh, tag, ev):
     ma = ev['average_metrics']
     fh.write(f"[{tag}]\n")
-    fh.write(f"平均PSNR: {ma['psnr']:.4f} dB\n")
-    fh.write(f"平均SSIM: {ma['ssim']:.4f}\n")
-    fh.write(f"平均PCC:  {ma.get('pcc', 0):.4f}\n")
+    fh.write(f"mean PSNR: {ma['psnr']:.4f} dB\n")
+    fh.write(f"mean SSIM: {ma['ssim']:.4f}\n")
+    fh.write(f"mean PCC:  {ma.get('pcc', 0):.4f}\n")
     lpv = ma.get('lpips', -1.0)
     if lpv >= 0:
-        fh.write(f"平均LPIPS: {lpv:.4f}\n")
+        fh.write(f"mean LPIPS: {lpv:.4f}\n")
     else:
-        fh.write("平均LPIPS: N/A\n")
+        fh.write("mean LPIPS: N/A\n")
         if _lpips_error_message:
-            fh.write(f"LPIPS不可用原因: {_lpips_error_message}\n")
+            fh.write(f"LPIPS unavailable: {_lpips_error_message}\n")
     nqv = ma.get('niqe', -1.0)
     if nqv >= 0:
-        fh.write(f"平均NIQE:  {nqv:.4f}\n")
+        fh.write(f"mean NIQE:  {nqv:.4f}\n")
     else:
-        fh.write("平均NIQE:  N/A\n")
+        fh.write("mean NIQE:  N/A\n")
         if _niqe_error_message:
-            fh.write(f"NIQE不可用原因: {_niqe_error_message}\n")
-    fh.write(f"平均MAE: {ma['mae']:.6f}\n")
-    fh.write(f"平均MSE: {ma['mse']:.6f}\n")
-    fh.write(f"有效通道数: {ev['valid_channels']}/{ev['total_channels']}\n\n")
+            fh.write(f"NIQE unavailable: {_niqe_error_message}\n")
+    fh.write(f"mean MAE: {ma['mae']:.6f}\n")
+    fh.write(f"mean MSE: {ma['mse']:.6f}\n")
+    fh.write(f"valid channels: {ev['valid_channels']}/{ev['total_channels']}\n\n")
 
 
 def write_dual_eval_report(report_path, source_info_lines, eval_all, eval_top):
     with open(report_path, 'w') as f:
-        f.write("超分辨率/对比评估结果\n")
+        f.write("super-resolution / comparison evaluation\n")
         f.write("====================\n\n")
         for line in source_info_lines:
             f.write(f"{line}\n")
@@ -1006,99 +1007,88 @@ def write_dual_eval_report(report_path, source_info_lines, eval_all, eval_top):
         _write_eval_block_to_file(f, "All Valid", eval_all)
         _write_eval_block_to_file(f, f"Top-K: {eval_top['selection_tag']}", eval_top)
 
+
 def main():
     try:
-        # 解析参数并获取评估模式
         args, mode = parse_args()
-        
-        # 设置设备
+
         device = torch.device(args.device if torch.cuda.is_available() and args.device == 'cuda' else 'cpu')
-        print(f"使用设备: {device}")
-        
-        # 加载参考m/z
+        print(f"using device: {device}")
+
         reference_mzs = np.load(args.ref_mz)
-        print(f"加载了 {len(reference_mzs)} 个参考m/z值")
-        
-        if mode == 1:  # 比较两个文件
-            print("模式1: 直接比较 (Ground Truth vs Prediction/Comparison)")
-            
-            # 加载原始HR数据 (作为基准)
-            print(f"加载基准文件 (GT): {args.hr}")
-            hr_cube, hr_h, hr_w, hr_src = load_cube_from_source(args.hr, reference_mzs, source_name="基准GT")
+        print(f"loaded {len(reference_mzs)} reference m/z values")
+
+        if mode == 1:  # compare two files
+            print("mode 1: direct comparison (ground truth vs prediction)")
+
+            print(f"loading the reference file (GT): {args.hr}")
+            hr_cube, hr_h, hr_w, hr_src = load_cube_from_source(args.hr, reference_mzs, source_name="reference GT")
             if hr_cube is None:
-                print("基准文件加载失败，无法继续评估")
+                print("reference file load failed, cannot continue")
                 return
-            
-            # 加载预测HR数据 (作为待评估对象)
-            print(f"加载待评估文件 (Pred): {args.pred}")
-            pred_cube, pred_h, pred_w, pred_src = load_cube_from_source(args.pred, reference_mzs, source_name="待评估Pred")
+
+            print(f"loading the prediction file: {args.pred}")
+            pred_cube, pred_h, pred_w, pred_src = load_cube_from_source(args.pred, reference_mzs, source_name="prediction")
             if pred_cube is None:
-                print("待评估文件加载失败，无法继续评估")
+                print("prediction file load failed, cannot continue")
                 return
-            
-            # === 中心裁剪对齐 (Center Crop) ===
+
+            # center crop to align
             h_target = min(hr_h, pred_h)
             w_target = min(hr_w, pred_w)
-            
+
             if h_target != hr_h or w_target != hr_w:
-                print(f"裁剪基准文件: {hr_h}x{hr_w} -> {h_target}x{w_target}")
+                print(f"cropping reference: {hr_h}x{hr_w} -> {h_target}x{w_target}")
                 h_start = (hr_h - h_target) // 2
                 w_start = (hr_w - w_target) // 2
                 hr_cube = hr_cube[h_start : h_start + h_target, w_start : w_start + w_target, :]
-                
+
             if h_target != pred_h or w_target != pred_w:
-                print(f"裁剪待评估文件: {pred_h}x{pred_w} -> {h_target}x{w_target}")
+                print(f"cropping prediction: {pred_h}x{pred_w} -> {h_target}x{w_target}")
                 h_start = (pred_h - h_target) // 2
                 w_start = (pred_w - w_target) // 2
                 pred_cube = pred_cube[h_start : h_start + h_target, w_start : w_start + w_target, :]
-            
-            # 评估结果
-            print("开始评估...")
-            # 注意：evaluate_hr_cube(prediction, ground_truth)
-            # 这里 pred_cube 是待评估对象，hr_cube 是基准
+
+            print("evaluating...")
+            # note: evaluate_hr_cube(prediction, ground_truth)
             eval_all = evaluate_hr_cube(pred_cube, hr_cube, use_top_k=False)
             eval_top = evaluate_hr_cube(pred_cube, hr_cube, use_top_k=True, top_k_num=EVAL_TOP_K_NUM)
-            
-            # 生成报告
+
             os.makedirs(args.output_dir, exist_ok=True)
-            
-            print("\n===== 评估结果 =====")
+
+            print("\n===== evaluation results =====")
             print_eval_summary("All Valid", eval_all)
             print_eval_summary(eval_top.get('selection_tag', 'Top-K'), eval_top)
-            
-            # 保存 CSV（双报告）
+
             save_evaluation_csv(eval_all['channel_metrics'], reference_mzs, args.output_dir, suffix='all_valid')
             save_evaluation_csv(eval_top['channel_metrics'], reference_mzs, args.output_dir, suffix='topk')
-            
-            # 保存 Summary Text（双报告）
+
             write_dual_eval_report(
                 os.path.join(args.output_dir, "evaluation_summary.txt"),
                 [
-                    f"基准文件: {args.hr}",
-                    f"基准解析源: {hr_src}",
-                    f"待评文件: {args.pred}",
-                    f"待评解析源: {pred_src}",
+                    f"reference file: {args.hr}",
+                    f"reference source: {hr_src}",
+                    f"prediction file: {args.pred}",
+                    f"prediction source: {pred_src}",
                 ],
                 eval_all,
                 eval_top,
             )
-            
-            # 绘图（双报告）
+
             plot_channel_metrics(eval_all['channel_metrics'], args.output_dir, suffix='all_valid')
             plot_channel_metrics(eval_top['channel_metrics'], args.output_dir, suffix='topk')
-            
-            print(f"评估完成。结果已保存到: {args.output_dir}")
-            
-        elif mode == 2:  # 从LR生成预测HR并评估
-            print("模式2: 从LR生成预测HR并评估")
-            
-            # 加载模型 (Updated signature)
+
+            print(f"evaluation done. results saved to: {args.output_dir}")
+
+        elif mode == 2:  # generate the predicted HR from LR and evaluate
+            print("mode 2: generate the predicted HR from LR and evaluate")
+
             model, norm_strategy, global_scale_factor, sr_factor, downsample_method, file_log_params_trained, global_norm_ckpt = load_model(args.model, device)
             if model is None:
-                print("模型加载失败，无法继续评估")
+                print("model load failed, cannot continue")
                 return
-            
-            # 加载全局归一化参数
+
+            # load the global normalization parameters
             global_norm = global_norm_ckpt if global_norm_ckpt is not None else {}
             json_norm = None
             if args.model:
@@ -1106,28 +1096,25 @@ def main():
                 json_norm = load_global_norm_json(json_path)
             if not json_norm: json_norm = load_global_norm_json("global_norm_params.json")
             if json_norm: global_norm.update(json_norm)
-                
-            # 加载LR数据
-            print(f"加载LR数据: {args.lr}")
-            lr_cube, lr_h, lr_w, lr_src = load_cube_from_source(args.lr, reference_mzs, source_name="LR数据")
+
+            print(f"loading LR data: {args.lr}")
+            lr_cube, lr_h, lr_w, lr_src = load_cube_from_source(args.lr, reference_mzs, source_name="LR data")
             if lr_cube is None:
-                print("LR数据加载失败，无法继续评估")
+                print("LR data load failed, cannot continue")
                 return
-            
-            # 加载原始HR数据（作为评估基准）
-            print(f"加载原始HR数据: {args.hr}")
-            hr_cube, hr_h, hr_w, hr_src = load_cube_from_source(args.hr, reference_mzs, source_name="原始HR")
+
+            print(f"loading the original HR data: {args.hr}")
+            hr_cube, hr_h, hr_w, hr_src = load_cube_from_source(args.hr, reference_mzs, source_name="original HR")
             if hr_cube is None:
-                print("原始HR数据加载失败，无法继续评估")
+                print("original HR data load failed, cannot continue")
                 return
-            
-            # 检查尺寸是否匹配期望的下采样倍数
+
+            # check the expected downsample ratio
             if hr_h != lr_h * sr_factor or hr_w != lr_w * sr_factor:
-                print(f"警告: HR尺寸({hr_h}x{hr_w})不是LR尺寸({lr_h}x{lr_w})的{sr_factor}倍")
-            
-            # 从LR生成预测HR
-            print("使用模型生成超分辨率预测...")
-            batch_size = 16  
+                print(f"warning: HR size ({hr_h}x{hr_w}) is not {sr_factor}x LR size ({lr_h}x{lr_w})")
+
+            print("generating the super-resolution prediction...")
+            batch_size = 16
             pred_cube = apply_model_to_image(
                 model, lr_cube, PATCH_SIZE_LR, STEP_LR, batch_size, device,
                 downsample_factor=sr_factor,
@@ -1135,58 +1122,56 @@ def main():
                 global_scale_factor=global_scale_factor,
                 global_norm=global_norm
             )
-            
-            # === 中心裁剪对齐 (Center Crop) ===
+
+            # center crop to align
             h_target = min(hr_h, pred_cube.shape[0])
             w_target = min(hr_w, pred_cube.shape[1])
-            
+
             if h_target != hr_h or w_target != hr_w:
                 h_start = (hr_h - h_target) // 2
                 w_start = (hr_w - w_target) // 2
                 hr_cube = hr_cube[h_start : h_start + h_target, w_start : w_start + w_target, :]
-                
+
             if h_target != pred_cube.shape[0] or w_target != pred_cube.shape[1]:
                 h_start = (pred_cube.shape[0] - h_target) // 2
                 w_start = (pred_cube.shape[1] - w_target) // 2
                 pred_cube = pred_cube[h_start : h_start + h_target, w_start : w_start + w_target, :]
-            
-            # 评估结果
-            print("开始评估...")
+
+            print("evaluating...")
             eval_all = evaluate_hr_cube(pred_cube, hr_cube, use_top_k=False)
             eval_top = evaluate_hr_cube(pred_cube, hr_cube, use_top_k=True, top_k_num=EVAL_TOP_K_NUM)
-            
-            # 生成评估报告
+
             os.makedirs(args.output_dir, exist_ok=True)
             save_evaluation_csv(eval_all['channel_metrics'], reference_mzs, args.output_dir, suffix='all_valid')
             save_evaluation_csv(eval_top['channel_metrics'], reference_mzs, args.output_dir, suffix='topk')
             plot_channel_metrics(eval_all['channel_metrics'], args.output_dir, suffix='all_valid')
             plot_channel_metrics(eval_top['channel_metrics'], args.output_dir, suffix='topk')
 
-            print("\n===== 评估结果 =====")
+            print("\n===== evaluation results =====")
             print_eval_summary("All Valid", eval_all)
             print_eval_summary(eval_top.get('selection_tag', 'Top-K'), eval_top)
 
             write_dual_eval_report(
                 os.path.join(args.output_dir, "evaluation_summary.txt"),
                 [
-                    f"LR文件: {args.lr}",
-                    f"LR解析源: {lr_src}",
-                    f"原始HR文件: {args.hr}",
-                    f"原始HR解析源: {hr_src}",
-                    f"模型文件: {args.model}",
+                    f"LR file: {args.lr}",
+                    f"LR source: {lr_src}",
+                    f"original HR file: {args.hr}",
+                    f"original HR source: {hr_src}",
+                    f"model file: {args.model}",
                 ],
                 eval_all,
                 eval_top,
             )
-            
-            print(f"评估完成。All Valid 平均PSNR: {eval_all['average_metrics']['psnr']:.2f} dB, SSIM: {eval_all['average_metrics']['ssim']:.4f}")
-            
+
+            print(f"evaluation done. All Valid mean PSNR: {eval_all['average_metrics']['psnr']:.2f} dB, SSIM: {eval_all['average_metrics']['ssim']:.4f}")
+
     except Exception as e:
-        print(f"评估过程中发生错误: {e}")
+        print(f"error during evaluation: {e}")
         import traceback
         traceback.print_exc()
 
+
 if __name__ == "__main__":
-    # 导入仅在主函数中使用的模块
     from datetime import datetime
     main()

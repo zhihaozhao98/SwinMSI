@@ -1,4 +1,4 @@
-# 添加环境变量设置，解决OpenMP错误
+# set environment variables to avoid OpenMP errors
 import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 os.environ['OMP_NUM_THREADS'] = '1'
@@ -13,7 +13,7 @@ from tqdm import tqdm
 import gc
 from pyimzml.ImzMLParser import ImzMLParser
 from pyimzml.ImzMLWriter import ImzMLWriter
-# === 修改：导入 UNet 和 UNet_4x_Progressive ===
+# import UNet and UNet_4x_Progressive
 from models.unet import DiffusionSuperResolution, UNet, UNet_4x_Progressive
 from data_utils.imzml_processing import load_imzml_to_cube
 from data_utils.dataset import load_r_processed_data
@@ -29,37 +29,37 @@ from config import (
     ENABLE_INTENSITY_CALIBRATION, INTENSITY_CALIBRATION_MODE,
     EVAL_SORT_METRIC, EVAL_USE_TOP_K, EVAL_TOP_K_NUM,
     EVAL_PROTOCOL, EVAL_MOSR_HOTSPOT_PERCENTILE,
-    # === 新增：量纲对齐配置 ===
+    # dimension-alignment config
     ENABLE_AUTO_INTENSITY_ALIGNMENT,
     AUTO_INTENSITY_ALIGN_THRESHOLD,
     AUTO_INTENSITY_ALIGN_FACTOR,
     AUTO_INTENSITY_ALIGN_RESTORE_ON_SAVE,
-    # === 新增：文件级自适应 global_scale ===
+    # file-level adaptive global_scale
     ENABLE_FILEWISE_GLOBAL_SCALE,
     FILEWISE_GLOBAL_SCALE_HIGH_CLIP,
     FILEWISE_GLOBAL_SCALE_MIN,
-    # === 新增：推理严格锁定训练归一化 ===
+    # inference strictly locks the training normalization
     ALLOW_LOG_EXPAND,
     INFERENCE_MEMORY_CLEANUP_INTERVAL,
-    NORM_HEADROOM_SCALE, # 新增导入
-    DOWNSAMPLE_METHOD,  # 新增导入
+    NORM_HEADROOM_SCALE,
+    DOWNSAMPLE_METHOD,
     CHANNEL_SQRT_HIGH_CLIP,
-    # === 新增：推理后处理开关 ===
+    # inference post-processing switches
     INFERENCE_USE_SOFT_MASK_IN_INTENSITY,
     INFERENCE_USE_HARD_MASK_IN_NORM,
     INFERENCE_HARD_MASK_THRESHOLD,
     INFERENCE_NOISE_NORM_THRESHOLD,
-    # ✅ 新增：soft mask / clamp 控制
+    # soft mask / clamp control
     INFERENCE_SOFT_MASK_POWER,
     INFERENCE_CHANNEL_SQRT_CLAMP_MULT,
     INFERENCE_CHANNEL_SQRT_CLAMP_ENABLE,
     INFERENCE_CHANNEL_SQRT_CLAMP_BASE_USE_RAW_MAX,
-    # === 新增：后处理强度校正 ===
+    # post-processing intensity correction
     ENABLE_POST_INTENSITY_RESCALE,
     POST_INTENSITY_RESCALE_ALPHA,
     APPLY_GLOBAL_MEAN_INTENSITY_RESCALE,
     DATASET_NOISE_FLOOR,
-    # === [新增] Skip 物理一致性回填 ===
+    # skip physical-consistency back-fill
     INFERENCE_ENABLE_SKIP_REINJECT,
     INFERENCE_SKIP_REINJECT_ALPHA,
     USE_R_PROCESSED_DATA
@@ -67,9 +67,9 @@ from config import (
 import matplotlib.pyplot as plt
 import torch.nn as nn
 import scipy.ndimage as ndimage
-import csv  # 新增 import
+import csv
 
-# ================= LPIPS 懒加载单例 =================
+# ================= LPIPS lazy-loaded singleton =================
 _lpips_model = None
 _lpips_available = None
 _lpips_error_message = ""
@@ -79,17 +79,17 @@ _metric_warn_count = {"LPIPS": 0, "NIQE": 0}
 
 
 def _warn_metric_runtime(metric_name, message):
-    """打印有限次数的指标运行时警告，避免日志刷屏。"""
+    """Print a metric runtime warning a limited number of times to avoid log spam."""
     current = _metric_warn_count.get(metric_name, 0)
     if current < _METRIC_WARN_MAX:
         print(f"[{metric_name}] {message}")
         if current == _METRIC_WARN_MAX - 1:
-            print(f"[{metric_name}] 后续同类警告将省略")
+            print(f"[{metric_name}] further warnings of this kind will be omitted")
     _metric_warn_count[metric_name] = current + 1
 
 
 def _prepare_metric_tensor(img_01, min_size=32, to_minus_one_to_one=False):
-    """将 2D [0,1] 图像转为 (1,3,H,W)，必要时上采样到最小尺寸。"""
+    """Convert a 2D [0,1] image to (1,3,H,W), upsampling to a minimum size if needed."""
     arr = np.clip(np.asarray(img_01, dtype=np.float32), 0.0, 1.0)
     t = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0).float()
     h, w = int(t.shape[-2]), int(t.shape[-1])
@@ -103,7 +103,7 @@ def _prepare_metric_tensor(img_01, min_size=32, to_minus_one_to_one=False):
     return t
 
 def _get_lpips_model(device='cpu'):
-    """懒加载 LPIPS 模型（VGG），全局只加载一次。"""
+    """Lazily load the LPIPS model (VGG), only once globally."""
     global _lpips_model, _lpips_available, _lpips_error_message
     if _lpips_available is not None:
         return _lpips_model, _lpips_available
@@ -114,21 +114,27 @@ def _get_lpips_model(device='cpu'):
         _lpips_model.eval()
         _lpips_available = True
         _lpips_error_message = ""
-        print("LPIPS (VGG) 模型加载成功")
+        print("LPIPS (VGG) model loaded successfully")
     except Exception as e:
         _lpips_available = False
         _lpips_model = None
         _lpips_error_message = str(e)
-        print(f"LPIPS 不可用 (pip install lpips 可启用): {e}")
+        print(f"LPIPS unavailable (pip install lpips to enable): {e}")
     return _lpips_model, _lpips_available
 
-# ================= NIQE 懒加载单例 =================
+# ================= NIQE lazy-loaded singleton =================
 _niqe_model = None
 _niqe_available = None
 
 def _get_niqe_model(device='cpu'):
-    """懒加载 NIQE 无参考图像质量评估器（pyiqa），全局只加载一次。"""
+    """Lazily load the NIQE no-reference image-quality assessor (pyiqa), only once globally."""
     global _niqe_model, _niqe_available, _niqe_error_message
+    # NIQE is disabled: it is a no-reference metric designed for natural images, and on single-channel MSI data
+    # it frequently triggers svd non-convergence (non-finite) errors and is meaningless for MSI. It is turned off;
+    # other metrics like LPIPS are unaffected. To re-enable, delete the three lines below.
+    _niqe_available = False
+    _niqe_model = None
+    _niqe_error_message = "NIQE disabled for MSI (not meaningful for single-channel data)"
     if _niqe_available is not None:
         return _niqe_model, _niqe_available
     try:
@@ -136,49 +142,49 @@ def _get_niqe_model(device='cpu'):
         _niqe_model = pyiqa.create_metric('niqe', device=device)
         _niqe_available = True
         _niqe_error_message = ""
-        print("NIQE (pyiqa) 模型加载成功")
+        print("NIQE (pyiqa) model loaded successfully")
     except Exception as e:
         _niqe_available = False
         _niqe_model = None
         _niqe_error_message = str(e)
-        print(f"NIQE 不可用 (pip install pyiqa 可启用): {e}")
+        print(f"NIQE unavailable (pip install pyiqa to enable): {e}")
     return _niqe_model, _niqe_available
 
-# --- 配置参数 ---
-OVERLAP_FACTOR = 0.75  # 修改: 增加重叠率以获得更好的融合效果 (建议 0.5 或 0.75)
-# === [修改] 使用 config 中的开关，而不是脚本内硬编码 ===
+# --- configuration parameters ---
+OVERLAP_FACTOR = 0.75  # higher overlap gives better blending (0.5 or 0.75 recommended)
+# use the switch from config instead of hardcoding it in the script
 ENABLE_SKIP_REINJECT = bool(INFERENCE_ENABLE_SKIP_REINJECT)
 SKIP_REINJECT_ALPHA = float(INFERENCE_SKIP_REINJECT_ALPHA)
 USE_TILED_FUSION_FOR_SMALL_IMAGES = False
 
-# 强制下限，避免过小造成拼接不平滑
+# enforce a lower bound so stitching stays smooth
 if OVERLAP_FACTOR < 0.5:
-	print(f"[Warning] OVERLAP_FACTOR={OVERLAP_FACTOR} 太小，自动限定为 0.5 以保证 Hann 加权融合效果")
+	print(f"[Warning] OVERLAP_FACTOR={OVERLAP_FACTOR} is too small; clamped to 0.5 to keep Hann-weighted blending effective")
 	OVERLAP_FACTOR = 0.5
-STEP_LR = int(PATCH_SIZE_LR * (1 - OVERLAP_FACTOR))  # 步长更大，推理时更快
+STEP_LR = int(PATCH_SIZE_LR * (1 - OVERLAP_FACTOR))  # larger stride, faster inference
 
-# 添加m/z值binning函数
+# m/z binning function
 def bin_mzs(mz_array, bin_width=0.01):
     """
-    对m/z值进行binning处理，减少唯一值数量
+    Bin the m/z values to reduce the number of unique values.
     
     Args:
-        mz_array: m/z值数组
-        bin_width: bin宽度(Da)，默认为0.01 Da
+        mz_array: array of m/z values
+        bin_width: bin width (Da), default 0.01 Da
         
     Returns:
-        binning后的m/z值数组
+        binned m/z value array
     """
     return np.round(mz_array / bin_width) * bin_width
 
-# 新增函数：保存详细评估结果到CSV
+# save detailed evaluation results to CSV
 def save_evaluation_csv(channel_metrics, reference_mzs, output_path, suffix=None):
     """
-    保存详细的通道评估指标到CSV文件，包含m/z值
+    Save per-channel evaluation metrics (including m/z) to a CSV file.
     """
     suffix_tag = f"_{suffix}" if suffix else ""
     csv_path = output_path.replace('.imzML', f'_evaluation_details{suffix_tag}.csv')
-    print(f"正在保存详细评估结果到 CSV: {csv_path}")
+    print(f"saving detailed evaluation results to CSV: {csv_path}")
     
     try:
         with open(csv_path, 'w', newline='') as csvfile:
@@ -188,7 +194,7 @@ def save_evaluation_csv(channel_metrics, reference_mzs, output_path, suffix=None
             writer.writeheader()
             for item in channel_metrics:
                 idx = item.get('channel_idx')
-                # 确保 idx 有效
+                # ensure idx is valid
                 mz_val = reference_mzs[idx] if idx is not None and idx < len(reference_mzs) else 0.0
                 lpips_val = item.get('lpips', -1.0)
                 niqe_val = item.get('niqe', -1.0)
@@ -205,204 +211,204 @@ def save_evaluation_csv(channel_metrics, reference_mzs, output_path, suffix=None
                     'MSE': f"{item['mse']:.6f}",
                     'Quality Score': f"{item.get('quality_score', 0):.4f}"
                 })
-        print(f"CSV 保存成功。")
+        print(f"CSV saved successfully.")
     except Exception as e:
-        print(f"保存 CSV 失败: {e}")
+        print(f"failed to save CSV: {e}")
 
 def print_eval_summary(title, eval_results):
     m = eval_results['average_metrics']
     print(f"{title}:")
-    print(f"  平均PSNR: {m['psnr']:.2f} dB")
-    print(f"  平均SSIM: {m['ssim']:.4f}")
-    print(f"  平均PCC:  {m.get('pcc', 0):.4f}")
+    print(f"  mean PSNR: {m['psnr']:.2f} dB")
+    print(f"  mean SSIM: {m['ssim']:.4f}")
+    print(f"  mean PCC:  {m.get('pcc', 0):.4f}")
     lpv = m.get('lpips', -1.0)
     if lpv >= 0:
-        print(f"  平均LPIPS: {lpv:.4f}")
+        print(f"  mean LPIPS: {lpv:.4f}")
     else:
-        print("  平均LPIPS: N/A")
+        print("  mean LPIPS: N/A")
         if _lpips_error_message:
-            print(f"    └─ LPIPS不可用原因: {_lpips_error_message}")
+            print(f"    └─ LPIPS unavailable reason: {_lpips_error_message}")
     nqv = m.get('niqe', -1.0)
     if nqv >= 0:
-        print(f"  平均NIQE:  {nqv:.4f}")
+        print(f"  mean NIQE:  {nqv:.4f}")
     else:
-        print("  平均NIQE:  N/A")
+        print("  mean NIQE:  N/A")
         if _niqe_error_message:
-            print(f"    └─ NIQE不可用原因: {_niqe_error_message}")
-    print(f"  平均MAE: {m['mae']:.6f}")
-    print(f"  平均MSE: {m['mse']:.6f}")
-    print(f"  有效通道数: {eval_results['valid_channels']}/{eval_results['total_channels']}")
+            print(f"    └─ NIQE unavailable reason: {_niqe_error_message}")
+    print(f"  mean MAE: {m['mae']:.6f}")
+    print(f"  mean MSE: {m['mse']:.6f}")
+    print(f"  valid channels: {eval_results['valid_channels']}/{eval_results['total_channels']}")
 
 def _write_eval_block_to_file(fh, tag, ev):
-    """将评估结果块写入文件句柄"""
+    """Write an evaluation-result block to a file handle."""
     ma = ev['average_metrics']
     fh.write(f"[{tag}]\n")
-    fh.write(f"平均PSNR: {ma['psnr']:.4f} dB\n")
-    fh.write(f"平均SSIM: {ma['ssim']:.4f}\n")
-    fh.write(f"平均PCC:  {ma.get('pcc', 0):.4f}\n")
+    fh.write(f"mean PSNR: {ma['psnr']:.4f} dB\n")
+    fh.write(f"mean SSIM: {ma['ssim']:.4f}\n")
+    fh.write(f"mean PCC:  {ma.get('pcc', 0):.4f}\n")
     lpv = ma.get('lpips', -1.0)
     if lpv >= 0:
-        fh.write(f"平均LPIPS: {lpv:.4f}\n")
+        fh.write(f"mean LPIPS: {lpv:.4f}\n")
     else:
-        fh.write("平均LPIPS: N/A\n")
+        fh.write("mean LPIPS: N/A\n")
         if _lpips_error_message:
-            fh.write(f"LPIPS不可用原因: {_lpips_error_message}\n")
+            fh.write(f"LPIPS unavailable reason: {_lpips_error_message}\n")
     nqv = ma.get('niqe', -1.0)
     if nqv >= 0:
-        fh.write(f"平均NIQE:  {nqv:.4f}\n")
+        fh.write(f"mean NIQE:  {nqv:.4f}\n")
     else:
-        fh.write("平均NIQE:  N/A\n")
+        fh.write("mean NIQE:  N/A\n")
         if _niqe_error_message:
-            fh.write(f"NIQE不可用原因: {_niqe_error_message}\n")
-    fh.write(f"平均MAE: {ma['mae']:.6f}\n")
-    fh.write(f"平均MSE: {ma['mse']:.6f}\n")
-    fh.write(f"有效通道数: {ev['valid_channels']}/{ev['total_channels']}\n\n")
+            fh.write(f"NIQE unavailable reason: {_niqe_error_message}\n")
+    fh.write(f"mean MAE: {ma['mae']:.6f}\n")
+    fh.write(f"mean MSE: {ma['mse']:.6f}\n")
+    fh.write(f"valid channels: {ev['valid_channels']}/{ev['total_channels']}\n\n")
 
 def write_dual_eval_report(eval_output_path, source_path, output_path, eval_all, eval_top):
     with open(eval_output_path, 'w') as f:
-        f.write("超分辨率重建评估结果\n")
+        f.write("super-resolution reconstruction evaluation results\n")
         f.write("====================\n\n")
-        f.write(f"原始HR文件: {source_path}\n")
-        f.write(f"重建HR文件: {output_path}\n\n")
+        f.write(f"original HR file: {source_path}\n")
+        f.write(f"reconstructed HR file: {output_path}\n\n")
 
         _write_eval_block_to_file(f, "All Valid", eval_all)
         _write_eval_block_to_file(f, f"Top-K: {eval_top['selection_tag']}", eval_top)
 
-# --- 其他函数和主程序 ---
+# --- other functions and the main program ---
 def parse_args():
-    parser = argparse.ArgumentParser(description='应用训练好的U-Net模型进行超分辨率处理')
-    parser.add_argument('--input', type=str, required=False, help='输入低分辨率imzML文件路径')
-    parser.add_argument('--output', type=str, required=False, help='输出高分辨率imzML文件路径')
-    parser.add_argument('--model', type=str, required=False, help='训练好的模型路径')
-    parser.add_argument('--ref_mz', type=str, required=False, help='参考m/z数组文件路径')
-    parser.add_argument('--batch_size', type=int, default=64, help='推理批次大小')
-    parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'], help='使用设备')
-    parser.add_argument('--bin_width', type=float, default=0.01, help='m/z值binning宽度(Da)')
-    parser.add_argument('--max_mzs', type=int, default=10000, help='最大处理的m/z值数量')
+    parser = argparse.ArgumentParser(description='apply a trained U-Net model for super-resolution')
+    parser.add_argument('--input', type=str, required=False, help='input low-resolution imzML file path')
+    parser.add_argument('--output', type=str, required=False, help='output high-resolution imzML file path')
+    parser.add_argument('--model', type=str, required=False, help='trained model path')
+    parser.add_argument('--ref_mz', type=str, required=False, help='reference m/z array file path')
+    parser.add_argument('--batch_size', type=int, default=64, help='inference batch size')
+    parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'], help='device to use')
+    parser.add_argument('--bin_width', type=float, default=0.01, help='m/z binning width (Da)')
+    parser.add_argument('--max_mzs', type=int, default=10000, help='maximum number of m/z values to process')
     parser.add_argument('--scale_factor', type=int, default=DOWNSAMPLE_FACTOR, 
-                      help=f'放大倍数 (默认: {DOWNSAMPLE_FACTOR})')
+                      help=f'upscale factor (default: {DOWNSAMPLE_FACTOR})')
     
-    # 手动指定global_max_log参数
+    # manually specify the global_max_log parameter
     parser.add_argument('--global_max_log', type=float, default=None,
-                      help='手动指定训练时的global_max_log值（用于log_unified_diffusion_norm归一化）')
-    # === 新增：采样与归一化严格模式开关 ===
+                      help='manually specify the training global_max_log (for log_unified_diffusion_norm)')
+    # sampling and strict-normalization switches
     parser.add_argument('--sampling_steps', type=int, default=None,
-                        help='覆盖扩散采样步数（默认使用配置 DIFFUSION_SAMPLING_STEPS）')
+                        help='override the diffusion sampling steps (defaults to DIFFUSION_SAMPLING_STEPS)')
     parser.add_argument('--eta', type=float, default=None,
-                        help='覆盖DDIM的eta（默认使用配置 DIFFUSION_ETA）')
+                        help='override the DDIM eta (defaults to DIFFUSION_ETA)')
     parser.add_argument('--sampler', type=str, default='ddim', choices=['ddim', 'ddpm', 'direct'],
-                        help='采样模式：ddim(默认), ddpm, direct(单步直接预测,诊断用)')
+                        help='sampling mode: ddim (default), ddpm, direct (single-step direct prediction, for diagnostics)')
     parser.add_argument('--allow_norm_fallback', action='store_true',
-                        help='当模型权重缺少 file_log_params 时，允许回退使用当前LR数据估计的log范围')
+                        help='when the model weights lack file_log_params, allow falling back to a log range estimated from the current LR data')
     parser.add_argument('--eval_ref', type=str, default=None,
-                        help='可选：评估参考文件路径（支持 .imzML/.npy/.RData/_metadata.csv/_mz.txt）')
+                        help='optional: evaluation reference file path (.imzML/.npy/.RData/_metadata.csv/_mz.txt)')
     # =======================================
     
-    # 如果没有提供参数，则启用VSCode运行模式
+    # if no arguments are provided, enable VSCode run mode
     if len(sys.argv) == 1:
-        print("VSCode运行模式启动...")
-        print("将通过文件选择对话框选择所需文件")
+        print("starting VSCode run mode...")
+        print("files will be chosen via file dialogs")
         
-        # 打印配置信息
+        # print the config
         device = "cuda" if torch.cuda.is_available() else "cpu"
         print(f"Using device: {device}")
         PATCH_SIZE_HR = PATCH_SIZE_LR * DOWNSAMPLE_FACTOR
         STEP_HR = STEP_LR * DOWNSAMPLE_FACTOR
-        print(f"配置: PATCH_SIZE_LR={PATCH_SIZE_LR}, PATCH_SIZE_HR={PATCH_SIZE_HR}, STEP_LR={STEP_LR}, STEP_HR={STEP_HR}")
+        print(f"config: PATCH_SIZE_LR={PATCH_SIZE_LR}, PATCH_SIZE_HR={PATCH_SIZE_HR}, STEP_LR={STEP_LR}, STEP_HR={STEP_HR}")
         
-        # 创建一个临时的参数对象
+        # create a temporary args object
         args = parser.parse_args([])
         
-        # 设置默认设备和批次大小
+        # set the default device and batch size
         args.device = device
         args.batch_size = 64
-        # GUI 默认保持严格：不允许回退
+        # GUI defaults to strict: no fallback allowed
         args.allow_norm_fallback = False
         args.eval_ref = None
         
-        # 通过文件对话框选择文件
+        # choose files via dialogs
         root = Tk()
-        root.withdraw()  # 隐藏主窗口
+        root.withdraw()  # hide the main window
         
-        print("请选择输入的低分辨率imzML文件...")
-        args.input = filedialog.askopenfilename(title="选择输入的低分辨率imzML文件", 
-                                               filetypes=[("imzML文件", "*.imzML")])
+        print("please choose the input low-resolution imzML file...")
+        args.input = filedialog.askopenfilename(title="choose the input low-resolution imzML file", 
+                                               filetypes=[("imzML files", "*.imzML")])
         if not args.input:
-            print("未选择输入文件，程序退出")
+            print("no input file selected; exiting")
             sys.exit(0)
             
-        print("请选择输出的高分辨率imzML文件保存位置...")
-        args.output = filedialog.asksaveasfilename(title="选择输出的高分辨率imzML文件保存位置", 
-                                                  filetypes=[("imzML文件", "*.imzML")],
+        print("please choose where to save the output high-resolution imzML file...")
+        args.output = filedialog.asksaveasfilename(title="choose where to save the output high-resolution imzML file", 
+                                                  filetypes=[("imzML files", "*.imzML")],
                                                   defaultextension=".imzML")
         if not args.output:
-            print("未选择输出文件，程序退出")
+            print("no output file selected; exiting")
             sys.exit(0)
             
-        print("请选择训练好的模型文件...")
-        args.model = filedialog.askopenfilename(title="选择训练好的模型文件", 
-                                               filetypes=[("PyTorch模型", "*.pth")])
+        print("please choose the trained model file...")
+        args.model = filedialog.askopenfilename(title="choose the trained model file", 
+                                               filetypes=[("PyTorch models", "*.pth")])
         if not args.model:
-            print("未选择模型文件，程序退出")
+            print("no model file selected; exiting")
             sys.exit(0)
             
-        print("请选择参考m/z数组文件(.npy)...")
+        print("please choose the reference m/z array file (.npy)...")
         args.ref_mz = filedialog.askopenfilename(
-            title="选择参考m/z数组文件",
-            filetypes=[("NumPy数组", "*.npy")]
+            title="choose the reference m/z array file",
+            filetypes=[("NumPy arrays", "*.npy")]
         )
         if not args.ref_mz:
-            print("未选择参考m/z数组文件，程序退出")
+            print("no reference m/z array file selected; exiting")
             sys.exit(0)
             
-        print(f"已选择文件: \n输入: {args.input} \n输出: {args.output} \n模型: {args.model}")
+        print(f"selected files: \ninput: {args.input} \noutput: {args.output} \nmodel: {args.model}")
         if args.ref_mz:
-            print(f"参考m/z: {args.ref_mz}")
+            print(f"reference m/z: {args.ref_mz}")
         else:
-            print("将自动从输入文件提取所有m/z值")
+            print("all m/z values will be extracted from the input file automatically")
             
         root.destroy()
         return args
     else:
-        # 命令行模式
+        # command-line mode
         args = parser.parse_args()
         required_args = ['input', 'output', 'model', 'ref_mz']
         missing = [arg for arg in required_args if not getattr(args, arg)]
         if missing:
             missing_str = ', '.join(f'--{arg}' for arg in missing)
-            parser.error(f"以下参数是必需的: {missing_str}")
+            parser.error(f"the following arguments are required: {missing_str}")
         return args
 
 def top_pixel_locations(hr_cube, N=50):
     # hr_cube: (H, W, C)
-    pix_sums = hr_cube.sum(axis=2)   # 按像素总强度
+    pix_sums = hr_cube.sum(axis=2)   # total intensity per pixel
     flat_idx = np.argsort(pix_sums.ravel())[-N:]
     coords = [(int(i // hr_cube.shape[1]), int(i % hr_cube.shape[1])) for i in flat_idx]
     return coords
 
 def _align_and_filter_state_dict(model, state_dict):
     """
-    辅助函数：健壮的模型权重加载，处理 module 前缀和形状不匹配
+    Robust model-weight loading that handles the module prefix and shape mismatches.
     """
     model_state_dict = model.state_dict()
     filtered_state_dict = {}
     
-    # === [新增] 预先剔除已知的非训练统计量键 ===
-    # 这些键虽然在权重文件里，但不在模型结构中，可以直接忽略
+    # pre-remove known non-training statistic keys
+    # these keys are in the weights file but not in the model structure, so they can be ignored
     ignore_keys = ["global_sqrt_max", "global_max_intensity"]
     # ==========================================
 
     for k, v in state_dict.items():
-        # 1. 移除 DDP 可能产生的 module. 前缀
+        # 1. remove the module. prefix that DDP may add
         if k.startswith('module.'):
             k = k[7:]
             
-        # === [新增] 遇到忽略列表中的键，直接跳过 ===
+        # skip keys that are in the ignore list
         if k in ignore_keys:
             continue
         # ========================================
 
-        # 2. 只有当键存在且形状匹配时才加载
+        # 2. load only when the key exists and the shape matches
         if k in model_state_dict:
             if v.shape == model_state_dict[k].shape:
                 filtered_state_dict[k] = v
@@ -412,7 +418,7 @@ def _align_and_filter_state_dict(model, state_dict):
     return filtered_state_dict
 
 def get_gaussian_kernel(kernel_size=5, sigma=1.0, channels=1):
-    # kernel_size 建议设为 int(4*sigma + 0.5) * 2 + 1，这里 sigma=1.0 用 5 或 7 都可以
+    # kernel_size is suggested as int(4*sigma + 0.5) * 2 + 1; with sigma=1.0, 5 or 7 both work
     x_coord = torch.arange(kernel_size)
     x_grid = x_coord.repeat(kernel_size).view(kernel_size, kernel_size)
     y_grid = x_grid.t()
@@ -430,7 +436,7 @@ def get_gaussian_kernel(kernel_size=5, sigma=1.0, channels=1):
     return gaussian_kernel
 
 def load_model(model_path, device):
-    """加载U-Net模型，并自动读取训练配置参数"""
+    """Load the U-Net model and automatically read the training config."""
     import warnings
     import torch.nn as nn
     import inspect
@@ -438,13 +444,13 @@ def load_model(model_path, device):
 
     def _patch_gaussian_diffusion_kwargs_compat():
         """
-        兼容：某些环境/版本的 GaussianDiffusion.__init__ 不接受 model_mean_type/model_var_type 等参数。
-        这里 monkey-patch models.unet.GaussianDiffusion，让其自动丢弃不支持的 kwargs。
+        Compat: some environments/versions of GaussianDiffusion.__init__ do not accept model_mean_type/model_var_type, etc.
+        Here we monkey-patch models.unet.GaussianDiffusion to silently drop unsupported kwargs.
         """
         gd = getattr(unet_mod, "GaussianDiffusion", None)
         if gd is None:
             return
-        # 避免重复 patch
+        # avoid patching twice
         if getattr(gd, "__name__", "") == "GaussianDiffusionCompat":
             return
 
@@ -461,7 +467,7 @@ def load_model(model_path, device):
             filtered = {k: v for k, v in kwargs.items() if k in accepted}
             dropped = [k for k in kwargs.keys() if k not in accepted]
             if dropped:
-                print(f"[Compat] GaussianDiffusion 忽略不支持参数: {dropped}")
+                print(f"[Compat] GaussianDiffusion ignored unsupported args: {dropped}")
             return orig_gd(*args, **filtered)
 
         unet_mod.GaussianDiffusion = GaussianDiffusionCompat
@@ -473,44 +479,44 @@ def load_model(model_path, device):
             if isinstance(model_info, dict) and 'state_dict' in model_info:
                 state_dict = model_info['state_dict']
                 config = dict(model_info.get('config', {}))
-                global_norm_from_ckpt = model_info.get('global_norm', None)  # 新增读取
+                global_norm_from_ckpt = model_info.get('global_norm', None)  # newly read
                 
-                # === 关键修复: 完整的参数读取逻辑 ===
+                # complete parameter-reading logic
                 file_log_params = None
                 
-                # 策略1: 从config中读取file_log_params
+                # strategy 1: read file_log_params from config
                 if 'file_log_params' in config and config['file_log_params']:
                     file_log_params = config['file_log_params']
-                    print(f"✓ 从 config 中读取到 file_log_params ({len(file_log_params)} 个文件)")
+                    print(f"read file_log_params from config ({len(file_log_params)} files)")
                 
-                # 策略2: 从model_info顶层读取
+                # strategy 2: read from the top level of model_info
                 elif 'file_log_params' in model_info and model_info['file_log_params']:
                     file_log_params = model_info['file_log_params']
                     config['file_log_params'] = file_log_params
-                    print(f"✓ 从模型顶层读取到 file_log_params ({len(file_log_params)} 个文件)")
+                    print(f"read file_log_params from the model top level ({len(file_log_params)} files)")
                 
-                # 策略3: 检查旧版本的global_max_log(已废弃)
+                # strategy 3: check the legacy global_max_log (deprecated)
                 elif 'global_max_log' in config or 'global_max_log' in model_info:
                     global_max = config.get('global_max_log', model_info.get('global_max_log'))
                     if global_max is not None:
-                        print(f"⚠️  检测到旧版本模型(单一global_max_log={global_max:.3f})")
-                        print("   此模型缺少文件级归一化参数,推理可能出现强度偏差")
+                        print(f"detected a legacy model (single global_max_log={global_max:.3f})")
+                        print("   this model lacks file-level norm params; inference may have intensity bias")
                     else:
-                        print(f"⚠️  检测到旧版本模型,global_max_log=None(未初始化)")
-                    print("   解决方案:")
-                    print("   1) 使用最新训练代码重新训练模型")
-                    print("   2) 手动指定: --global_max_log <值>")
-                    print("   3) 允许自动估计: --allow_norm_fallback")
+                        print(f"detected a legacy model, global_max_log=None (uninitialized)")
+                    print("   solutions:")
+                    print("   1) retrain the model with the latest training code")
+                    print("   2) specify manually: --global_max_log <value>")
+                    print("   3) allow auto-estimation: --allow_norm_fallback")
                     file_log_params = {}
                 
                 else:
                     file_log_params = {}
                 
-                # 同步其他BBDM参数
+                # sync the other BBDM params
                 for key in ['use_bbdm', 'bbdm_model_mean_type', 'bbdm_model_var_type']:
                     if key not in config and key in model_info:
                         config[key] = model_info[key]
-                # 同步像素残差开关（兼容旧ckpt把该键存到顶层）
+                # sync the pixel-residual switch (supports old ckpts storing it at the top level)
                 if 'use_pixel_residual' not in config and 'use_pixel_residual' in model_info:
                     config['use_pixel_residual'] = model_info['use_pixel_residual']
                 # ===============================================
@@ -520,26 +526,26 @@ def load_model(model_path, device):
                 global_norm_from_ckpt = None
                 file_log_params = {}
 
-            # === [新增] 主动清洗 state_dict 中的已知非模型键，避免 strict=True 报错 ===
-            # 这些键是训练时保存的统计量，UNet模型结构中并没有对应变量，因此会导致严格加载报错
+            # proactively clean known non-model keys from state_dict to avoid strict=True errors
+            # these keys are training-time statistics with no matching variable in the UNet, which would break strict loading
             if isinstance(state_dict, dict):
                 ignore_keys = ["global_sqrt_max", "global_max_intensity"]
                 keys_to_remove = [k for k in state_dict.keys() if k in ignore_keys]
                 for k in keys_to_remove:
-                    state_dict.pop(k) # 直接从字典中移除，这样 strict=True 就能顺利通过了
+                    state_dict.pop(k)  # remove from the dict so strict=True passes
             # =========================================================================
 
-            # 读取其他配置参数
+            # read the other config parameters
             norm_strategy = config.get('norm_strategy', NORM_STRATEGY)
             global_scale_factor = config.get('global_scale_factor', GLOBAL_SCALE_FACTOR)
             sr_factor = int(config.get('sr_factor', config.get('upscale_factor', DOWNSAMPLE_FACTOR)))
             
-            # === 新增：读取归一化参数 ===
+            # read the normalization parameters
             file_log_params = config.get('file_log_params', {})
-            # === 打印调试信息 ===
+            # print debug info
             if file_log_params:
                 sample_keys = list(file_log_params.keys())[:3]
-                print("  归一化参数示例:")
+                print("  normalization param examples:")
                 for key in sample_keys:
                     params = file_log_params[key]
                     if isinstance(params, tuple) and len(params) == 3:
@@ -555,17 +561,17 @@ def load_model(model_path, device):
             stable_for_small_batch = model_config.get('stable_for_small_batch', True)
             use_pixel_residual = bool(config.get('use_pixel_residual', False))
 
-            # 新增：读取/推断 dropout_rate，并用于构建模型，避免层索引错位
+            # read/infer dropout_rate and use it when building the model to avoid layer-index misalignment
             sd_keys = list(state_dict.keys()) if isinstance(state_dict, dict) else []
             dropout_rate = model_config.get('dropout_rate', config.get('dropout_rate', 0.0))
             
-            # === 自动架构嗅探：检测 Dropout 层偏移 ===
-            # 解决: 训练用了 Dropout 但 config 没记下来，导致推理时层索引错位 (Missing 2.weight, Unexpected 3.weight)
-            # 核心逻辑：DoubleConv 内部 Conv2 的位置
+            # automatic architecture sniffing: detect Dropout-layer offsets
+            # fixes: training used Dropout but config did not record it, causing layer-index misalignment at inference (Missing 2.weight, Unexpected 3.weight)
+            # core logic: the position of Conv2 inside DoubleConv
             # Case A (Norm=False): NoDrop -> Conv2@2; Drop -> Conv2@3
             # Case B (Norm=True) : NoDrop -> Conv2@3; Drop -> Conv2@4
             
-            # 1. 嗅探 DoubleConv 偏移
+            # 1. sniff the DoubleConv offset
             has_w_1 = any('double_conv.1.weight' in k for k in sd_keys) # Index 1 is Norm weight
             has_w_2 = any('double_conv.2.weight' in k for k in sd_keys)
             has_w_3 = any('double_conv.3.weight' in k for k in sd_keys)
@@ -584,7 +590,7 @@ def load_model(model_path, device):
                 if has_w_4 and not has_w_3:
                     dropout_detected_heuristic = True
 
-            # 2. 嗅探 UNet_4x_Progressive upsample 偏移
+            # 2. sniff the UNet_4x_Progressive upsample offset
             # NoDrop -> Conv@3; Drop -> Conv@4
             has_up_3 = any('upsample_block_2x_final.3.weight' in k for k in sd_keys)
             has_up_4 = any('upsample_block_2x_final.4.weight' in k for k in sd_keys)
@@ -592,34 +598,34 @@ def load_model(model_path, device):
                 dropout_detected_heuristic = True
 
             if dropout_detected_heuristic and dropout_rate == 0.0:
-                # 说明：这里检测到的是“权重key的层序号像是插入过Dropout模块”，不等同于推理会随机drop
-                # eval() 下 Dropout 本来就不生效；风险在于“构建的网络是否包含同样的占位层”从而能否严格对齐权重key
-                print("⚠️  [结构提示] 检测到权重的层索引包含 Dropout 占位导致的后移痕迹，但读取到 dropout_rate=0。")
-                print("    这不表示推理会随机丢特征（eval() 下 Dropout 不生效）。")
-                print("    含义：训练时可能插入过 Dropout 模块（即使 p=0 也会改变层序号），导致 state_dict key 索引不同。")
-                print("    若 strict=True 加载失败：")
-                print("      1) 使用同结构的权重/重新导出ckpt；或")
-                print("      2) 确保训练保存了 dropout_rate 到 config['model_config']；或")
-                print("      3) 继续使用当前脚本的 strict=False 兼容加载（已实现）。")
+                # note: this detects that the weight-key layer indices look like a Dropout module was inserted, not that inference will randomly drop
+                # Dropout is inactive under eval(); the risk is whether the built network has the same placeholder layers so the weight keys align strictly
+                print("[structure hint] the weight layer indices show a shift consistent with a Dropout placeholder, but dropout_rate=0 was read.")
+                print("    this does not mean inference drops features randomly (Dropout is inactive under eval()).")
+                print("    meaning: a Dropout module may have been inserted during training (even p=0 shifts layer indices), changing the state_dict key indices.")
+                print("    if strict=True loading fails:")
+                print("      1) use weights of the same structure / re-export the ckpt; or")
+                print("      2) ensure training saved dropout_rate to config['model_config']; or")
+                print("      3) keep using this script's strict=False compatible loading (already implemented).")
 
-            print(f"检测到训练配置:")
-            print(f"  - 归一化策略: {norm_strategy}")
-            print(f"  - 全局缩放因子: {global_scale_factor}")
-            print(f"  - 超分辨率因子: {sr_factor}")
-            print(f"  - LR Patch大小: {patch_size_lr}")
-            print(f"  - HR Patch大小: {patch_size_hr}")
-            print(f"  - 下采样方法: {downsample_method}")
-            print(f"  - 使用GroupNorm: {uses_groupnorm}")
-            print(f"  - 小batch优化: {stable_for_small_batch}")
-            print(f"  - 像素残差连接(use_pixel_residual): {use_pixel_residual}")
-            if 'epoch' in config: print(f"  - 训练轮次: {config['epoch']}")
-            if 'val_loss' in config: print(f"  - 验证损失: {config['val_loss']:.6f}")
-            if 'loss_type' in config: print(f"  - 损失类型: {loss_type}")
-            if 'batch_size' in config: print(f"  - 训练batch size: {config['batch_size']}")
-            print(f"  - Dropout率: {dropout_rate}")
+            print(f"detected training config:")
+            print(f"  - normalization strategy: {norm_strategy}")
+            print(f"  - global scale factor: {global_scale_factor}")
+            print(f"  - super-resolution factor: {sr_factor}")
+            print(f"  - LR patch size: {patch_size_lr}")
+            print(f"  - HR patch size: {patch_size_hr}")
+            print(f"  - downsampling method: {downsample_method}")
+            print(f"  - uses GroupNorm: {uses_groupnorm}")
+            print(f"  - small-batch optimization: {stable_for_small_batch}")
+            print(f"  - pixel residual connection (use_pixel_residual): {use_pixel_residual}")
+            if 'epoch' in config: print(f"  - training epoch: {config['epoch']}")
+            if 'val_loss' in config: print(f"  - validation loss: {config['val_loss']:.6f}")
+            if 'loss_type' in config: print(f"  - loss type: {loss_type}")
+            if 'batch_size' in config: print(f"  - training batch size: {config['batch_size']}")
+            print(f"  - dropout rate: {dropout_rate}")
 
-            # === 【修改】不要强制禁用 BBDM；改为跟随 ckpt/config ===
-            # 优先使用 checkpoint 的 config，其次回退全局 config.USE_BBDM
+            # do not force-disable BBDM; follow the ckpt/config instead
+            # prefer the checkpoint's config, else fall back to the global config.USE_BBDM
             try:
                 from config import USE_BBDM as USE_BBDM_CFG
             except Exception:
@@ -630,7 +636,7 @@ def load_model(model_path, device):
             bbdm_model_var_type = config.get('bbdm_model_var_type', 'fixed_small')
             # ===========================================================
 
-            # ✅ [修复] 提前定义架构探测变量，防止后续引用未定义
+            # define the architecture-probe variables early to avoid undefined references later
             count_progressive = sum(k.startswith('upsample_block_2x_final') for k in sd_keys)
             count_final_up = sum(k.startswith('final_upconv') for k in sd_keys)
             
@@ -639,7 +645,7 @@ def load_model(model_path, device):
                 for k in sd_keys
             )
 
-            # ✅ SwinIR 权重特征键检测：layers.*.residual_group.blocks.*、conv_after_body
+            # SwinIR weight signature keys: layers.*.residual_group.blocks.*, conv_after_body
             is_swinir_model = any(
                 k.startswith('conv_after_body') or 'residual_group.blocks' in k
                 for k in sd_keys
@@ -647,46 +653,46 @@ def load_model(model_path, device):
             if is_swinir_model:
                 _embed_dim_w = state_dict.get('conv_first.weight', None)
                 _is_classical = (_embed_dim_w is not None and _embed_dim_w.shape[0] >= 180)
-                print(f"ℹ️  检测到 SwinIR 权重 (Classical={_is_classical})")
+                print(f"detected SwinIR weights (Classical={_is_classical})")
 
-            # ✅ 临时修复：Skip 模式强制使用 UNet (Input=1, Output=1)
+            # skip mode forces UNet (Input=1, Output=1)
             if downsample_method == 'skip':
-                print("ℹ️  Skip 模式检测到，使用新版 UNet (Input=1, Output=1)")
+                print("skip mode detected; using the new UNet (Input=1, Output=1)")
                 prefer_progressive = False 
             else:
-                # 原逻辑 (对于 average/psf 等其他模式)
+                # original logic (for average/psf and other modes)
                 prefer_progressive = count_progressive > count_final_up
 
-            # ✅ 关键：skip + 非扩散是“先插值到HR再修复(inpainting)”，模型不应再 x4 上采样，否则多余的 Upsample 层会导致权重缺失
+            # key: skip + non-diffusion is "interpolate to HR then inpaint", so the model should not x4-upsample again, or extra Upsample layers cause missing weights
             sr_factor_model = 1 if (downsample_method == 'skip' and (not is_diffusion_model)) else int(sr_factor)
 
             if is_diffusion_model and 'diffusion.betas' in state_dict:
-                # 直接从参数维度推断时间步数
+                # infer the number of timesteps directly from the parameter shapes
                 inferred_timesteps = state_dict['diffusion.betas'].shape[0]
                 timesteps = inferred_timesteps
-                print(f"  - 从模型权重推断的时间步数: {timesteps}")
+                print(f"  - timesteps inferred from the model weights: {timesteps}")
             else:
-                # 回退到配置中的值或默认值
+                # fall back to the config value or the default
                 timesteps = config.get('diffusion_timesteps', config.get('timesteps', 1000))
             
             beta_schedule = config.get('beta_schedule', 'cosine')
             
-            # [修改] 仅在是扩散模型时打印扩散相关参数，避免误导
+            # only print diffusion params for diffusion models, to avoid confusion
             if is_diffusion_model:
-                print(f"  - 模式: {'BBDM' if use_bbdm else 'Conditional DDPM'}")
-                print(f"  - 扩散时间步数: {timesteps}")
-                print(f"  - Beta调度: {beta_schedule}")
+                print(f"  - mode: {'BBDM' if use_bbdm else 'Conditional DDPM'}")
+                print(f"  - diffusion timesteps: {timesteps}")
+                print(f"  - beta schedule: {beta_schedule}")
             else:
-                print(f"  - 模式: Standard Regression (非扩散模型)")
+                print(f"  - mode: Standard Regression (non-diffusion model)")
 
             def build_model(progressive: bool, is_diffusion: bool = False):
                 m = None
 
-                # [修改] 与训练/数据一致：skip 不再额外输入 mask，因此条件通道恒为 1
+                # consistent with training/data: skip no longer adds a mask input, so the condition channel is always 1
                 cond_channels = 1
 
                 if is_diffusion:
-                    print("选择模型: DiffusionSuperResolution")
+                    print("selected model: DiffusionSuperResolution")
                     _patch_gaussian_diffusion_kwargs_compat()
                     m = DiffusionSuperResolution(
                         n_channels_out=1,
@@ -700,11 +706,11 @@ def load_model(model_path, device):
                         cond_channels=cond_channels
                     )
                 elif is_swinir_model:
-                    # ============ SwinIR 推理路径 ============
+                    # ============ SwinIR inference path ============
                     from models.swinir import swinir_lightweight_x4, swinir_classical_x4
                     _swin_img_size = int(config.get('patch_size_lr', 64))
                     if _is_classical:
-                        print(f"选择模型: SwinIR-Classical (in_ch={cond_channels}, img_size={_swin_img_size}, use_input_residual={use_pixel_residual})")
+                        print(f"selected model: SwinIR-Classical (in_ch={cond_channels}, img_size={_swin_img_size}, use_input_residual={use_pixel_residual})")
                         m = swinir_classical_x4(
                             in_chans=cond_channels,
                             img_size=_swin_img_size,
@@ -712,7 +718,7 @@ def load_model(model_path, device):
                             drop_rate=float(dropout_rate),
                         )
                     else:
-                        print(f"选择模型: SwinIR-Lightweight (in_ch={cond_channels}, img_size={_swin_img_size}, use_input_residual={use_pixel_residual})")
+                        print(f"selected model: SwinIR-Lightweight (in_ch={cond_channels}, img_size={_swin_img_size}, use_input_residual={use_pixel_residual})")
                         m = swinir_lightweight_x4(
                             in_chans=cond_channels,
                             img_size=_swin_img_size,
@@ -720,7 +726,7 @@ def load_model(model_path, device):
                             drop_rate=float(dropout_rate),
                         )
                 elif progressive:
-                    print(f"选择模型: UNet_4x_Progressive (Input channels={cond_channels})")
+                    print(f"selected model: UNet_4x_Progressive (Input channels={cond_channels})")
                     m = UNet_4x_Progressive(
                         n_channels_in=cond_channels,
                         n_channels_out=1,
@@ -741,37 +747,37 @@ def load_model(model_path, device):
                         m.global_context = nn.Identity()
                 return m
 
-            # --- 构建模型 ---
+            # --- build the model ---
             model = build_model(prefer_progressive, is_diffusion_model)
             model.to(device)
             model.eval()
 
-            # --- [修复] 权重加载：扩散模型不做 progressive/unet 切换；非扩散模型才尝试切换 ---
+            # weight loading: diffusion models do not switch progressive/unet; only non-diffusion models try switching
             try:
                 model.load_state_dict(state_dict, strict=True)
-                print("✓ 模型权重加载成功 (strict=True)")
+                print("model weights loaded successfully (strict=True)")
             except RuntimeError as e:
-                print(f"严格加载失败: {e}")
+                print(f"strict loading failed: {e}")
 
-                # ✅ Skip 模式不做架构切换，直接兼容加载
+                # skip mode does not switch architecture; load compatibly
                 if downsample_method == 'skip':
                     filtered_sd = _align_and_filter_state_dict(model, state_dict)
                     inc = model.load_state_dict(filtered_sd, strict=False)
-                    print("✓ Skip 模式兼容加载成功 (strict=False)")
-                    print(f"  缺失键: {len(inc.missing_keys)}, 意外键: {len(inc.unexpected_keys)}")
+                    print("skip mode compatible loading succeeded (strict=False)")
+                    print(f"  missing keys: {len(inc.missing_keys)}, unexpected keys: {len(inc.unexpected_keys)}")
                 elif is_diffusion_model:
                     filtered_sd = _align_and_filter_state_dict(model, state_dict)
                     inc = model.load_state_dict(filtered_sd, strict=False)
-                    print("✓ 兼容加载成功 (strict=False)")
-                    print(f"  缺失键: {len(inc.missing_keys)}, 意外键: {len(inc.unexpected_keys)}")
+                    print("compatible loading succeeded (strict=False)")
+                    print(f"  missing keys: {len(inc.missing_keys)}, unexpected keys: {len(inc.unexpected_keys)}")
                 else:
                     switched = False
                     if prefer_progressive and count_final_up > 0:
-                        print("检测到final_upconv权重，切换为UNet重试...")
+                        print("detected final_upconv weights; switching to UNet and retrying...")
                         model = build_model(False, False)
                         switched = True
                     elif (not prefer_progressive) and count_progressive > 0:
-                        print("检测到upsample_block_2x_final权重，切换为UNet_4x_Progressive重试...")
+                        print("detected upsample_block_2x_final weights; switching to UNet_4x_Progressive and retrying...")
                         model = build_model(True, False)
                         switched = True
 
@@ -780,28 +786,28 @@ def load_model(model_path, device):
                         model.eval()
                         try:
                             model.load_state_dict(state_dict, strict=True)
-                            print("✓ 切换后权重加载成功 (strict=True)")
+                            print("weights loaded successfully after switching (strict=True)")
                         except RuntimeError as e2:
-                            print(f"切换后严格加载仍失败: {e2} -> 进行兼容模式加载")
+                            print(f"strict loading still failed after switching: {e2} -> using compatible loading")
                             filtered_sd = _align_and_filter_state_dict(model, state_dict)
                             inc = model.load_state_dict(filtered_sd, strict=False)
-                            print("✓ 兼容加载成功 (strict=False)")
-                            print(f"  缺失键: {len(inc.missing_keys)}, 意外键: {len(inc.unexpected_keys)}")
+                            print("compatible loading succeeded (strict=False)")
+                            print(f"  missing keys: {len(inc.missing_keys)}, unexpected keys: {len(inc.unexpected_keys)}")
                     else:
                         filtered_sd = _align_and_filter_state_dict(model, state_dict)
                         inc = model.load_state_dict(filtered_sd, strict=False)
-                        print("✓ 兼容加载成功 (strict=False)")
-                        print(f"  缺失键: {len(inc.missing_keys)}, 意外键: {len(inc.unexpected_keys)}")
+                        print("compatible loading succeeded (strict=False)")
+                        print(f"  missing keys: {len(inc.missing_keys)}, unexpected keys: {len(inc.unexpected_keys)}")
 
-            # 仅一次放置设备+eval
+            # place on device + eval once
             def _finalize_and_report(model_obj, sd_loaded=False):
                 model_obj.to(device)
                 model_obj.eval()
                 total_params = sum(p.numel() for p in model_obj.parameters())
                 trainable_params = sum(p.numel() for p in model_obj.parameters() if p.requires_grad)
-                print(f"模型参数统计: 总计 {total_params:,}, 可训练 {trainable_params:,}")
+                print(f"model parameter stats: total {total_params:,}, trainable {trainable_params:,}")
                 if isinstance(model, DiffusionSuperResolution):
-                    print("说明: 条件UNet在扩散去噪路径中保持等尺预测；最终HR尺寸由调用 super_resolution 时传入的 target_hr_size 决定。")                
+                    print("note: the conditioned UNet keeps same-size prediction in the denoising path; the final HR size is set by target_hr_size passed to super_resolution.")
                 return model_obj
 
             model = _finalize_and_report(model)
@@ -809,12 +815,12 @@ def load_model(model_path, device):
             return model, norm_strategy, global_scale_factor, sr_factor, downsample_method, file_log_params, global_norm_from_ckpt
 
         except Exception as e:
-            print(f"加载模型时出错: {str(e)}")
+            print(f"error loading the model: {str(e)}")
             import traceback
             traceback.print_exc()
             return None, NORM_STRATEGY, GLOBAL_SCALE_FACTOR, DOWNSAMPLE_FACTOR, DOWNSAMPLE_METHOD, {}, None
         
-# 新增：验证Dropout在推理阶段是否被禁用（eval模式下应禁用）
+# check that Dropout is disabled at inference (should be disabled in eval mode)
 def verify_dropout_status(model):
 
     total, active_train = 0, 0
@@ -825,91 +831,91 @@ def verify_dropout_status(model):
             if m.training:
                 active_train += 1
                 names_train.append(name)
-    print(f"Dropout模块统计: 共 {total} 个；模型模式: {'train' if model.training else 'eval'}；处于训练态的Dropout: {active_train}")
+    print(f"Dropout module stats: {total} total; model mode: {'train' if model.training else 'eval'}; Dropouts in train mode: {active_train}")
     if active_train > 0:
-        print(f"  训练态Dropout层示例: {names_train[:5]}{' ...' if len(names_train) > 5 else ''}")
+        print(f"  example train-mode Dropout layers: {names_train[:5]}{' ...' if len(names_train) > 5 else ''}")
 
-# 新增：测试和保存单个m/z通道的LR和HR对比图
+# test and save an LR vs HR comparison for a single m/z channel
 def visualize_channel_comparison(lr_cube, hr_cube, original_hr=None, channel_idx=None, output_path=None):
     """
-    可视化对比单个通道的LR输入、HR输出和原始HR图像（如果提供）
+    Visualize a single channel's LR input, HR output, and original HR image (if provided).
     
     Args:
-        lr_cube: 低分辨率立方体
-        hr_cube: 高分辨率立方体
-        original_hr: 原始高分辨率立方体（可选）
-        channel_idx: 要可视化的通道索引（如未提供，自动选择强度最高的通道）
-        output_path: 保存路径（可选）
+        lr_cube: low-resolution cube
+        hr_cube: high-resolution cube
+        original_hr: original high-resolution cube (optional)
+        channel_idx: channel index to visualize (auto-selects the most intense channel if not provided)
+        output_path: save path (optional)
     """
-    # 如果未指定通道，选择总强度最高的通道
+    # if no channel is specified, pick the one with the highest total intensity
     if channel_idx is None:
-        # 计算每个通道的总强度
+        # compute each channel's total intensity
         channel_sums = hr_cube.sum(axis=(0, 1))
         channel_idx = np.argmax(channel_sums)
         
-    # 提取对应通道
+    # extract the channel
     lr_channel = lr_cube[:, :, channel_idx]
     hr_channel = hr_cube[:, :, channel_idx]
     
-    # 归一化以便可视化
+    # normalize for visualization
     def norm_for_viz(img):
         min_val = np.min(img)
         max_val = np.max(img)
         if max_val > min_val:
             return (img - min_val) / (max_val - min_val)
-        return img - min_val  # 如果是常数图像
+        return img - min_val  # constant image
     
     lr_viz = norm_for_viz(lr_channel)
     hr_viz = norm_for_viz(hr_channel)
     
-    # 设置图形
+    # set up the figure
     if original_hr is not None:
-        # 如果有原始HR图像，创建3列比较图
+        # if an original HR image is provided, make a 3-column comparison
         original_channel = original_hr[:, :, channel_idx]
         original_viz = norm_for_viz(original_channel)
         
         fig, axes = plt.subplots(1, 3, figsize=(18, 6))
         axes[0].imshow(lr_viz, cmap='hot')
-        axes[0].set_title(f'LR输入 (m/z通道 {channel_idx})')
+        axes[0].set_title(f'LR input (m/z channel {channel_idx})')
         axes[0].axis('off')
         
         axes[1].imshow(hr_viz, cmap='hot')
-        axes[1].set_title(f'HR输出 (重建)')
+        axes[1].set_title(f'HR output (reconstructed)')
         axes[1].axis('off')
         
         axes[2].imshow(original_viz, cmap='hot')
-        axes[2].set_title(f'原始HR')
+        axes[2].set_title(f'original HR')
         axes[2].axis('off')
         
-        # 添加强度信息
-        fig.suptitle(f"通道 {channel_idx} 比较 - LR范围: [{lr_channel.min():.2f}, {lr_channel.max():.2f}], " + 
-                     f"HR输出: [{hr_channel.min():.2f}, {hr_channel.max():.2f}], " +
-                     f"原始HR: [{original_channel.min():.2f}, {original_channel.max():.2f}]", y=0.95)
+        # add intensity info
+        fig.suptitle(f"channel {channel_idx} comparison - LR range: [{lr_channel.min():.2f}, {lr_channel.max():.2f}], " + 
+                     f"HR output: [{hr_channel.min():.2f}, {hr_channel.max():.2f}], " +
+                     f"original HR: [{original_channel.min():.2f}, {original_channel.max():.2f}]", y=0.95)
     else:
-        # 如果没有原始HR，只创建LR和HR的比较图
+        # if no original HR, make only an LR vs HR comparison
         fig, axes = plt.subplots(1, 2, figsize=(12, 6))
         axes[0].imshow(lr_viz, cmap='hot')
-        axes[0].set_title(f'LR输入 (m/z通道 {channel_idx})')
+        axes[0].set_title(f'LR input (m/z channel {channel_idx})')
         axes[0].axis('off')
         
         axes[1].imshow(hr_viz, cmap='hot')
-        axes[1].set_title(f'HR输出 (重建)')
+        axes[1].set_title(f'HR output (reconstructed)')
         axes[1].axis('off')
         
-        # 添加强度信息
-        fig.suptitle(f"通道 {channel_idx} 比较 - LR范围: [{lr_channel.min():.2f}, {lr_channel.max():.2f}], " + 
-                     f"HR输出: [{hr_channel.min():.2f}, {hr_channel.max():.2f}]", y=0.95)
+        # add intensity info
+        fig.suptitle(f"channel {channel_idx} comparison - LR range: [{lr_channel.min():.2f}, {lr_channel.max():.2f}], " + 
+                     f"HR output: [{hr_channel.min():.2f}, {hr_channel.max():.2f}]", y=0.95)
     
     plt.tight_layout()
     
-    # 保存或显示
+    # save or show
     if output_path:
-        # 确保文件名合法
+        # ensure the filename is valid
         channel_str = f"channel_{channel_idx}"
         viz_path = output_path.replace('.imzML', f'_{channel_str}_viz.png')
         plt.savefig(viz_path, dpi=300, bbox_inches='tight')
         plt.close()
-        print(f"可视化比较图已保存到: {viz_path}")
+        print(f"comparison visualization saved to: {viz_path}")
         return viz_path
     else:
         plt.show()
@@ -917,17 +923,17 @@ def visualize_channel_comparison(lr_cube, hr_cube, original_hr=None, channel_idx
 
 def compute_global_log_range(cube, mask_thr=None, high_clip=99.5, expand_ratio=0.03, eps=1e-8):
     """
-    预计算 log(1+x) 空间的全局范围 (min_log, max_log)。
+    Precompute the global range (min_log, max_log) in log(1+x) space.
 
-    关键约束：
-    - log1p 空间下，min_log 不应为负（否则 train/infer clamp 与反归一化容易不一致）
-    - max_log 使用 percentile 防止极端 outlier 拉爆上界
+    Key constraints:
+    - in log1p space, min_log should not be negative (otherwise train/infer clamp and denorm easily diverge)
+    - max_log uses a percentile to prevent extreme outliers from blowing up the upper bound
     """
     try:
         if mask_thr is None:
             mask_thr = float(MSI_ZERO_MASK_THRESHOLD)
 
-        # 展平并过滤背景
+        # flatten and filter out the background
         vals = np.asarray(cube).ravel()
         if vals.size == 0:
             return 0.0, 1.0, float(eps)
@@ -944,14 +950,14 @@ def compute_global_log_range(cube, mask_thr=None, high_clip=99.5, expand_ratio=0
         if max_log <= min_log:
             max_log = min_log + 1.0
 
-        # 扩展范围（可选）
+        # expand the range (optional)
         if float(expand_ratio) > 0:
             log_range = max_log - min_log
             expansion = log_range * float(expand_ratio)
             min_log = min_log - expansion
             max_log = max_log + expansion
 
-        # 关键修复：min_log 不应为负
+        # min_log should not be negative
         if min_log < 0.0:
             min_log = 0.0
 
@@ -970,23 +976,23 @@ def compute_global_minmax(lr_cube, mask_thr=None, high_clip=99.5):
     if vals.size == 0:
         return 0.0, 1.0
     vmin = float(vals.min())
-    # 使用指定的分位数防止极端峰拉伸（默认 99.5%） 
+    # use the given percentile to prevent extreme peaks from stretching (default 99.5%)
     # (Priority 2: Code ensures percentiles are used if configured)
     vmax = float(np.percentile(vals, high_clip))
     if vmax <= vmin:
         vmax = vmin + 1.0
     return vmin, vmax
 
-# 新增：基于 Hann Window 的加权 Patch 推理 (Priority 1)
+# Hann-window-weighted patch inference
 def tiled_inference_weighted(model, input_tensor, sr_factor, patch_size_lr, overlap_factor, device,
                              final_shape_hr=None, is_diffusion=False, sampling_kwargs=None):
     """
-    使用重叠分块 + Hann Window 加权融合进行推理
+    Inference with overlapping tiles + Hann-window weighted blending.
     """
     B, C, H, W = input_tensor.shape
     patch_size_hr = patch_size_lr * sr_factor
     
-    # 动态计算步长
+    # compute the stride dynamically
     stride_lr = int(patch_size_lr * (1 - overlap_factor))
     stride_hr = int(patch_size_hr * (1 - overlap_factor))
     
@@ -995,72 +1001,72 @@ def tiled_inference_weighted(model, input_tensor, sr_factor, patch_size_lr, over
     else:
         H_hr, W_hr = final_shape_hr
 
-    # 准备输出缓冲区和权重累积缓冲区
+    # prepare the output buffer and the weight-accumulation buffer
     output_accum = torch.zeros((B, 1, H_hr + patch_size_hr, W_hr + patch_size_hr), device=device)
     weight_accum = torch.zeros((B, 1, H_hr + patch_size_hr, W_hr + patch_size_hr), device=device)
     
-    # [修改] 使用 outer（unsqueeze 相乘）生成 2D Hann，避免 torch.ger 兼容性问题
+    # build the 2D Hann via outer product (unsqueeze multiply) to avoid torch.ger compatibility issues
     hann_1d = torch.hann_window(patch_size_hr, periodic=False, device=device)
     hann_2d = hann_1d.unsqueeze(1) * hann_1d.unsqueeze(0)
     hann_2d = hann_2d.view(1, 1, patch_size_hr, patch_size_hr)
     
-    # 简单的反射填充 LR 以处理边界
+    # simple reflection-pad the LR to handle borders
     pad_h = patch_size_lr
     pad_w = patch_size_lr
     
-    # [注意] 这里 pad 足够大 (64)，所以我们即使从负坐标开始读也是安全的
+    # the pad is large enough (64), so reading from negative coordinates is safe
     if pad_h >= H or pad_w >= W:
         input_padded = F.pad(input_tensor, (pad_w, pad_w, pad_h, pad_h), mode='replicate')
     else:
         input_padded = F.pad(input_tensor, (pad_w, pad_w, pad_h, pad_h), mode='reflect')
     
-    # [关键修改] 从 -stride 开始循环，确保图像边缘被 Patch 的中心（高权重区）覆盖，而不是被边缘（低权重区）覆盖
-    # 这能消除四周一圈的黑边/伪影，并让 Patch 融合更平滑
+    # start the loop at -stride so image edges are covered by patch centers (high weight) rather than patch edges (low weight)
+    # this removes the dark border/artifacts around the edges and makes patch blending smoother
     start_offset_y = -stride_lr
     start_offset_x = -stride_lr
     
     for y in range(start_offset_y, H, stride_lr):
         for x in range(start_offset_x, W, stride_lr):
-            # 获取 LR patch (从 padded 取)
+            # get the LR patch (from the padded array)
             y_start_lr = y
             x_start_lr = x
             
-            # 读取位置加上 pad 偏移。
-            # 即使 y 是负数 (例如 -32)，y + pad (64) = 32，也是有效的 positive index
+            # add the pad offset to the read position.
+            # even if y is negative (e.g. -32), y + pad (64) = 32 is a valid positive index
             lr_patch = input_padded[:, :, 
                 y_start_lr + pad_h : y_start_lr + pad_h + patch_size_lr, 
                 x_start_lr + pad_w : x_start_lr + pad_w + patch_size_lr
             ]
             
-            # 推理
+            # inference
             if is_diffusion:
-                # 扩散模型推理
+                # diffusion inference
                 hr_patch = model.super_resolution(
                     lr_image=lr_patch,
                     target_hr_size=(patch_size_hr, patch_size_hr),
-                    output_norm=False, # 保持在 normalized 空间融合
+                    output_norm=False,  # stay in normalized space for blending
                     **sampling_kwargs
                 )
             else:
-                # UNet 推理
+                # UNet inference
                 if hasattr(model, 'forward') and 'target_hr_size' in model.forward.__code__.co_varnames:
                     hr_patch = model(lr_patch, target_hr_size=(patch_size_hr, patch_size_hr))
                 else:
                     hr_patch = model(lr_patch)
 
-            # 累积结果 (HR 空间)
-            # 输出位置对应: y * sr_factor, x * sr_factor
-            # 注意：因为 y 可以是负数，我们需要处理写入 buffer 的坐标
+            # accumulate the result (HR space)
+            # output position: y * sr_factor, x * sr_factor
+            # note: since y can be negative, handle the buffer write coordinates
             y_start_hr = y * sr_factor
             x_start_hr = x * sr_factor
             
-            # 1. 定义 Patch 在 HR 空间的绝对 ROI
+            # 1. define the patch's absolute ROI in HR space
             p_y_start = y_start_hr
             p_y_end = p_y_start + patch_size_hr
             p_x_start = x_start_hr
             p_x_end = p_x_start + patch_size_hr
             
-            # 2. 定义 patch 内/buffer 内的切片索引（初始为全 patch）
+            # 2. define the slice indices within the patch/buffer (initially the full patch)
             patch_slice_y_start = 0
             patch_slice_y_end = patch_size_hr
             patch_slice_x_start = 0
@@ -1071,7 +1077,7 @@ def tiled_inference_weighted(model, input_tensor, sr_factor, patch_size_lr, over
             buf_slice_x_start = p_x_start
             buf_slice_x_end = p_x_end
             
-            # 处理左/上边界越界 (负坐标)
+            # handle left/top out-of-bounds (negative coordinates)
             if buf_slice_y_start < 0:
                 patch_slice_y_start = -buf_slice_y_start
                 buf_slice_y_start = 0
@@ -1079,7 +1085,7 @@ def tiled_inference_weighted(model, input_tensor, sr_factor, patch_size_lr, over
                 patch_slice_x_start = -buf_slice_x_start
                 buf_slice_x_start = 0
                 
-            # 处理右/下边界越界 (超出 buffer)
+            # handle right/bottom out-of-bounds (beyond the buffer)
             if buf_slice_y_end > output_accum.shape[2]:
                 diff = buf_slice_y_end - output_accum.shape[2]
                 buf_slice_y_end = output_accum.shape[2]
@@ -1089,26 +1095,26 @@ def tiled_inference_weighted(model, input_tensor, sr_factor, patch_size_lr, over
                 buf_slice_x_end = output_accum.shape[3]
                 patch_slice_x_end -= diff
 
-            # 如果 patch 完全不可见，跳过
+            # skip if the patch is fully invisible
             if (patch_slice_y_end <= patch_slice_y_start) or (patch_slice_x_end <= patch_slice_x_start):
                 continue
             
-            # 裁剪 patch 和 window
+            # crop the patch and the window
             valid_patch = hr_patch[:, :, patch_slice_y_start:patch_slice_y_end, patch_slice_x_start:patch_slice_x_end]
             valid_window = hann_2d[:, :, patch_slice_y_start:patch_slice_y_end, patch_slice_x_start:patch_slice_x_end]
             
-            # 累积（包含权重）
+            # accumulate (with weights)
             output_accum[:, :, buf_slice_y_start:buf_slice_y_end, buf_slice_x_start:buf_slice_x_end] += valid_patch * valid_window
             weight_accum[:, :, buf_slice_y_start:buf_slice_y_end, buf_slice_x_start:buf_slice_x_end] += valid_window
 
-    # 归一化
-    # 避免除以非常小的权重导致数值放大：使用安全分母并把 NaN/Inf 清为0
+    # normalize
+    # avoid amplification from dividing by tiny weights: use a safe denominator and zero out NaN/Inf
     weight_safe = weight_accum.clone()
     weight_safe[weight_safe < 1e-6] = 1.0
     output_hr = output_accum / weight_safe
     output_hr = torch.nan_to_num(output_hr, nan=0.0, posinf=0.0, neginf=0.0)
     
-    # 裁剪回有效区域
+    # crop back to the valid region
     output_hr = output_hr[:, :, :H_hr, :W_hr]
     
     return output_hr
@@ -1126,41 +1132,41 @@ def apply_model_to_image(
     global_norm=None
 ):
     """
-    整图推理：批量按通道归一化并重建。
+    Whole-image inference: normalize and reconstruct per channel in batches.
     (Priority 1: Modified to use Tiled Weighted Fusion)
     """
-    # 缺省参数
+    # default parameters
     if downsample_factor is None: downsample_factor = DOWNSAMPLE_FACTOR
     if norm_strategy is None: norm_strategy = NORM_STRATEGY
     if global_scale_factor is None: global_scale_factor = GLOBAL_SCALE_FACTOR
-    if downsample_method is None: downsample_method = DOWNSAMPLE_METHOD  # [fix] 回退到 config 中的方法
+    if downsample_method is None: downsample_method = DOWNSAMPLE_METHOD  # [fix] fall back to the config method
 
-    # 动态更新模型的 SR 因子
+    # dynamically update the model's SR factor
     if hasattr(model, "update_sr_factor"):
         current_factor = getattr(model, 'sr_factor', None)
         if current_factor != downsample_factor:
-            print(f"更新推理模型SR因子: {current_factor} -> {downsample_factor}")
+            print(f"updating the inference model SR factor: {current_factor} -> {downsample_factor}")
             model.update_sr_factor(downsample_factor)
             model.to(device).eval()
-    # 检测是否为扩散模型
+    # detect whether it is a diffusion model
     is_diffusion_model = isinstance(model, DiffusionSuperResolution)
     
-    # 注意：此函数实现的是整图推理模式（按通道处理），传入的 patch_size 和 step 参数实际上未被使用。
-    # 无论 patch_size 设置为多少，都会处理完整的通道图像（经过 padding）。
+    # note: this function does whole-image inference (per channel); the patch_size and step arguments are unused.
+    # regardless of patch_size, the full channel image is processed (after padding).
     
     if is_diffusion_model:
         sampling_steps_use = sampling_steps if sampling_steps is not None else DIFFUSION_SAMPLING_STEPS
         eta_use = eta if eta is not None else DIFFUSION_ETA
-        print(f"检测到扩散模型，将使用扩散采样进行超分辨率重建")
-        print(f"使用 {sampling_steps_use} 步扩散采样")
+        print(f"diffusion model detected; using diffusion sampling for super-resolution")
+        print(f"using {sampling_steps_use}-step diffusion sampling")
         if hasattr(model.diffusion, 'sampling_steps'):
             model.diffusion.sampling_steps = sampling_steps_use
     else:
         sampling_steps_use, eta_use = None, None
-        print(f"检测到标准回归模型(UNet/SwinIR)，使用直接前向推理") 
+        print(f"standard regression model detected (UNet/SwinIR); using direct forward inference")
     
-    # 收集采样参数
-    # 从 config 中获取 sampler 类型，支持 'direct' 模式（单步直接预测，诊断用）
+    # collect the sampling parameters
+    # get the sampler type from config; supports 'direct' mode (single-step direct prediction, for diagnostics)
     _sampler_mode = getattr(apply_model_to_image, '_sampler_override', 'ddim')
     sampling_kwargs = {
         'sampler': _sampler_mode,
@@ -1178,17 +1184,17 @@ def apply_model_to_image(
     
     hr_cube = np.zeros((hr_h, hr_w, c), dtype=np.float32)
 
-    # === 1. 预计算归一化参数 (Pre-compute Normalization Params) ===
+    # === 1. pre-compute normalization params ===
     norm_ctx = {'strategy': norm_strategy, 'eps': 1e-8}
     
     if norm_strategy == 'channel_sqrt':
-        # 【修正】严格遵循训练逻辑：完全使用逐通道（Per-Channel）统计量
-        # 不加载任何全局/全文件的 max，因为 channel_sqrt 的定义就是独立的
-        norm_ctx['sqrt_max'] = 1.0 # 占位符，实际在循环内部动态计算
-        print(f"[推理归一化] 模式锁死: channel_sqrt (逐通道独立归一化)")
-        print(f"  └─ 将忽略全局统计量，严格匹配训练时的 for c in channels 逻辑")
-        print(f"  └─ 使用底噪门限 (Noise Floor): {DATASET_NOISE_FLOOR}")
-        print(f"  └─ 使用高位分位数: p{float(CHANNEL_SQRT_HIGH_CLIP):.1f}")
+        # strictly follow training: use purely per-channel statistics
+        # do not load any global/whole-file max, since channel_sqrt is defined per channel
+        norm_ctx['sqrt_max'] = 1.0  # placeholder; actually computed inside the loop
+        print(f"[inference norm] mode locked: channel_sqrt (per-channel independent normalization)")
+        print(f"  └─ global statistics are ignored, strictly matching the training 'for c in channels' logic")
+        print(f"  └─ noise floor: {DATASET_NOISE_FLOOR}")
+        print(f"  └─ high percentile: p{float(CHANNEL_SQRT_HIGH_CLIP):.1f}")
 
     elif norm_strategy == 'image_shared_minmax':
         lr_min_file = float(lr_cube.min())
@@ -1197,7 +1203,7 @@ def apply_model_to_image(
             lr_max_file = lr_min_file + 1.0
         norm_ctx['min'] = lr_min_file
         norm_ctx['max'] = lr_max_file
-        print(f"[推理归一化] 'image_shared_minmax': min={lr_min_file:.2f}, max={lr_max_file:.2f}")
+        print(f"[inference norm] 'image_shared_minmax': min={lr_min_file:.2f}, max={lr_max_file:.2f}")
 
     elif norm_strategy == 'unified_diffusion_norm':
         g_min = 0.0
@@ -1207,35 +1213,35 @@ def apply_model_to_image(
             g_max_train = global_norm['linear'].get('max')
         
         if g_max_train is None:
-            print("警告: 未找到全局训练最大值，使用当前文件 99.5% 分位数作为基准。")
+            print("warning: no global training max found; using the current file's 99.5 percentile as the baseline.")
             g_max_train = float(np.percentile(lr_cube[lr_cube > 0], 99.5)) if np.any(lr_cube > 0) else 1.0
         
         file_max = float(np.max(lr_cube)) if np.any(lr_cube > 0) else g_max_train
         
         if file_max > g_max_train:
-            print(f"[归一化调整] 文件最大值 {file_max:.1f} > 训练上界 {g_max_train:.1f}。临时扩大归一化上限。")
+            print(f"[norm adjust] file max {file_max:.1f} > training upper bound {g_max_train:.1f}. Temporarily widening the upper limit.")
             c_max_used = file_max
         else:
-            print(f"[归一化] 文件最大值 {file_max:.1f} <= 训练上界 {g_max_train:.1f}。使用训练上界。")
+            print(f"[norm] file max {file_max:.1f} <= training upper bound {g_max_train:.1f}. Using the training upper bound.")
             c_max_used = g_max_train
             
         if c_max_used <= g_min: c_max_used = g_min + 1.0
         norm_ctx['min'] = g_min
         norm_ctx['max'] = c_max_used
-        print(f"[最终线性范围] min={g_min:.2f} max={c_max_used:.2f}")
+        print(f"[final linear range] min={g_min:.2f} max={c_max_used:.2f}")
 
-    # === 修改：移除 joint_scale，它不再使用全局 min/max ===
+    # joint_scale no longer uses a global min/max
     elif norm_strategy == 'diffusion_norm':
         g_min, g_max = compute_global_minmax(lr_cube, mask_thr=MSI_ZERO_MASK_THRESHOLD, high_clip=99.5)
         norm_ctx['min'] = g_min
         norm_ctx['max'] = g_max
-        print(f"[推理归一化] 文件级 min/max: min={g_min:.2f}, max={g_max:.2f}")
+        print(f"[inference norm] file-level min/max: min={g_min:.2f}, max={g_max:.2f}")
 
     elif norm_strategy == 'log_unified_diffusion_norm':
         file_min_val = float(lr_cube.min())
         file_max_val = float(lr_cube.max())
 
-        # 训练统计（默认必须来自 ckpt/json；否则按 allow_norm_fallback 决定是否回退）
+        # training statistics (must come from the ckpt/json by default; otherwise fall back per allow_norm_fallback)
         train_min_log = 0.0
         train_log_max = None
         train_eps = 1e-8
@@ -1244,28 +1250,28 @@ def apply_model_to_image(
             train_log_max = float(global_max_log_override)
             train_min_log = 0.0
             train_eps = 1e-8
-            print(f"✓ 使用命令行覆盖 global_max_log: {train_log_max:.3f}")
+            print(f"using the command-line override for global_max_log: {train_log_max:.3f}")
 
         elif global_norm and 'log' in global_norm:
             train_min_log = float(global_norm['log'].get('min_log', 0.0))
             train_log_max = float(global_norm['log']['max_log'])
             train_eps = float(global_norm['log'].get('eps', 1e-8))
-            print(f"✓ 成功从 global_norm['log'] 读取参数: min_log={train_min_log:.3f}, max_log={train_log_max:.3f}")
+            print(f"read params from global_norm['log']: min_log={train_min_log:.3f}, max_log={train_log_max:.3f}")
 
         elif global_norm and 'log_unified' in global_norm:
-            # 兼容旧字段：只有 max，没有 min 时默认 min=0
+            # support old fields: when only max exists (no min), default min=0
             train_log_max = float(global_norm['log_unified']['global_log_max'])
             train_min_log = float(global_norm['log_unified'].get('min_log', 0.0))
             train_eps = float(global_norm['log_unified'].get('eps', 1e-8))
-            print(f"✓ 成功从 global_norm['log_unified'] 读取参数: min_log={train_min_log:.3f}, max_log={train_log_max:.3f}")
+            print(f"read params from global_norm['log_unified']: min_log={train_min_log:.3f}, max_log={train_log_max:.3f}")
 
         else:
             if not allow_norm_fallback:
                 raise RuntimeError(
-                    "log_unified_diffusion_norm 需要训练阶段 global_norm['log'](min_log/max_log/eps)；"
-                    "当前未找到且 allow_norm_fallback=False。"
+                    "log_unified_diffusion_norm requires the training global_norm['log'] (min_log/max_log/eps); "
+                    "not found and allow_norm_fallback=False."
                 )
-            # fallback（不建议长期用）：用当前文件估计
+            # fallback (not recommended long-term): estimate from the current file
             vals = lr_cube[lr_cube > MSI_ZERO_MASK_THRESHOLD]
             if vals.size > 0:
                 logs_np = np.log(vals + 1.0 + 1e-8)
@@ -1274,9 +1280,9 @@ def apply_model_to_image(
             else:
                 train_min_log, train_log_max = 0.0, 1.0
             train_eps = 1e-8
-            print(f"⚠️ 回退: 使用文件级 Log 范围 (p{LOG_HIGH_CLIP}) min_log={train_min_log:.3f}, max_log={train_log_max:.3f}")
+            print(f"fallback: using a file-level log range (p{LOG_HIGH_CLIP}) min_log={train_min_log:.3f}, max_log={train_log_max:.3f}")
 
-        # 优先级1：默认严格锁定训练 log_max（不扩展）
+        # priority 1: strictly lock the training log_max by default (no expansion)
         if bool(ALLOW_LOG_EXPAND):
             current_file_max_log = float(np.log(file_max_val + 1.0 + train_eps))
             final_max_log = max(float(train_log_max), current_file_max_log) * 1.05
@@ -1291,33 +1297,33 @@ def apply_model_to_image(
         norm_ctx['log_min'] = final_min_log
         norm_ctx['log_max'] = final_max_log
         norm_ctx['eps'] = float(train_eps)
-        print(f"[Log Norm] 生效范围: log_min={final_min_log:.3f}, log_max={final_max_log:.3f}, eps={train_eps:g}")
+        print(f"[Log Norm] effective range: log_min={final_min_log:.3f}, log_max={final_max_log:.3f}, eps={train_eps:g}")
 
     elif norm_strategy == 'sqrt_unified_diffusion_norm':
         train_sqrt_max = 1.0
         if global_norm and 'sqrt_unified' in global_norm:
             train_sqrt_max = global_norm['sqrt_unified']['global_sqrt_max']
-            print(f"[Sqrt Norm] 从训练统计加载 Global Sqrt Max: {train_sqrt_max:.4f}")
+            print(f"[Sqrt Norm] loaded the global sqrt max from training stats: {train_sqrt_max:.4f}")
         else:
-            print(f"⚠️ 警告: 未找到训练统计 sqrt_unified，回退使用当前文件估计（不建议长期使用）")
+            print(f"warning: training stat sqrt_unified not found; falling back to a current-file estimate (not recommended long-term)")
             vals = lr_cube[lr_cube > 0]
             file_max = float(np.percentile(vals, 99.9)) if vals.size > 0 else 1.0
             train_sqrt_max = float(np.sqrt(max(file_max, 1.0)))
-            print(f"[Sqrt Norm] 回退 file_sqrt_max: {train_sqrt_max:.4f}")
+            print(f"[Sqrt Norm] fallback file_sqrt_max: {train_sqrt_max:.4f}")
         norm_ctx['sqrt_max'] = train_sqrt_max
 
     elif norm_strategy == 'sqrt_image_norm':
-        # 【修正】sqrt_image_norm 是“文件级”策略：不要偷用 sqrt_unified 的全局统计
+        # sqrt_image_norm is a "file-level" strategy: do not borrow sqrt_unified's global stats
         vals = lr_cube[lr_cube > 0]
         file_max = float(np.percentile(vals, 99.9)) if vals.size > 0 else 1.0
         file_max = max(file_max, 1.0)
         norm_ctx['sqrt_max'] = float(np.sqrt(file_max))
-        print(f"[Sqrt Norm] sqrt_image_norm 使用文件级 sqrt_max(p99.9): {norm_ctx['sqrt_max']:.4f}")
+        print(f"[Sqrt Norm] sqrt_image_norm uses a file-level sqrt_max (p99.9): {norm_ctx['sqrt_max']:.4f}")
 
     elif norm_strategy == 'global_scale':
-        # 推理侧关键修复：
-        # 1) 若存在训练保存的 sqrt_unified.global_sqrt_max -> 必须优先使用（保证 train/infer 一致）
-        # 2) 仅当训练统计缺失时，才允许 file-wise 作为 fallback
+        # key inference-side fix:
+        # 1) if a training-saved sqrt_unified.global_sqrt_max exists -> use it first (keeps train/infer consistent)
+        # 2) only when the training stat is missing, allow file-wise as a fallback
         # --- safer global_scale selection (inference) ---
         trained_sqrt = None
         try:
@@ -1337,25 +1343,25 @@ def apply_model_to_image(
         file_sqrt = float(max(FILEWISE_GLOBAL_SCALE_MIN, np.sqrt(max(file_linear_p, 0.0))))
 
         # decision rule
-        # 【修复】如果配置启用了文件级自适应，强制使用 file_sqrt，忽略 trained_sqrt
+        # if file-level adaptation is enabled in config, force file_sqrt and ignore trained_sqrt
         if ENABLE_FILEWISE_GLOBAL_SCALE:
             norm_ctx['sqrt_max'] = file_sqrt
-            print(f"[Global Scale] 启用文件级自适应 (ENABLE_FILEWISE_GLOBAL_SCALE=True)，强制使用 file-wise sqrt={file_sqrt:.6f}")
+            print(f"[Global Scale] file-level adaptation enabled (ENABLE_FILEWISE_GLOBAL_SCALE=True); forcing file-wise sqrt={file_sqrt:.6f}")
         elif trained_sqrt is None or not np.isfinite(trained_sqrt) or trained_sqrt <= 0:
             norm_ctx['sqrt_max'] = file_sqrt
-            print(f"[Global Scale] 无训练保存 sqrt，使用 file-wise sqrt={file_sqrt:.6f}")
+            print(f"[Global Scale] no training-saved sqrt; using file-wise sqrt={file_sqrt:.6f}")
         else:
-            # 如果训练保存的 sqrt 明显大于当前文件（表示 dataset max >> file max），优先用 file-wise
+            # if the training sqrt is much larger than the current file (dataset max >> file max), prefer file-wise
             if trained_sqrt > (file_sqrt * 3.0):
                 norm_ctx['sqrt_max'] = file_sqrt
-                print(f"[Global Scale] 训练 sqrt ({trained_sqrt:.3f}) >> file sqrt ({file_sqrt:.3f})，使用 file-wise sqrt")
+                print(f"[Global Scale] training sqrt ({trained_sqrt:.3f}) >> file sqrt ({file_sqrt:.3f}); using file-wise sqrt")
             else:
                 norm_ctx['sqrt_max'] = trained_sqrt
-                print(f"[Global Scale] 使用训练保存的 sqrt_unified.global_sqrt_max: {trained_sqrt:.6f}")
+                print(f"[Global Scale] using the training-saved sqrt_unified.global_sqrt_max: {trained_sqrt:.6f}")
 
-    # === 新增：joint_scale 提示 ===
+    # joint_scale hint
     elif norm_strategy == 'joint_scale':
-        print(f"[推理归一化] joint_scale: 将使用逐通道 MinMax 归一化到 [0, 1] (匹配训练逻辑)")
+        print(f"[inference norm] joint_scale: per-channel MinMax normalization to [0, 1] (matches training)")
 
     CHANNEL_BATCH_SIZE = INFERENCE_CHANNEL_BATCH_SIZE
     _auto_psf_gate_env = str(os.environ.get('MSI_ENABLE_PSF_AUTO_GATE', '0')).strip().lower()
@@ -1364,14 +1370,14 @@ def apply_model_to_image(
         print(f"[PSF Auto Gate] enabled={auto_psf_gate_opt_in} (set MSI_ENABLE_PSF_AUTO_GATE=1 to enable)")
     auto_psf_gate_debug_count = 0
 
-    for batch_start in tqdm(range(0, c, INFERENCE_CHANNEL_BATCH_SIZE), desc=f"处理通道批次(Weighted Fusion)", position=0):
+    for batch_start in tqdm(range(0, c, INFERENCE_CHANNEL_BATCH_SIZE), desc=f"processing channel batches (weighted fusion)", position=0):
         batch_end = min(batch_start + INFERENCE_CHANNEL_BATCH_SIZE, c)
         batch_channels = range(batch_start, batch_end)
         batch_inputs, batch_denorm_params, batch_has_data = [], [], []
         batch_lr_masks = []
         batch_raw_sums = []
         batch_raw_maxs = []
-        batch_robust_maxs = []  # 新增：与归一化一致的鲁棒上界（用于 safety clamp）
+        batch_robust_maxs = []  # robust upper bound consistent with normalization (for the safety clamp)
         for channel_idx in batch_channels:
             channel_image = lr_cube[:, :, channel_idx]
             batch_raw_sums.append(float(channel_image.sum()))
@@ -1380,7 +1386,7 @@ def apply_model_to_image(
             batch_lr_masks.append(torch.from_numpy(lr_mask).float())
             active_ratio = float(lr_mask.mean())
            
-            # 这里保持原有的空通道过滤，这是合理的
+            # keep the original empty-channel filtering here, which is reasonable
             has_data = (float(channel_image.max()) > MSI_ZERO_MASK_THRESHOLD) and (
                 active_ratio >= INFERENCE_EMPTY_CHANNEL_MIN_ACTIVE_RATIO
             )
@@ -1401,14 +1407,14 @@ def apply_model_to_image(
                 input_tensor = torch.clamp(v * 2 - 1, -1, 1).float()
                 denorm_params = ('global_scale', s_max)
 
-            # === 新增：joint_scale 专用处理 (Per-Channel, [0, 1]) ===
+            # joint_scale handling (per-channel, [0, 1])
             elif norm_strategy == 'joint_scale':
-                # 训练时使用 min(lr, hr) 和 max(lr, hr) 归一化到 [0, 1]
-                # 推理时只有 LR，使用 LR 的 min/max 近似
+                # training normalizes to [0, 1] using min(lr, hr) and max(lr, hr)
+                # at inference only LR is available, so approximate with LR's min/max
                 c_min = float(input_tensor.min())
                 c_max = float(input_tensor.max())
                 if c_max > c_min:
-                    # 注意：这里不乘2减1，保持 [0, 1]
+                    # note: no *2-1 here; keep [0, 1]
                     input_tensor = (input_tensor - c_min) / (c_max - c_min + 1e-8)
                 else:
                     input_tensor.zero_()
@@ -1416,7 +1422,7 @@ def apply_model_to_image(
                 denorm_params = ('joint_scale_01', c_min, c_max)
 
             elif norm_strategy == 'channel_sqrt':
-                # 计算当前通道的鲁棒最大值（与训练口径统一：pctl）
+                # compute the channel's robust max (consistent with training: percentile)
                 vals = channel_image[channel_image > MSI_ZERO_MASK_THRESHOLD]
                 if vals.size > 0:
                     clip_val = min(float(CHANNEL_SQRT_HIGH_CLIP), 99.99)
@@ -1424,12 +1430,12 @@ def apply_model_to_image(
                 else:
                     local_max = 1.0
 
-                # 【关键修正】引入 DATASET_NOISE_FLOOR，与训练 dataset.py 保持完全一致
-                # 训练逻辑: max_val_lr = max(local_max, noise_floor)
+                # introduce DATASET_NOISE_FLOOR to exactly match the training dataset.py
+                # training logic: max_val_lr = max(local_max, noise_floor)
                 noise_floor = float(DATASET_NOISE_FLOOR) if DATASET_NOISE_FLOOR is not None else 100.0
                 
-                # L1351 附近，临时改为：
-                INFERENCE_NORM_K = 1.0   # 扫描 1.0/1.3/1.6/2.0/2.5/3.0
+                # near L1351, temporarily changed to:
+                INFERENCE_NORM_K = 1.0   # sweep 1.0/1.3/1.6/2.0/2.5/3.0
                 final_linear_max = max(local_max, noise_floor) * INFERENCE_NORM_K
                 
                 batch_robust_maxs.append(float(final_linear_max))
@@ -1440,7 +1446,7 @@ def apply_model_to_image(
                 v = (sqrts / (sqrt_max + 1e-8)) * NORM_HEADROOM_SCALE
                 input_tensor = torch.clamp(v * 2 - 1, -1, 1).float()
 
-                # [修改] denorm_params 里同时带回“鲁棒线性上界”，供 safety clamp 使用（与归一化一致）
+                # denorm_params also carries back the "robust linear upper bound" for the safety clamp (consistent with normalization)
                 denorm_params = ('channel_sqrt', sqrt_max / NORM_HEADROOM_SCALE, float(final_linear_max))
 
             elif norm_strategy == 'sqrt_unified_diffusion_norm':
@@ -1457,7 +1463,7 @@ def apply_model_to_image(
                 denorm_params = ('sqrt_image', norm_ctx['sqrt_max'])
 
             elif norm_strategy == 'log_image_norm':
-                # 兼容：log_image_norm 默认 min=0
+                # compat: log_image_norm defaults to min=0
                 log_min = float(norm_ctx.get('log_min', 0.0))
                 log_max = float(norm_ctx['log_max'])
                 logs = torch.log(input_tensor + 1.0 + norm_ctx['eps'])
@@ -1473,10 +1479,10 @@ def apply_model_to_image(
                 logs = torch.clamp(logs, min=log_min, max=log_max)
                 v = (logs - log_min) / (log_max - log_min + 1e-8)
                 input_tensor = torch.clamp(v * 2 - 1, -1, 1).float()
-                # 修复：denorm_params 必须带 log_min，否则反归一化会默认 log_min=0 造成强度偏差
+                # denorm_params must carry log_min, otherwise denorm defaults to log_min=0 and biases intensity
                 denorm_params = ('log_unified', log_min, log_max, norm_ctx['eps'])
 
-            # === 修改：移除 joint_scale ===
+            # joint_scale removed
             elif norm_strategy in ('image_shared_minmax', 'unified_diffusion_norm', 'diffusion_norm'):
                 mn, mx = norm_ctx['min'], norm_ctx['max']
                 if mx > mn:
@@ -1501,17 +1507,17 @@ def apply_model_to_image(
                  
             batch_inputs.append(input_tensor); batch_denorm_params.append(denorm_params)
         
-        # 批量推理
+        # batched inference
         if any(inp is not None for inp in batch_inputs):
             with torch.no_grad():
                 valid_inputs = [inp for inp in batch_inputs if inp is not None]
                 lr_batch = torch.cat(valid_inputs, dim=0).to(device).float().contiguous()
 
-                # === [修复] Skip 模式推理输入对齐训练：只喂 1 通道 bicubic_up（不再拼 mask） ===
+                # skip-mode inference input matches training: feed only 1-channel bicubic_up (no mask concat)
                 if downsample_method == 'skip':
                     s = downsample_factor
 
-                    # 训练端：skip/inpainting = HR 尺寸输入（bicubic_up），模型本身不再做 x4 上采样
+                    # training: skip/inpainting = HR-size input (bicubic_up); the model itself no longer x4-upsamples
                     lr_batch_upsampled = F.interpolate(
                         lr_batch,
                         scale_factor=s,
@@ -1520,10 +1526,10 @@ def apply_model_to_image(
                     )
 
                     input_to_infer = lr_batch_upsampled          # [B,1,H*s,W*s]
-                    eff_sr_factor = 1                           # 输入已是 HR 尺寸
-                    eff_patch_size = PATCH_SIZE_LR * s          # tiling 的“输入 patch”也应是 HR 尺寸
+                    eff_sr_factor = 1                           # input is already HR-size
+                    eff_patch_size = PATCH_SIZE_LR * s          # the tiling "input patch" should also be HR-size
                 else:
-                    # 普通模式
+                    # normal mode
                     input_to_infer = lr_batch
                     eff_sr_factor = downsample_factor
                     eff_patch_size = PATCH_SIZE_LR
@@ -1532,9 +1538,9 @@ def apply_model_to_image(
                 if USE_TILED_FUSION_FOR_SMALL_IMAGES:
                     hr_norm = tiled_inference_weighted(
                         model,
-                        input_to_infer, # 使用处理后的输入
-                        sr_factor=eff_sr_factor, # Skip模式下为1，普通模式下为4
-                        patch_size_lr=eff_patch_size, # Skip模式下为HR Patch Size
+                        input_to_infer,  # use the processed input
+                        sr_factor=eff_sr_factor,  # 1 in skip mode, 4 in normal mode
+                        patch_size_lr=eff_patch_size,  # HR patch size in skip mode
                         overlap_factor=OVERLAP_FACTOR,
                         device=device,
                         final_shape_hr=(hr_h, hr_w),
@@ -1542,9 +1548,9 @@ def apply_model_to_image(
                         sampling_kwargs=sampling_kwargs
                     ).float().cpu()
                 else:
-                    # 小图直接整图推理
+                    # for small images, run whole-image inference directly
                     if is_diffusion_model:
-                        # ✅ 修复：直接整图推理，不再走 overlap=0 的 Hann 分块（会引入直线边界伪影）
+                        # whole-image inference directly, no overlap=0 Hann tiling (which introduces straight-line border artifacts)
                         hr_norm = model.super_resolution(
                             input_to_infer,
                             sampler=sampling_kwargs.get('sampler', 'ddim'),
@@ -1555,7 +1561,7 @@ def apply_model_to_image(
                         ).float().cpu()
                     else:
                         if hasattr(model, 'forward') and 'target_hr_size' in model.forward.__code__.co_varnames:
-                            hr_norm = model(input_to_infer, target_hr_size=(hr_h, hr_w)).float().cpu() # UNet 处理 Up-Masked 输入
+                            hr_norm = model(input_to_infer, target_hr_size=(hr_h, hr_w)).float().cpu()  # UNet processes the up-masked input
                         else:
                             hr_norm = model(input_to_infer).float().cpu()
                 # ====================================================================================
@@ -1568,18 +1574,18 @@ def apply_model_to_image(
                     denorm_params = batch_denorm_params[ci]
                     raw_out = hr_norm[bidx, 0]
                     
-                    # === 修改：针对 joint_scale 策略，跳过 [-1, 1] 的硬截断，允许预测值超过 LR_max ===
-                    # joint_scale 训练时归一化到 [0, 1]，但推理时 LR_max 可能小于真实的 HR_max，
-                    # 因此模型输出可能需要超过 1.0 (即超过 LR_max) 才能还原高强度信号。
-                    # 允许模型在某些归一化策略下输出超过 1.0（例如 joint_scale 与 channel_sqrt）
+                    # for joint_scale, skip the hard [-1, 1] clamp and allow predictions above LR_max
+                    # joint_scale normalizes to [0, 1] in training, but at inference LR_max may be below the true HR_max,
+                    # so the model output may need to exceed 1.0 (i.e. exceed LR_max) to restore high-intensity signal.
+                    # allow the output to exceed 1.0 under certain norm strategies (e.g. joint_scale and channel_sqrt)
                     if norm_strategy in ('joint_scale', 'channel_sqrt'):
-                        out_norm = raw_out  # 不在推理端截断上界，保持与训练一致
+                        out_norm = raw_out  # do not clamp the upper bound at inference, to stay consistent with training
                     else:
                         out_norm = torch.clamp(raw_out, -1.0, 1.0)
 
                     # -------------------------------------------------------------
-                    # ✅ 现场计算背景 mask（解决 padding 白块/背景伪影）
-                    # 重要：这里用“归一化后的 LR”，背景基本就是 -1（对 channel_sqrt/global_scale/minmax 都成立）
+                    # compute the background mask on the fly (fixes padding white blocks / background artifacts)
+                    # important: use the normalized LR here, where the background is essentially -1 (true for channel_sqrt/global_scale/minmax)
                     # -------------------------------------------------------------
                     curr_lr_norm = lr_batch[bidx, 0].detach().cpu()  # [H,W] in [-1,1]
                     lr_is_bg = (curr_lr_norm <= -0.999).float()
@@ -1589,10 +1595,10 @@ def apply_model_to_image(
                         mode='nearest'
                     ).squeeze().to(out_norm.device)
 
-                    # ✅ 修复：提供 hr_mask（前景=1，背景=0），供 INFERENCE_USE_HARD_MASK_IN_NORM 分支使用
+                    # provide hr_mask (foreground=1, background=0) for the INFERENCE_USE_HARD_MASK_IN_NORM branch
                     hr_mask = (1.0 - hr_bg_mask).clamp(0.0, 1.0)
 
-                    # ✅ 可选：仅在需要时启用“norm 域硬切”
+                    # optional: enable the hard cut in norm space only when needed
                     if bool(INFERENCE_USE_HARD_MASK_IN_NORM):
                         thr = float(INFERENCE_HARD_MASK_THRESHOLD)
                         out_norm = torch.where(
@@ -1601,16 +1607,16 @@ def apply_model_to_image(
                             torch.tensor(-1.0, device=out_norm.device)
                         )
 
-                    # ✅ 可选：仅在需要时启用“硬门限删弱信号”
+                    # optional: enable the hard threshold that removes weak signal only when needed
                     if INFERENCE_NOISE_NORM_THRESHOLD is not None:
                         noise_threshold = float(INFERENCE_NOISE_NORM_THRESHOLD)
                         out_norm[out_norm < noise_threshold] = -1.0
 
                     # -------------------------------------------------------------
-                    # PSF 自动兜底：当用户未显式开启任何门控时，自动做两件事：
-                    # 1) 背景偏置校正（把背景中位数往 -1 拉回）
-                    # 2) LR 引导的软门控（抑制整片底噪泛红）
-                    # 仅在 PSF 模式生效，不影响训练和其他下采样模式。
+                    # PSF auto-fallback: when the user has not enabled any gating, do two things automatically:
+                    # 1) background-bias correction (pull the background median back toward -1)
+                    # 2) LR-guided soft gating (suppress broad noise-floor reddening)
+                    # active only in PSF mode; does not affect training or other downsampling modes.
                     # -------------------------------------------------------------
                     auto_psf_gate_map = None
                     auto_psf_gate_enabled = (
@@ -1672,11 +1678,11 @@ def apply_model_to_image(
                                 print(f"[PSF Auto Gate] skipped due to: {_auto_gate_err}")
                                 auto_psf_gate_debug_count += 1
 
-                    # === 反归一化 ===
+                    # === denormalization ===
                     tag = denorm_params[0] if denorm_params else None
                     out_int = torch.zeros_like(out_norm)
 
-                    # 反归一化逻辑保持不变
+                    # denormalization logic unchanged
                     if tag in ('sqrt_image', 'sqrt_unified'):
                         _, s_max = denorm_params
                         out01 = (out_norm + 1.0) * 0.5
@@ -1689,19 +1695,19 @@ def apply_model_to_image(
                         out_sqrt = out01 * s_max
                         out_int = out_sqrt ** 2
 
-                    # === 新增：joint_scale_01 反归一化 ===
+                    # joint_scale_01 denormalization
                     elif tag == 'joint_scale_01':
                         _, c_min, c_max = denorm_params
-                        # 模型输出应在 [0, 1] 范围内，但允许超过 1.0 以支持强度放大
-                        # 移除上界 clamp(..., 1.0)，仅保留非负约束
+                        # the output should be within [0, 1], but allow exceeding 1.0 to support intensity amplification
+                        # remove the upper clamp(..., 1.0); keep only the non-negativity constraint
                         out01 = torch.clamp(out_norm, min=0.0)
                         out_int = out01 * (c_max - c_min) + c_min
                         out_int = torch.clamp(out_int, min=0.0)
 
                     elif tag == 'channel_sqrt':
-                        # [修改] 兼容新旧 tuple：
-                        # 新：('channel_sqrt', s_max, robust_linear_max)
-                        # 旧：('channel_sqrt', s_max)
+                        # support both new and old tuples:
+                        # new: ('channel_sqrt', s_max, robust_linear_max)
+                        # old: ('channel_sqrt', s_max)
                         if len(denorm_params) >= 3:
                             _, s_max, robust_linear_max = denorm_params[:3]
                         else:
@@ -1710,15 +1716,15 @@ def apply_model_to_image(
 
                         out01 = (out_norm + 1.0) * 0.5
                         
-                        # === 【🔥 核心修复 🔥】 防止背景噪声(负值)平方后变亮斑 ===
-                        # 模型输出可能 < -1.0 (例如 -1.2)，导致 out01 < 0
-                        # 必须 clamp 到 0 才能进行平方反归一化
+                        # prevent background noise (negative values) from becoming bright spots after squaring
+                        # the output may be < -1.0 (e.g. -1.2), making out01 < 0
+                        # must clamp to 0 before the square denormalization
                         out01 = torch.clamp(out01, min=0.0)
 
                         out_sqrt = out01 * float(s_max)
                         out_int = out_sqrt ** 2
 
-                        # ✅ 只保留这一处 clamp（可控且与 channel_sqrt 语义绑定）
+                        # keep only this clamp (controlled and tied to channel_sqrt semantics)
                         if bool(INFERENCE_CHANNEL_SQRT_CLAMP_ENABLE):
                             raw_max = float(batch_raw_maxs[ci])
                             base = float(robust_linear_max)
@@ -1735,8 +1741,8 @@ def apply_model_to_image(
                         out_int = torch.clamp(out_int, min=0.0)
                     
                     elif tag == 'log_unified' or tag == 'log_image':
-                        # 反归一化：out01 -> [log_min, log_max] -> exp -> -1
-                        # 兼容旧 tuple 结构：('log_unified', log_max, eps)
+                        # denorm: out01 -> [log_min, log_max] -> exp -> -1
+                        # support the old tuple structure: ('log_unified', log_max, eps)
                         if len(denorm_params) == 3:
                             _, log_max, eps = denorm_params
                             log_min = 0.0
@@ -1752,10 +1758,10 @@ def apply_model_to_image(
                         out_int = torch.clamp(out_norm, min=0.0)
 
                     # -------------------------------------------------------------
-                    # 可选：按 LR 强度进行软门控，抑制背景泛红
-                    # - INFERENCE_LR_INTENSITY_GATE: 使用连续强度门控
-                    # - INFERENCE_USE_SOFT_MASK_IN_INTENSITY: 使用前景软掩码门控
-                    # 两者默认关闭；开启后只影响推理后处理，不改训练。
+                    # optional: LR-intensity soft gating to suppress background reddening
+                    # - INFERENCE_LR_INTENSITY_GATE: continuous intensity gating
+                    # - INFERENCE_USE_SOFT_MASK_IN_INTENSITY: foreground soft-mask gating
+                    # both default off; when on they only affect inference post-processing, not training.
                     # -------------------------------------------------------------
                     if bool(INFERENCE_LR_INTENSITY_GATE):
                         if tag == 'joint_scale_01':
@@ -1783,38 +1789,38 @@ def apply_model_to_image(
                         soft_mask = torch.pow(torch.clamp(soft_mask, 0.0, 1.0), max(soft_power, 1e-6))
                         out_int = out_int * soft_mask
 
-                    # PSF 自动兜底门控（仅在 manual gate 全关闭时触发）
+                    # PSF auto-fallback gating (triggers only when all manual gates are off)
                     if auto_psf_gate_map is not None:
                         out_int = out_int * auto_psf_gate_map
 
-                    # ✅ 仅在启用硬掩码模式时才强制背景为 0，避免误删弱信号造成网格/断裂
+                    # force background to 0 only in hard-mask mode, to avoid removing weak signal and creating grids/breaks
                     # -------------------------------------------------------------
                     if bool(INFERENCE_USE_HARD_MASK_IN_NORM):
                         out_int = torch.where(hr_bg_mask.bool(), torch.zeros_like(out_int), out_int)
 
-                    # 赋值回立方体
+                    # write back into the cube
                     hr_cube[..., batch_start + ci] = out_int.cpu().numpy().astype(np.float32, copy=False)
                     bidx += 1
 
-        # ✅ 垃圾回收/显存清理：确保在 batch 循环内执行
+        # GC / VRAM cleanup: ensure it runs inside the batch loop
         if ((batch_start // CHANNEL_BATCH_SIZE) % int(INFERENCE_MEMORY_CLEANUP_INTERVAL)) == 0:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             import gc
             gc.collect()
 
-    # 垃圾回收
+    # garbage collection
     if ((batch_start // CHANNEL_BATCH_SIZE) % int(INFERENCE_MEMORY_CLEANUP_INTERVAL)) == 0:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         import gc
         gc.collect()
-    # 裁剪回原尺寸
+    # crop back to the original size
     hr_cube = hr_cube[0:h_orig * downsample_factor, 0:w_orig * downsample_factor, :]
 
     # =========================================================
-    # [建议] 强度校正：Masked Mean（只在有信号区域算均值）
-    # 避免背景占比过大导致 mean 校正失真
+    # intensity correction: masked mean (averaged only over signal regions)
+    # avoids the background dominating and distorting the mean correction
     # =========================================================
     lr_mask = lr_cube > float(MSI_ZERO_MASK_THRESHOLD)
     hr_mask = hr_cube > float(MSI_ZERO_MASK_THRESHOLD)
@@ -1825,66 +1831,66 @@ def apply_model_to_image(
     lr_mean = float(lr_vals.mean()) if lr_vals.size else 0.0
     hr_mean = float(hr_vals.mean()) if hr_vals.size else 0.0
 
-    print(f"执行强度校正 (Masked Mean): LR均值={lr_mean:.4e}, HR均值={hr_mean:.4e}")
+    print(f"applying intensity correction (masked mean): LR mean={lr_mean:.4e}, HR mean={hr_mean:.4e}")
 
     if bool(APPLY_GLOBAL_MEAN_INTENSITY_RESCALE):
         if hr_mean > 1e-6 and lr_mean > 0:
             global_scale_ratio = lr_mean / hr_mean
             ratio_clamped = np.clip(global_scale_ratio, 0.5, 3.0)
-            print(f"  └─ 原始比例: {global_scale_ratio:.4f}, 执行缩放: {ratio_clamped:.4f}")
+            print(f"  └─ raw ratio: {global_scale_ratio:.4f}, applied scale: {ratio_clamped:.4f}")
             hr_cube = hr_cube * ratio_clamped
         else:
-            print("  └─ Masked Mean无效，跳过校正")
+            print("  └─ masked mean invalid; skipping correction")
     else:
-        print("  └─ 已关闭全局Masked Mean缩放(APPLY_GLOBAL_MEAN_INTENSITY_RESCALE=False)")
+        print("  └─ global masked-mean scaling disabled (APPLY_GLOBAL_MEAN_INTENSITY_RESCALE=False)")
 
     # =========================================================
-    # === [GAN 救火 / 诊断实验] 背景硬掩码 (Background Hard Mask) ===
+    # === [GAN fix / diagnostic] background hard mask ===
     # ---------------------------------------------------------
-    # 问题背景:
-    #   GAN 训练后 G 在 LR=0 的位置填上伪纹理 (~3e5 红色背板),
-    #   原因: 训练 patch 几乎全是组织区, D 没见过"全黑也是真实",
-    #   推理全图时 G 不敢输出 0。
+    # problem:
+    #   after GAN training, G fills fake texture where LR=0 (~3e5 red backdrop),
+    #   because training patches are almost all tissue, so D never saw "all-black is also real",
+    #   so during whole-image inference G is reluctant to output 0.
     #
-    # 该开关原理 (Data Consistency):
-    #   LR 在某像素 ≤ 阈值 (即背景) → HR 对应的 sf×sf 区域强制设为 0。
-    #   纯回归模型 (E105) 启用与否影响极小 (因为它本来就接近 0);
-    #   GAN 模型 (E120) 启用后能消除背景填充, 显著改善 PSNR/SSIM/LPIPS。
+    # how the switch works (data consistency):
+    #   where LR <= threshold (background), the corresponding sf×sf HR region is forced to 0.
+    #   for the pure-regression model (E105) it barely matters (it is already near 0);
+    #   for the GAN model (E120) it removes the background fill and notably improves PSNR/SSIM/LPIPS.
     #
-    # 启用方式 (Windows PowerShell):  $env:MSI_ENABLE_BG_HARD_MASK = "1"
-    # 启用方式 (Windows cmd):          set MSI_ENABLE_BG_HARD_MASK=1
-    # 默认 (未设置):                   不启用, 保持原有行为
+    # enable (Windows PowerShell):  $env:MSI_ENABLE_BG_HARD_MASK = "1"
+    # enable (Windows cmd):          set MSI_ENABLE_BG_HARD_MASK=1
+    # default (unset):                 disabled, keeps the original behavior
     # =========================================================
     import os as _os_bgmask
     _enable_bg_hard_mask = _os_bgmask.environ.get('MSI_ENABLE_BG_HARD_MASK', '0') == '1'
     if _enable_bg_hard_mask:
         sf = int(downsample_factor) if downsample_factor is not None else int(DOWNSAMPLE_FACTOR)
-        # 1. 构造 LR 背景掩码 (True = 背景, 形状 [lr_h, lr_w, c])
+        # 1. build the LR background mask (True = background, shape [lr_h, lr_w, c])
         lr_bg_mask = lr_cube <= float(MSI_ZERO_MASK_THRESHOLD)
-        # 2. nearest 上采样到 HR 分辨率 (sf×sf 块复制)
+        # 2. nearest-upsample to HR resolution (sf×sf block replication)
         hr_bg_mask_full = np.repeat(np.repeat(lr_bg_mask, sf, axis=0), sf, axis=1)
-        # 3. 与 hr_cube 形状对齐 (hr_cube 已被裁剪到 h_orig*sf, w_orig*sf)
+        # 3. align with the hr_cube shape (hr_cube was cropped to h_orig*sf, w_orig*sf)
         h_hr, w_hr = hr_cube.shape[0], hr_cube.shape[1]
         hr_bg_mask = hr_bg_mask_full[:h_hr, :w_hr, :]
-        # 4. 统计并应用
+        # 4. compute stats and apply
         n_bg_pixels = int(hr_bg_mask.sum())
         n_total_pixels = hr_bg_mask.size
         bg_ratio = 100.0 * n_bg_pixels / max(1, n_total_pixels)
-        # SR 输出在背景位置上的平均强度 (诊断用, 反映 G 是否填充了背景)
+        # mean SR intensity over background positions (diagnostic: shows whether G filled the background)
         sr_bg_vals = hr_cube[hr_bg_mask]
         sr_bg_mean = float(sr_bg_vals.mean()) if sr_bg_vals.size > 0 else 0.0
         sr_bg_max = float(sr_bg_vals.max()) if sr_bg_vals.size > 0 else 0.0
-        print(f"[BG-Hard-Mask] ✓ 启用: LR≤{MSI_ZERO_MASK_THRESHOLD} → SR=0")
-        print(f"  └─ 被置零像素: {bg_ratio:.2f}% ({n_bg_pixels:,} / {n_total_pixels:,})")
-        print(f"  └─ 置零前 SR 在背景区均值: {sr_bg_mean:.4e}, 最大: {sr_bg_max:.4e}")
-        print(f"  └─ (若该均值远大于 0, 说明 G 在背景区填充了伪信号 → GAN 失败模式)")
+        print(f"[BG-Hard-Mask] enabled: LR<={MSI_ZERO_MASK_THRESHOLD} -> SR=0")
+        print(f"  └─ zeroed pixels: {bg_ratio:.2f}% ({n_bg_pixels:,} / {n_total_pixels:,})")
+        print(f"  └─ SR background mean before zeroing: {sr_bg_mean:.4e}, max: {sr_bg_max:.4e}")
+        print(f"  └─ (if this mean is far above 0, G filled fake signal into the background -> GAN failure mode)")
         hr_cube = np.where(hr_bg_mask, hr_cube.dtype.type(0), hr_cube)
     else:
-        print("[BG-Hard-Mask] 未启用 (PowerShell 启用: $env:MSI_ENABLE_BG_HARD_MASK=\"1\")")
+        print("[BG-Hard-Mask] disabled (enable in PowerShell: $env:MSI_ENABLE_BG_HARD_MASK=\"1\")")
 
-    # === [新增] 物理一致性回填 (Data Consistency for Skip) ===
-    # Skip 退化下，LR 的观测点位于 HR 的 (y*s, x*s)。这里强制注入，消除规则格点的“模糊/偏差”。
-    # 注意：放在强度校正之后，确保最终输出在观测点上严格一致。
+    # === physical-consistency back-fill (data consistency for skip) ===
+    # under skip degradation, LR observations sit at HR (y*s, x*s). Inject them to remove blur/bias at the grid points.
+    # note: done after intensity correction so the final output is exactly consistent at the observed points.
     if (downsample_method == 'skip'):
         print(f"[Skip-Reinject] method=skip, enabled={ENABLE_SKIP_REINJECT}, alpha={SKIP_REINJECT_ALPHA}")
 
@@ -1895,7 +1901,7 @@ def apply_model_to_image(
             limit_x = min(lr_cube.shape[1], hr_cube.shape[1] // s)
 
             if (limit_y > 0) and (limit_x > 0):
-                print(f"[Data Consistency] Skip 回填观测点到 HR (alpha={SKIP_REINJECT_ALPHA}) ...")
+                print(f"[Data Consistency] reinjecting skip observation points into HR (alpha={SKIP_REINJECT_ALPHA}) ...")
                 hr_y = slice(0, limit_y * s, s)
                 hr_x = slice(0, limit_x * s, s)
                 lr_y = slice(0, limit_y)
@@ -1911,14 +1917,14 @@ def apply_model_to_image(
 
 def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path, scale_factor=DOWNSAMPLE_FACTOR):
     h, w, c = hr_cube.shape
-    print(f"保存imzML文件，图像大小: {h}x{w}，通道数: {c}")
+    print(f"saving the imzML file, image size: {h}x{w}, channels: {c}")
     
-    # === [关键修复] 兼容 PSF/R Dummy 文件的坐标处理 ===
-    # 之前报错是因为 ImzMLParser 被放在了 try 块外面
+    # coordinate handling compatible with PSF/R dummy files
+    # the previous error was because ImzMLParser was outside the try block
     min_x, min_y = 1, 1
     
     try:
-        # 1. 先快速检查是否为 Dummy 文件，避免解析报错
+        # 1. quickly check whether it is a dummy file to avoid parse errors
         is_dummy = False
         try:
             with open(original_imzml_path, 'r') as f:
@@ -1931,32 +1937,32 @@ def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path, scale_f
         if is_dummy:
             raise ValueError("Detected PSF Dummy file (Placeholder)")
 
-        # 2. 只有确定不是 Dummy 文件，才初始化 Parser
+        # 2. initialize the parser only once it is confirmed not a dummy file
         parser = ImzMLParser(original_imzml_path)
         all_coords = np.array(parser.coordinates)
         
-        # 计算最小坐标
+        # compute the minimum coordinates
         min_x = int(np.min(all_coords[:, 0]))
         min_y = int(np.min(all_coords[:, 1]))
-        print(f"✓ 成功沿用原始坐标原点: ({min_x}, {min_y})")
+        print(f"reused the original coordinate origin: ({min_x}, {min_y})")
 
     except Exception as e:
-        # 捕获所有 XML 解析错误或 Dummy 错误
-        print(f"⚠️ 无法解析原始imzML坐标 (可能是PSF/R格式)，将重置坐标原点为 ({min_x}, {min_y})")
-        # 保持默认 min_x=1, min_y=1
+        # catch all XML parse errors or dummy errors
+        print(f"could not parse the original imzML coordinates (possibly PSF/R format); resetting the origin to ({min_x}, {min_y})")
+        # keep the defaults min_x=1, min_y=1
         
     # =================================================
 
     with ImzMLWriter(output_path, mz_dtype=np.float64, intensity_dtype=np.float32, mode="processed") as writer:
-        for y_idx in tqdm(range(h), desc="保存imzML (行)"):
+        for y_idx in tqdm(range(h), desc="saving imzML (rows)"):
             for x_idx in range(w):
-                # 直接使用整数坐标，考虑缩放因子
+                # use integer coordinates directly, accounting for the scale factor
                 imzml_x = min_x + x_idx
                 imzml_y = min_y + y_idx
                 
                 pixel_data = hr_cube[y_idx, x_idx, :]
 
-                # === 按像素谱稀疏化：相对阈值 + Top-K ===
+                # per-pixel spectrum sparsification: relative threshold + Top-K
                 pix_max = float(pixel_data.max()) if pixel_data.size else 0.0
                 rel_thr = (pix_max * SAVE_RELATIVE_MIN_INTENSITY_RATIO) if (SAVE_RELATIVE_MIN_INTENSITY_RATIO and pix_max > 0) else 0.0
                 thr = max(float(SAVE_MIN_INTENSITY), float(rel_thr))
@@ -1980,51 +1986,51 @@ def save_imzml(hr_cube, reference_mzs, output_path, original_imzml_path, scale_f
                         (imzml_x, imzml_y, 1)
                     )
     
-    print(f"坐标系统映 mappings:")
-    print(f"  HR像素(0,0) -> 坐标({min_x}, {min_y})")
-    print(f"  HR像素({w-1},{h-1}) -> 坐标({min_x + w-1}, {min_y + h-1})")
+    print(f"coordinate system mappings:")
+    print(f"  HR pixel (0,0) -> coordinate ({min_x}, {min_y})")
+    print(f"  HR pixel ({w-1},{h-1}) -> coordinate ({min_x + w-1}, {min_y + h-1})")
 
 def calculate_image_quality_score(image, method='intensity'):
     """
-    计算单张离子图像的质量分数，用于排序。
+    Compute a quality score for a single ion image, used for ranking.
     
     Args:
         image: 2D numpy array (HR ground truth)
-        method: 'intensity' 或 'structure'
+        method: 'intensity' or 'structure'
     """
     if image is None: 
         return 0.0
     
-    # 基础指标：总强度 (Total Ion Intensity)
-    # 高强度的离子通常信噪比更好
+    # base metric: total ion intensity
+    # high-intensity ions usually have a better SNR
     total_intensity = np.sum(image)
     
     if method == 'intensity':
         return total_intensity
         
     elif method == 'structure':
-        # 进阶指标：强度 * 空间覆盖率 (模拟结构性)
-        # 简单的阈值分割
+        # advanced metric: intensity * spatial coverage (approximates structure)
+        # simple threshold segmentation
         threshold = np.max(image) * 0.01
         binary_mask = image > threshold
         pixel_count = np.sum(binary_mask)
         
-        # 避免全黑图像
+        # avoid all-black images
         if pixel_count == 0:
             return 0.0
             
-        # 连通组件分析 (惩罚只有散点噪声的图)
+        # connected-component analysis (penalizes images with only scattered noise)
         labeled_mask, num_components = ndimage.label(binary_mask, structure=ndimage.generate_binary_structure(2, 1))
         
         if num_components == 0:
             return 0.0
             
-        # 计算最大连通域的大小
+        # compute the size of the largest connected region
         component_sizes = ndimage.sum(binary_mask, labeled_mask, range(1, num_components + 1))
         max_component_size = np.max(component_sizes) if len(component_sizes) > 0 else 0
         
-        # 分数 = 总强度 * (最大连通域占比权重)
-        # 含义：既要强度高，又要主要能量集中在大的组织区域，而不是散落的噪点
+        # score = total intensity * (weight of the largest-region fraction)
+        # meaning: reward high intensity and energy concentrated in a large tissue region, not scattered noise
         connectivity_ratio = max_component_size / (pixel_count + 1e-8)
         score = total_intensity * connectivity_ratio
         return score
@@ -2033,16 +2039,16 @@ def calculate_image_quality_score(image, method='intensity'):
 
 def calculate_metrics(original, prediction, mask=None):
     """
-    根据配置计算图像质量指标。
-    - legacy_masked: 原有 masked 评估口径
-    - mosr: MOSR/BasicSR 口径（全图 + p分位热点移除 + 255域PSNR/SSIM）
+    Compute image-quality metrics according to the config.
+    - legacy_masked: the original masked evaluation protocol
+    - mosr: MOSR/BasicSR protocol (whole image + percentile hotspot removal + PSNR/SSIM in the 255 domain)
     """
     global _lpips_error_message, _niqe_error_message
     original = np.asarray(original, dtype=np.float64)
     prediction = np.asarray(prediction, dtype=np.float64)
 
     if original.shape != prediction.shape:
-        raise ValueError("original 和 prediction 的形状必须相同")
+        raise ValueError("original and prediction must have the same shape")
 
     protocol = str(EVAL_PROTOCOL).strip().lower()
     if protocol == 'mosr':
@@ -2136,11 +2142,11 @@ def calculate_metrics(original, prediction, mask=None):
             pcc_value = 0.0
 
     # === LPIPS (Learned Perceptual Image Patch Similarity) ===
-    lpips_value = -1.0  # -1 表示未计算
+    lpips_value = -1.0  # -1 means not computed
     try:
         lpips_net, lpips_ok = _get_lpips_model('cpu')
         if lpips_ok and lpips_net is not None:
-            # LPIPS 官方输入范围为 [-1, 1]，且小图会在深层下采样时报错。
+            # LPIPS expects inputs in [-1, 1], and small images error during deep downsampling.
             a_lp = _prepare_metric_tensor(pred_norm_01, min_size=32, to_minus_one_to_one=True)
             b_lp = _prepare_metric_tensor(orig_norm_01, min_size=32, to_minus_one_to_one=True)
             with torch.no_grad():
@@ -2148,27 +2154,27 @@ def calculate_metrics(original, prediction, mask=None):
             if np.isfinite(lpips_raw) and lpips_raw >= 0:
                 lpips_value = lpips_raw
             else:
-                _warn_metric_runtime("LPIPS", f"计算结果无效: {lpips_raw}")
+                _warn_metric_runtime("LPIPS", f"invalid result: {lpips_raw}")
     except Exception as e:
-        _lpips_error_message = f"运行时错误: {e}"
+        _lpips_error_message = f"runtime error: {e}"
         _warn_metric_runtime("LPIPS", _lpips_error_message)
         lpips_value = -1.0
 
-    # === NIQE (Natural Image Quality Evaluator, 无参考指标，越低越好) ===
-    niqe_value = -1.0  # -1 表示未计算
+    # === NIQE (Natural Image Quality Evaluator, no-reference, lower is better) ===
+    niqe_value = -1.0  # -1 means not computed
     try:
         niqe_net, niqe_ok = _get_niqe_model('cpu')
         if niqe_ok and niqe_net is not None:
-            # NIQE 对小图敏感，统一上采样到至少 96x96 保证可计算性。
+            # NIQE is sensitive to small images; upsample to at least 96x96 to keep it computable.
             pred_t = _prepare_metric_tensor(pred_norm_01, min_size=96, to_minus_one_to_one=False)
             with torch.no_grad():
                 niqe_raw = float(niqe_net(pred_t).item())
             if np.isfinite(niqe_raw):
                 niqe_value = niqe_raw
             else:
-                _warn_metric_runtime("NIQE", f"计算结果无效: {niqe_raw}")
+                _warn_metric_runtime("NIQE", f"invalid result: {niqe_raw}")
     except Exception as e:
-        _niqe_error_message = f"运行时错误: {e}"
+        _niqe_error_message = f"runtime error: {e}"
         _warn_metric_runtime("NIQE", _niqe_error_message)
         niqe_value = -1.0
 
@@ -2184,10 +2190,10 @@ def calculate_metrics(original, prediction, mask=None):
 
 def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use_top_k=None, top_k_num=None):
     """
-    评估HR图像立方体质量。
-    【修改点】加入 Top-K 筛选机制，只报告高质量通道的指标。
+    Evaluate the quality of the HR image cube.
+    Adds a Top-K selection mechanism that reports metrics only for high-quality channels.
     """
-    # 如果未提供原始HR，仅返回统计
+    # if no original HR is provided, return statistics only
     if original_hr_cube is None:
         non_zero = hr_cube[hr_cube > 0]
         stats = {
@@ -2198,20 +2204,20 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
         }
         return {'type': 'stats_only', 'stats': stats}
     
-    # 确保维度匹配
+    # ensure dimensions match
     h, w, c = hr_cube.shape
     orig_h, orig_w, orig_c = original_hr_cube.shape
     
     if h != orig_h or w != orig_w or c != orig_c:
-        print(f"警告：裁剪维度以匹配: ({h}x{w}x{c}) vs ({orig_h}x{orig_w}x{orig_c})")
+        print(f"warning: cropping dimensions to match: ({h}x{w}x{c}) vs ({orig_h}x{orig_w}x{orig_c})")
         min_h, min_w, min_c = min(h, orig_h), min(w, orig_w), min(c, orig_c)
         hr_cube = hr_cube[:min_h, :min_w, :min_c]
         original_hr_cube = original_hr_cube[:min_h, :min_w, :min_c]
     
     h, w, c = hr_cube.shape
     
-    # 存储详细结果的列表
-    # 格式: {'metrics': dict, 'quality_score': float, 'channel_idx': int}
+    # list to store detailed results
+    # format: {'metrics': dict, 'quality_score': float, 'channel_idx': int}
     detailed_results = []
 
     if use_top_k is None:
@@ -2219,21 +2225,21 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
     if top_k_num is None:
         top_k_num = int(EVAL_TOP_K_NUM)
 
-    print(f"开始评估 {c} 个通道 (筛选模式: {EVAL_SORT_METRIC if use_top_k else 'ALL'})...")
-    print(f"评估协议: {EVAL_PROTOCOL} (MOSR热点分位={EVAL_MOSR_HOTSPOT_PERCENTILE})")
+    print(f"evaluating {c} channels (selection mode: {EVAL_SORT_METRIC if use_top_k else 'ALL'})...")
+    print(f"evaluation protocol: {EVAL_PROTOCOL} (MOSR hotspot percentile={EVAL_MOSR_HOTSPOT_PERCENTILE})")
 
-    for i in tqdm(range(c), desc="计算指标"):
+    for i in tqdm(range(c), desc="computing metrics"):
 
         hr_channel = hr_cube[:, :, i]
         orig_channel = original_hr_cube[:, :, i]
         
         ch_max = orig_channel.max();
         
-        # 1. 计算该通道的质量分数 (基于原始 GT 图像)
-        # 我们希望找到在 Ground Truth 中本身就是高质量的图，看模型恢复得怎么样
+        # 1. compute this channel's quality score (based on the original GT image)
+        # we want channels that are high quality in the ground truth, to see how well the model restores them
         q_score = calculate_image_quality_score(orig_channel, method=EVAL_SORT_METRIC)
         
-        # 如果通道本身全是 0 (无信号通道)，直接跳过或给0分
+        # if the channel is all zeros (no signal), skip it or give it a score of 0
         if ch_max <= 1e-6:
             metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse':  0.0, 'pcc': 0.0, 'lpips': -1.0, 'niqe': -1.0}
             detailed_results.append({'metrics': metrics, 'quality_score': 0.0, 'channel_idx': i})
@@ -2241,15 +2247,15 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
             
         protocol = str(EVAL_PROTOCOL).strip().lower()
         if protocol == 'mosr':
-            # MOSR 口径：全图评估，不用前景 mask 过滤像素。
+            # MOSR protocol: whole-image evaluation, no foreground-mask pixel filtering.
             metrics = calculate_metrics(orig_channel, hr_channel, mask=None)
         else:
             threshold = ch_max * 0.001
 
-            # legacy 口径：仅在前景 mask 上计算。
+            # legacy protocol: compute only on the foreground mask.
             mask = orig_channel > threshold
 
-            # 确保 Mask 至少有几个像素
+            # ensure the mask has at least a few pixels
             if mask.sum() < 5:
                 metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0, 'pcc': 0.0, 'lpips': -1.0, 'niqe': -1.0}
             else:
@@ -2261,37 +2267,37 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
             'channel_idx': i
         })
 
-    # --- 筛选逻辑 ---    
-    # 1. 按质量分数降序排序
+    # --- selection logic ---
+    # 1. sort by quality score descending
     detailed_results.sort(key=lambda x: x['quality_score'], reverse=True)
     
-    # 2. 决定取多少个通道
+    # 2. decide how many channels to keep
     total_valid = len([r for r in detailed_results if r['metrics']['psnr'] > 0])
     
     if use_top_k:
-        # 取前 K 个，但不能超过实际有效通道数
+        # take the top K, but not more than the actual valid channels
         top_k = min(top_k_num, total_valid)
-        print(f"正在筛选 Top {top_k} (Total Valid: {total_valid}) 个最佳通道进行平均计算...")
+        print(f"selecting the Top {top_k} (Total Valid: {total_valid}) channels for averaging...")
         selected_results = detailed_results[:top_k]
         selection_tag = f"Top {top_k}"
     else:
-        # 使用所有有效通道
+        # use all valid channels
         selected_results = [r for r in detailed_results if r['metrics']['psnr'] > 0]
        
         selection_tag = "All Valid"
 
-    # 3. 计算平均指标
+    # 3. compute the average metrics
     avg_metrics = {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0, 'mse': 0.0, 'pcc': 0.0, 'lpips': 0.0, 'niqe': 0.0}
     count = 0
-    lpips_count = 0  # LPIPS 有效计数
-    niqe_count = 0   # NIQE 有效计数
+    lpips_count = 0  # count of valid LPIPS values
+    niqe_count = 0   # count of valid NIQE values
     
-    # 用于绘图的纯指标列表
+    # plain metric lists for plotting
     final_channel_metrics = []
     
     for item in selected_results:
         m = item['metrics']
-        # 再次确保只统计有效的
+        # again, only count the valid ones
         if m['psnr'] > 0:
             for k in ('psnr', 'ssim', 'mae', 'mse', 'pcc'):
                 avg_metrics[k] += m.get(k, 0.0)
@@ -2302,7 +2308,7 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
                 avg_metrics['niqe'] += m['niqe']
                 niqe_count += 1
             
-            # === 修改：保留通道索引和质量分数以便输出 CSV ===
+            # keep the channel index and quality score for CSV output
             m_out = m.copy()
             m_out['channel_idx'] = item['channel_idx']
             m_out['quality_score'] = item['quality_score']
@@ -2316,23 +2322,23 @@ def evaluate_hr_cube(hr_cube, original_hr_cube=None, calc_high_quality=True, use
         avg_metrics['lpips'] = avg_metrics['lpips'] / lpips_count if lpips_count > 0 else -1.0
         avg_metrics['niqe'] = avg_metrics['niqe'] / niqe_count if niqe_count > 0 else -1.0
 
-    print(f"评估完成。筛选范围: {selection_tag}, 实际计算通道数: {count}")
+    print(f"evaluation done. Selection: {selection_tag}, channels actually computed: {count}")
 
     return {
         'type': 'full_comparison',
         'average_metrics': avg_metrics,
-        'channel_metrics': final_channel_metrics, # 只返回筛选后的用于绘图
+        'channel_metrics': final_channel_metrics,  # return only the selected ones for plotting
         'valid_channels': count,
         'total_channels': c,
-        'selection_tag': selection_tag # 用于后续打印或保存文件名
+        'selection_tag': selection_tag  # used later for printing or naming saved files
     }
 
 def plot_channel_metrics(channel_metrics, output_path, label="All", tag=None):
     """
-    绘制每个通道的评估指标小提琴图，并保存为PNG文件。
-    包含: PSNR, SSIM, PCC, LPIPS(可选), MAE, MSE
+    Plot per-channel evaluation metrics as violin plots and save as a PNG.
+    Includes: PSNR, SSIM, PCC, LPIPS (optional), MAE, MSE.
     """
-    # 支持传入标签（如 All Valid / Top 50）
+    # supports a label (e.g. All Valid / Top 50)
     label = label or "All"
     psnr_all = [m['psnr'] for m in channel_metrics if m['psnr'] > 0]
     ssim_all = [m['ssim'] for m in channel_metrics if m['ssim'] is not None and m['ssim'] > 0]
@@ -2383,20 +2389,20 @@ def plot_channel_metrics(channel_metrics, output_path, label="All", tag=None):
     plot_path = output_path.replace('.imzML', f'_channel_metrics{suffix}.png')
     plt.savefig(plot_path, dpi=300, bbox_inches='tight')
     plt.close()
-    print(f"通道指标分析图已保存到: {plot_path}")
-    print(f"  - 通道数: {len(psnr_all)}, 平均PSNR: {np.mean(psnr_all) if psnr_all else 0:.2f}dB")
-    print(f"  - 平均SSIM: {np.mean(ssim_all) if ssim_all else 0:.4f}")
-    print(f"  - 平均PCC:  {np.mean(pcc_all) if pcc_all else 0:.4f}")
+    print(f"channel-metric analysis plot saved to: {plot_path}")
+    print(f"  - channels: {len(psnr_all)}, mean PSNR: {np.mean(psnr_all) if psnr_all else 0:.2f}dB")
+    print(f"  - mean SSIM: {np.mean(ssim_all) if ssim_all else 0:.4f}")
+    print(f"  - mean PCC:  {np.mean(pcc_all) if pcc_all else 0:.4f}")
     if has_lpips:
-        print(f"  - 平均LPIPS: {np.mean(lpips_all):.4f}")
+        print(f"  - mean LPIPS: {np.mean(lpips_all):.4f}")
     if has_niqe:
-        print(f"  - 平均NIQE:  {np.mean(niqe_all):.4f}")
+        print(f"  - mean NIQE:  {np.mean(niqe_all):.4f}")
 
 
 def _resolve_r_export_anchor(eval_ref_path):
     """
-    将用户选择的评估参考路径归一化为 R 导出数据可识别的 anchor 路径。
-    支持: .npy / _metadata.csv / _mz.txt / .RData 作为入口。
+    Normalize the user-chosen evaluation reference path into an anchor path recognizable by the R-exported data.
+    Supports .npy / _metadata.csv / _mz.txt / .RData as entry points.
     """
     p = os.path.abspath(eval_ref_path)
     lower = p.lower()
@@ -2408,7 +2414,7 @@ def _resolve_r_export_anchor(eval_ref_path):
     if lower.endswith('.npy'):
         return p
     if lower.endswith('.rdata'):
-        # cardinal_clean.R 默认输出: *_cleaned_msi.RData
+        # cardinal_clean.R outputs *_cleaned_msi.RData by default
         if lower.endswith('_cleaned_msi.rdata'):
             return p[:-len('_cleaned_msi.RData')] + '_matrix.npy'
         return os.path.splitext(p)[0] + '_matrix.npy'
@@ -2418,10 +2424,10 @@ def _resolve_r_export_anchor(eval_ref_path):
 
 def load_reference_cube_for_evaluation(eval_ref_path, reference_mzs):
     """
-    统一加载评估参考真值：
-    - .imzML: 原逻辑 load_imzml_to_cube
-    - R 导出入口（.npy/.RData/_metadata.csv/_mz.txt）: load_r_processed_data
-    返回: (cube, display_source)
+    Unified loading of the evaluation reference ground truth:
+    - .imzML: the original load_imzml_to_cube path
+    - R-export entry (.npy/.RData/_metadata.csv/_mz.txt): load_r_processed_data
+    Returns: (cube, display_source)
     """
     if not eval_ref_path:
         return None, None
@@ -2431,97 +2437,97 @@ def load_reference_cube_for_evaluation(eval_ref_path, reference_mzs):
 
     base_name = os.path.basename(src).lower()
     if 'downsampled' in base_name:
-        print("⚠️ 检测到评估参考文件名包含 'downsampled'，这通常是 LR 文件而非 HR 真值。")
-        print("   若用于 PSNR/SSIM 对比，指标会失真；建议选择原始 HR 对应的参考文件。")
+        print("the evaluation reference filename contains 'downsampled', which is usually an LR file, not the HR ground truth.")
+        print("   using it for PSNR/SSIM would distort the metrics; choose the reference file for the original HR.")
 
     if ext == '.imzml':
         cube, _, _ = load_imzml_to_cube(src, reference_mzs)
         return cube, src
 
-    # 非 imzML 统一走 R 导出加载路径
+    # non-imzML inputs go through the R-export loading path
     anchor = _resolve_r_export_anchor(src)
     cube, _, _ = load_r_processed_data(anchor, target_mzs=reference_mzs, mz_tolerance=MZ_TOLERANCE)
     if cube is not None:
         return cube, anchor
 
-    print(f"⚠️ 无法从评估参考加载真值: {src}")
-    print("   支持 .imzML，或 R 导出后的 .npy/.RData/_metadata.csv/_mz.txt 入口。")
-    print("   若选择 .RData，请先运行 export_to_py.R 生成同名 *_matrix.npy 与 *_metadata.csv。")
+    print(f"could not load the ground truth from the evaluation reference: {src}")
+    print("   supports .imzML, or R-exported .npy/.RData/_metadata.csv/_mz.txt entry points.")
+    print("   if you choose .RData, first run export_to_py.R to generate matching *_matrix.npy and *_metadata.csv.")
     return None, src
 
 
 def run_gui_evaluation(args, hr_cube, reference_mzs):
-    """抽取 GUI 评估流程，已移除高质量通道相关内容"""
+    """Extracted GUI evaluation flow; high-quality-channel handling has been removed."""
     root = Tk(); root.withdraw()
     evaluate_option = messagebox.askyesno(
-        "评估选项",
-        "是否要计算PSNR等评估指标？\n\n"
-        "如果选择是，您可以提供：\n"
-        "1) 原始高分辨率 imzML\n"
-        "2) R 导出结果入口（.npy / .RData / _metadata.csv / _mz.txt）"
+        "evaluation options",
+        "compute evaluation metrics such as PSNR?\n\n"
+        "if yes, you can provide:\n"
+        "1) the original high-resolution imzML\n"
+        "2) an R-export entry (.npy / .RData / _metadata.csv / _mz.txt)"
     )
     if not evaluate_option:
         root.destroy()
         return
-    print("请选择用于比较的原始高分辨率文件（imzML 或 R 导出入口）...")
+    print("please choose the original high-resolution file for comparison (imzML or R-export entry)...")
     original_hr_path = filedialog.askopenfilename(
-        title="选择评估参考文件（imzML 或 R 导出入口）",
+        title="choose the evaluation reference file (imzML or R-export entry)",
         filetypes=[
-            ("支持的评估文件", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
-            ("imzML文件", "*.imzML"),
-            ("NumPy矩阵", "*.npy"),
-            ("RData文件", "*.RData"),
-            ("CSV元数据", "*_metadata.csv"),
-            ("MZ文本", "*_mz.txt"),
-            ("所有文件", "*.*")
+            ("supported evaluation files", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
+            ("imzML files", "*.imzML"),
+            ("NumPy matrices", "*.npy"),
+            ("RData files", "*.RData"),
+            ("CSV metadata", "*_metadata.csv"),
+            ("MZ text", "*_mz.txt"),
+            ("all files", "*.*")
         ]
     )
     if not original_hr_path:
         root.destroy()
         return
-    print(f"加载评估参考文件: {original_hr_path}")
+    print(f"loading the evaluation reference file: {original_hr_path}")
     
-    # 添加内存检查
+    # add a memory check
     import psutil
     memory = psutil.virtual_memory()
-    print(f"系统内存状态: 总共 {memory.total / (1024**3):.1f} GB, 可用 {memory.available / (1024**3):.1f} GB")
+    print(f"system memory: total {memory.total / (1024**3):.1f} GB, available {memory.available / (1024**3):.1f} GB")
     
     try:
         original_hr_cube, resolved_source = load_reference_cube_for_evaluation(original_hr_path, reference_mzs)
         if original_hr_cube is None:
-            print("加载评估参考文件失败")
+            print("failed to load the evaluation reference file")
             root.destroy()
             return
-        print(f"✓ 评估参考加载成功: {resolved_source}")
+        print(f"evaluation reference loaded successfully: {resolved_source}")
     except MemoryError:
-        print("内存不足: 无法加载原始高分辨率文件")
-        messagebox.showerror("内存错误", "系统内存不足，无法加载原始高分辨率文件。\n\n建议:\n1. 关闭其他程序\n2. 增加系统内存\n3. 减少参考m/z数量")
+        print("out of memory: cannot load the original high-resolution file")
+        messagebox.showerror("memory error", "not enough system memory to load the original high-resolution file.\n\nsuggestions:\n1. close other programs\n2. add more system memory\n3. reduce the number of reference m/z")
         root.destroy()
         return
     except Exception as e:
-        print(f"加载原始HR文件时出错: {e}")
-        messagebox.showerror("加载错误", f"加载原始HR文件失败: {str(e)}")
+        print(f"error loading the original HR file: {e}")
+        messagebox.showerror("load error", f"failed to load the original HR file: {str(e)}")
         root.destroy()
         return
     
     root.destroy()
-    print("计算评估指标...")
-    # === 新增：中心裁剪预测和真实HR到共同区域 ===
-    # 确保 hr_cube 可用（可能在保存失败/内存不足时被删除）
+    print("computing evaluation metrics...")
+    # center-crop the prediction and the true HR to a common region
+    # ensure hr_cube is available (it may have been deleted on save failure / out of memory)
     if locals().get('hr_cube', None) is None:
         backup_path = args.output.replace('.imzML', '_backup.npy')
         if os.path.isfile(backup_path):
             try:
                 hr_cube = np.load(backup_path)
-                print(f"已从备份加载 hr_cube: {backup_path}")
+                print(f"loaded hr_cube from backup: {backup_path}")
             except Exception as e:
-                print(f"无法从备份加载 hr_cube: {e}")
-                print("跳过评估。")
+                print(f"could not load hr_cube from backup: {e}")
+                print("skipping evaluation.")
                 return
         else:
-            print("hr_cube 不可用，跳过评估。")
+            print("hr_cube unavailable; skipping evaluation.")
             return
-    # 用裁剪后的数据计算评估指标
+    # compute evaluation metrics on the cropped data
     eval_all = evaluate_hr_cube(
         hr_cube,
         original_hr_cube,
@@ -2533,25 +2539,25 @@ def run_gui_evaluation(args, hr_cube, reference_mzs):
         use_top_k=True,
         top_k_num=EVAL_TOP_K_NUM
     )
-    # 输出评估结果
-    print("\n===== 评估结果 =====")
+    # print the evaluation results
+    print("\n===== evaluation results =====")
     print_eval_summary("All Valid", eval_all)
     print_eval_summary(f"Top-K ({eval_top['selection_tag']})", eval_top)
     
-    # === 新增：保存详细 CSV ===
+    # save the detailed CSV
     save_evaluation_csv(eval_all['channel_metrics'], reference_mzs, args.output, suffix='all_valid')
     save_evaluation_csv(eval_top['channel_metrics'], reference_mzs, args.output, suffix='topk')
 
     eval_output_path = args.output.replace('.imzML', '_evaluation.txt')
     write_dual_eval_report(eval_output_path, resolved_source, args.output, eval_all, eval_top)
-    print(f"评估结果已保存到: {eval_output_path}")
+    print(f"evaluation results saved to: {eval_output_path}")
     
-    # 添加绘制图表的选项
-    plot_option = messagebox.askyesno("绘制图表", 
-                                    "是否要绘制各通道的评估指标小提琴图？\n\n这将生成一个PNG文件，显示每个通道的PSNR、SSIM、MAE和MSE分布。")
+    # add an option to plot charts
+    plot_option = messagebox.askyesno("plot charts", 
+                                    "plot per-channel evaluation metric violin plots?\n\nthis generates a PNG showing each channel's PSNR, SSIM, MAE and MSE distributions.")
     
     if plot_option:
-        print("正在生成通道指标小提琴图...")
+        print("generating the channel-metric violin plots...")
         plot_channel_metrics(
             eval_all['channel_metrics'],
             args.output,
@@ -2564,18 +2570,18 @@ def run_gui_evaluation(args, hr_cube, reference_mzs):
             label=eval_top['selection_tag'],
             tag=eval_top['selection_tag']
         )
-        print("图表生成完成。")
+        print("chart generation complete.")
 
 def load_global_norm_json(path="global_norm_params.json"):
-    """读取训练阶段计算的全局归一化参数JSON；不存在则返回None"""
+    """Read the global normalization JSON computed during training; return None if absent."""
     import json, os
     if not os.path.isfile(path):
-        print(f"未找到全局归一化JSON: {path}，回退到输入文件即时统计")
+        print(f"global normalization JSON not found: {path}; falling back to on-the-fly statistics from the input file")
         return None
     try:
         with open(path, 'r') as f:
             d = json.load(f)
-        # 新增：容错校正，保证物理非负
+        # fault-tolerant correction to ensure physical non-negativity
         fixed = False
         if 'linear' in d and isinstance(d['linear'], dict):
             if d['linear'].get('min', 0.0) < 0.0:
@@ -2586,18 +2592,18 @@ def load_global_norm_json(path="global_norm_params.json"):
                 d['log']['min_log'] = 0.0
                 fixed = True
         if fixed:
-            print("⚠ 检测到全局归一化JSON包含负的最小值，已在推理时校正为0（建议重新生成该JSON）")
-        print(f"[推理加载全局归一化] linear=({d['linear']['min']:.3f},{d['linear']['max']:.3f}) "
+            print("the global normalization JSON contains a negative minimum; corrected to 0 at inference (consider regenerating this JSON)")
+        print(f"[inference loaded global norm] linear=({d['linear']['min']:.3f},{d['linear']['max']:.3f}) "
               f"log=({d['log']['min_log']:.3f},{d['log']['max_log']:.3f})")
-        # 额外打印 sqrt_unified（若存在）
+        # also print sqrt_unified if present
         if 'sqrt_unified' in d and isinstance(d['sqrt_unified'], dict):
             try:
-                print(f"[推理加载全局归一化] sqrt_unified.global_sqrt_max={d['sqrt_unified'].get('global_sqrt_max', None)}")
+                print(f"[inference loaded global norm] sqrt_unified.global_sqrt_max={d['sqrt_unified'].get('global_sqrt_max', None)}")
             except Exception:
                 pass
         return d
     except Exception as e:
-        print(f"读取全局归一化JSON失败: {e}")
+        print(f"failed to read the global normalization JSON: {e}")
         return None
 
 def main():
@@ -2606,150 +2612,150 @@ def main():
         hr_cube = None
         device = torch.device(args.device if torch.cuda.is_available() and args.device == 'cuda' else 'cpu')
 
-        print(f"使用设备: {device}")
+        print(f"using device: {device}")
         
-        # 检查CUDA可用性和设备兼容性
+        # check CUDA availability and device compatibility
         if args.device == 'cuda' and torch.cuda.is_available():
-            print(f"CUDA设备信息: {torch.cuda.get_device_name(device)}")
-            print(f"CUDA内存: {torch.cuda.get_device_properties(device).total_memory / 1024**3:.1f} GB")
+            print(f"CUDA device: {torch.cuda.get_device_name(device)}")
+            print(f"CUDA memory: {torch.cuda.get_device_properties(device).total_memory / 1024**3:.1f} GB")
         elif args.device == 'cuda' and not torch.cuda.is_available():
-            print("警告: 请求使用CUDA但CUDA不可用，改用CPU")
+            print("warning: CUDA requested but unavailable; using CPU instead")
             device = torch.device('cpu')
 
-        # 只加载模型一次，避免重复输出
-        print(f"\n正在加载模型: {args.model}")
+        # load the model only once to avoid duplicate output
+        print(f"\nloading the model: {args.model}")
         model, norm_strategy, global_scale_factor, sr_factor, downsample_method, file_log_params, global_norm_from_ckpt = load_model(args.model, device)
         if model is None:
-            raise RuntimeError("模型加载失败(model=None)，请检查上方报错信息（通常是版本/签名不兼容或权重文件损坏）")
+            raise RuntimeError("model loading failed (model=None); check the errors above (usually version/signature incompatibility or a corrupted weights file)")
 
-        # 移除强制启用 BBDM（并避免属性缺失时报错）
+        # remove the forced BBDM enable (and avoid attribute errors when missing)
         if hasattr(model, 'diffusion'):
-            print(f"BBDM 标志: {getattr(model.diffusion, 'use_bbdm', False)}")
+            print(f"BBDM flag: {getattr(model.diffusion, 'use_bbdm', False)}")
             
-            # === 新增：将加载的归一化策略注入到 diffusion 对象 ===
-            # 这确保了 diffusion.py 中的 PCC 逻辑能正确识别是否为 Log 域
+            # inject the loaded normalization strategy into the diffusion object
+            # so the PCC logic in diffusion.py correctly detects whether it is the log domain
             model.diffusion.norm_strategy = norm_strategy
-            print(f"✓ 已同步归一化策略到 Diffusion 模块: {norm_strategy}")
+            print(f"synced the normalization strategy to the Diffusion module: {norm_strategy}")
 
         verify_dropout_status(model)
 
-        # 新增：推理阶段同步 log 域标记
+        # sync the log-domain flag at inference
         if hasattr(model, 'diffusion') and norm_strategy == 'log_unified_diffusion_norm':
             try:
                 model.diffusion.use_log_domain = True
-                print("✓ 推理阶段: diffusion.use_log_domain = True")
+                print("inference: diffusion.use_log_domain = True")
             except Exception as e:
-                print(f"设置 use_log_domain 失败: {e}")
-        # 使用模型返回的sr_factor覆盖命令行参数
+                print(f"failed to set use_log_domain: {e}")
+        # override the command-line argument with the model-returned sr_factor
         downsample_factor = sr_factor
 
-        # 打印配置信息，确保只输出一次
+        # print the config once
         PATCH_SIZE_HR = PATCH_SIZE_LR * downsample_factor
         STEP_HR = STEP_LR * downsample_factor
 
-        print(f"\n===== 最终配置 =====")
-        print(f"  - 设备: {device}")
-        print(f"  - 模型结构: 使用GroupNorm + LeakyReLU/SiLU激活函数")
-        print(f"  - LR Patch大小: {PATCH_SIZE_LR}")
-        print(f"  - HR Patch大小: {PATCH_SIZE_HR}")
-        print(f"  - LR步长: {STEP_LR}")
-        print(f"  - HR步长: {STEP_HR}")
-        print(f"  - 放大倍数: {downsample_factor}")
-        print(f"  - 归一化策略: {norm_strategy}")
-        print(f"  - 全局缩放因子: {global_scale_factor}")
-        print(f"  - 下采样方法: {downsample_method}")
-        print(f"  - 扩散采样步数: {args.sampling_steps if args.sampling_steps is not None else DIFFUSION_SAMPLING_STEPS}")
-        print(f"  - 扩散随机因子eta: {args.eta if args.eta is not None else DIFFUSION_ETA}")
+        print(f"\n===== final config =====")
+        print(f"  - device: {device}")
+        print(f"  - model: GroupNorm + LeakyReLU/SiLU activations")
+        print(f"  - LR patch size: {PATCH_SIZE_LR}")
+        print(f"  - HR patch size: {PATCH_SIZE_HR}")
+        print(f"  - LR stride: {STEP_LR}")
+        print(f"  - HR stride: {STEP_HR}")
+        print(f"  - upscale factor: {downsample_factor}")
+        print(f"  - normalization strategy: {norm_strategy}")
+        print(f"  - global scale factor: {global_scale_factor}")
+        print(f"  - downsampling method: {downsample_method}")
+        print(f"  - diffusion sampling steps: {args.sampling_steps if args.sampling_steps is not None else DIFFUSION_SAMPLING_STEPS}")
+        print(f"  - diffusion eta: {args.eta if args.eta is not None else DIFFUSION_ETA}")
         print(f"=====================\n")
 
-        # === 逻辑优化：归一化参数加载 (合并模式) ===
-        # 1. 以模型权重中的参数为基础 (如果存在)
+        # normalization-parameter loading (merge mode)
+        # 1. start from the params in the model weights (if any)
         global_norm = global_norm_from_ckpt if global_norm_from_ckpt is not None else {}
         if global_norm_from_ckpt is not None:
-            print("✓ 已从模型权重加载基础归一化参数")
+            print("loaded base normalization params from the model weights")
 
-        # 2. 尝试加载外部 JSON
-        # 策略优化：优先查找模型所在目录，其次查找当前工作目录
+        # 2. try to load an external JSON
+        # prefer the model's directory, then the current working directory
         json_norm = None
         if args.model:
             model_dir = os.path.dirname(args.model)
             json_path_model = os.path.join(model_dir, "global_norm_params.json")
             json_norm = load_global_norm_json(json_path_model)
             if json_norm:
-                print(f"✓ 从模型目录加载 JSON: {json_path_model}")
+                print(f"loaded JSON from the model directory: {json_path_model}")
 
         if json_norm is None:
-            # 回退查找当前目录
+            # fall back to the current directory
             json_norm = load_global_norm_json("global_norm_params.json")
             if json_norm:
-                print(f"✓ 从当前目录加载 JSON: global_norm_params.json")
+                print(f"loaded JSON from the current directory: global_norm_params.json")
         
-        # 3. 合并逻辑：外部 JSON 补充/覆盖模型权重
-        #    关键点：如果 JSON 是旧的（只有 linear/log），它不会清除模型权重里的 sqrt_unified
+        # 3. merge: the external JSON supplements/overrides the model weights
+        #    key: if the JSON is old (only linear/log), it will not clear sqrt_unified in the model weights
         if json_norm:
-            print("✓ 合并外部 JSON 参数")
+            print("merged external JSON params")
             for k, v in json_norm.items():
                 global_norm[k] = v
         
-        # 4. 最终检查
+        # 4. final check
         if not global_norm:
             global_norm = None
-            print("⚠️ 未找到任何全局归一化参数 (JSON缺失且模型权重中未保存)")
+            print("no global normalization params found (JSON missing and not saved in the model weights)")
         else:
             keys = list(global_norm.keys())
-            print(f"✓ 最终生效的归一化参数键: {keys}")
+            print(f"final effective normalization param keys: {keys}")
             if 'sqrt_unified' in global_norm:
                 print(f"  - Sqrt Max: {global_norm['sqrt_unified'].get('global_sqrt_max', None)}")
 
-        # 修改加载参考m/z的逻辑，优化内存清理
+        # reference-m/z loading logic with better memory cleanup
         if not args.ref_mz:
-            print("未提供 ref_mz 文件，将从输入 imzML 中提取所有 m/z")
+            print("no ref_mz file provided; extracting all m/z from the input imzML")
             parserIMZ = ImzMLParser(args.input)
             
-            # 获取所有光谱的坐标
+            # get the coordinates of all spectra
             coordinates = parserIMZ.coordinates
             total_spectra = len(coordinates)
-            print(f"正在从 {total_spectra} 个光谱中提取m/z值...")
+            print(f"extracting m/z values from {total_spectra} spectra...")
             
-            # 首先采样部分光谱以估计m/z值数量
-            max_spectra_to_sample = min(total_spectra, 10000)  # 最多采样1000个光谱
+            # first sample some spectra to estimate the number of m/z values
+            max_spectra_to_sample = min(total_spectra, 10000)  # sample at most this many spectra
             sample_indices = np.linspace(0, total_spectra-1, max_spectra_to_sample, dtype=int)
             
-            print(f"采样 {max_spectra_to_sample} 个光谱以估计m/z值数量...")
+            print(f"sampling {max_spectra_to_sample} spectra to estimate the number of m/z values...")
             sample_mzs = []
-            for i in tqdm(sample_indices, desc="采样m/z值"):
+            for i in tqdm(sample_indices, desc="sampling m/z values"):
                 mz_array, _ = parserIMZ.getspectrum(i)
                 sample_mzs.extend(mz_array)
             
-            # 估计唯一m/z值的数量
+            # estimate the number of unique m/z values
             unique_sample_mzs = np.unique(sample_mzs)
             estimated_total_unique_mzs = len(unique_sample_mzs) * (total_spectra / max_spectra_to_sample)
-            estimated_memory_gb = estimated_total_unique_mzs * 4 / (1024**3) # 估计单个通道内存需求(GB)
+            estimated_memory_gb = estimated_total_unique_mzs * 4 / (1024**3)  # estimated per-channel memory (GB)
             
                        
-            print(f"估计唯一m/z值数量: {estimated_total_unique_mzs:.0f}")
-            print(f"处理全部数据估计需要内存: {estimated_memory_gb:.2f} GB")
+            print(f"estimated number of unique m/z values: {estimated_total_unique_mzs:.0f}")
+            print(f"estimated memory to process all data: {estimated_memory_gb:.2f} GB")
             
-            # 确定bin宽度
+            # determine the bin width
             bin_width = args.bin_width
             
-            # 在GUI模式下，询问用户是否调整binning宽度和最大m/z数量
+            # in GUI mode, ask the user whether to adjust the binning width and max m/z count
             if len(sys.argv) == 1 and estimated_total_unique_mzs > 5000:
                 root = Tk()
                 root.withdraw()
                 
-                # 显示警告，询问操作
-                msg = (f"检测到约 {estimated_total_unique_mzs:.0f} 个唯一m/z值，\n"
-                       f"处理全部数据可能需要大量内存。\n\n"
-                       f"请选择如何处理m/z值:")
+                # show a warning and ask what to do
+                msg = (f"detected about {estimated_total_unique_mzs:.0f} unique m/z values,\n"
+                       f"processing all of them may require a lot of memory.\n\n"
+                       f"choose how to handle the m/z values:")
                 
-                options = ["使用默认binning (0.01 Da)", 
-                          "自定义binning宽度", 
-                          "限制最大m/z数量", 
-                          "取消处理"]
+                options = ["use the default binning (0.01 Da)", 
+                          "custom binning width", 
+                          "limit the maximum m/z count", 
+                          "cancel"]
                 
                 choice = simpledialog.askinteger(
-                    "m/z值处理策略",
+                    "m/z handling strategy",
                     msg + "\n\n" + "\n".join([f"{i+1}. {opt}" for i, opt in enumerate(options)]),
                     minvalue=1,
                     maxvalue=len(options),
@@ -2757,15 +2763,15 @@ def main():
                 )
                 
                 if choice == 4 or choice is None:
-                    print("用户取消了处理")
+                    print("the user cancelled")
                     root.destroy()
                     return
                 
-                if choice == 2:  # 自定义binning宽度
+                if choice == 2:  # custom binning width
                    
                     custom_bin_width = simpledialog.askfloat(
-                        "设置binning宽度",
-                        "请输入m/z binning宽度 (Da):",
+                        "set the binning width",
+                        "enter the m/z binning width (Da):",
                         minvalue=0.001,
                         maxvalue=1.0,
                         initialvalue=0.01
@@ -2777,10 +2783,10 @@ def main():
 
 
                 
-                if choice == 3:  # 限制最大m/z数量
+                if choice == 3:  # limit the maximum m/z count
                     max_mzs = simpledialog.askinteger(
-                        "限制m/z数量",
-                        "请输入最大处理的m/z值数量:",
+                        "limit the m/z count",
+                        "enter the maximum number of m/z values to process:",
                         minvalue=100,
                         maxvalue=100000,
                         initialvalue=args.max_mzs
@@ -2790,31 +2796,31 @@ def main():
                 
                 root.destroy()
             
-            print(f"使用binning宽度: {bin_width} Da")
-            print(f"最大处理的m/z值数量: {args.max_mzs}")
+            print(f"using binning width: {bin_width} Da")
+            print(f"maximum m/z values to process: {args.max_mzs}")
             
-            # 清除采样数据并开始提取完整的m/z集合
+            # clear the sampled data and extract the full m/z set
             del sample_mzs, unique_sample_mzs
-            all_mzs = set()  # 使用集合减少内存使用
+            all_mzs = set()  # use a set to reduce memory usage
             
-            # 对所有光谱的m/z进行binning处理
-            for i in tqdm(range(total_spectra), desc="提取并binning m/z值"):
+            # bin the m/z values across all spectra
+            for i in tqdm(range(total_spectra), desc="extracting and binning m/z values"):
                 mz_array, _ = parserIMZ.getspectrum(i)
-                # 应用binning
+                # apply binning
                 binned_mzs = bin_mzs(mz_array, bin_width)
-                all_mzs.update(binned_mzs)  # 修复：binned_mzs 而不是 binnedzs
+                all_mzs.update(binned_mzs)  # binned_mzs, not binnedzs
                 
-                # 优化：减少内存清理频率，从500改为2000
+                # reduce memory-cleanup frequency from every 500 to every 2000
                 if (i+1) % 2000 == 0:
                     gc.collect()
             
-            # 转换为数组并排序
+            # convert to an array and sort
             all_mzs_array = np.array(list(all_mzs))
             all_mzs_array.sort()
             
-            # 如果m/z值数量超过限制，进行降采样
+            # if the number of m/z values exceeds the limit, downsample
             if len(all_mzs_array) > args.max_mzs:
-                print(f"m/z值数量 ({len(all_mzs_array)}) 超过限制 ({args.max_mzs})，进行降采样...")
+                print(f"m/z count ({len(all_mzs_array)}) exceeds the limit ({args.max_mzs}); downsampling...")
                 indices = np.linspace(0, len(all_mzs_array)-1, args.max_mzs, dtype=int)
                 reference_mzs = all_mzs_array[indices]
             else:
@@ -2822,28 +2828,27 @@ def main():
             
             del parserIMZ, all_mzs, all_mzs_array
             gc.collect()
-            print(f"从输入文件提取了 {len(reference_mzs)} 个唯一 m/z 值")
+            print(f"extracted {len(reference_mzs)} unique m/z values from the input file")
             
-            # 保存提取的m/z值，方便下次使用
+            # save the extracted m/z values for next time
             mz_save_path = args.input.replace(".imzML", "_extracted_mzs.npy")
             np.save(mz_save_path, reference_mzs)
-            print(f"已将提取的m/z值保存到: {mz_save_path}")
+            print(f"saved the extracted m/z values to: {mz_save_path}")
         else:
             reference_mzs = np.load(args.ref_mz)
-            # reference_mzs = np.unique(reference_mzs)
-            print(f"从参考文件中加载了 {len(reference_mzs)} 个唯一 m/z 值")
+            print(f"loaded {len(reference_mzs)} unique m/z values from the reference file")
 
         if USE_R_PROCESSED_DATA:
-            print("🔵 [R/PSF模式] 检测到网格化数据，跳过 DBSCAN 聚类以保留完整分辨率。")
-            # 保持原样，不进行聚类
+            print("[R/PSF mode] gridded data detected; skipping DBSCAN clustering to preserve full resolution.")
+            # keep as is, no clustering
             pass
         else:
-            # 仅对非 PSF 的常规 Peak Picking 数据进行聚类
+            # only cluster regular peak-picked data (non-PSF)
             from sklearn.cluster import DBSCAN
             mz_tolerance = MZ_TOLERANCE
             ref_mzs_sorted = np.sort(reference_mzs)
             
-            print(f"执行 DBSCAN 聚类 (eps={mz_tolerance})...")
+            print(f"running DBSCAN clustering (eps={mz_tolerance})...")
             clustering = DBSCAN(eps=mz_tolerance, min_samples=1).fit(ref_mzs_sorted.reshape(-1, 1))
             unique_labels = np.unique(clustering.labels_)
             clustered_ref_mzs = []
@@ -2853,87 +2858,87 @@ def main():
                     clustered_ref_mzs.append(np.mean(cluster_points))
             
             reference_mzs = np.array(clustered_ref_mzs)
-            print(f"统一聚类后参考m/z数量: {len(reference_mzs)} (容差: {mz_tolerance})")
+            print(f"reference m/z count after unified clustering: {len(reference_mzs)} (tolerance: {mz_tolerance})")
 
-        # 加载输入LR图像
-        print(f"\n正在加载输入文件: {args.input}")
+        # load the input LR image
+        print(f"\nloading the input file: {args.input}")
         import warnings
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             
-            # === [修复开始] 智能判断加载方式 ===
+            # smartly decide the loading method
             lr_cube = None
             height, width = 0, 0
             
-            # 1. 如果启用了 R/PSF 数据模式，或者文件名看起来像 PSF 数据，优先尝试加载 .npy
+            # 1. if R/PSF mode is enabled or the filename looks like PSF data, try loading .npy first
             if USE_R_PROCESSED_DATA or "psf" in args.input.lower():
-                print("🔵 检测到 PSF/R 模式，尝试加载 .npy 数据...")
-                # load_r_processed_data 会自动寻找同名的 _matrix.npy
+                print("PSF/R mode detected; trying to load .npy data...")
+                # load_r_processed_data automatically finds the matching _matrix.npy
                 lr_cube, height, width = load_r_processed_data(args.input, reference_mzs)
             
-            # 2. 如果上面没加载到 (或者没开启该模式)，回退到普通 imzML 加载
+            # 2. if nothing loaded above (or the mode is off), fall back to regular imzML loading
             if lr_cube is None:
                 if USE_R_PROCESSED_DATA:
-                    print("⚠️ 未找到配套的 .npy 文件，尝试作为普通 imzML 加载...")
+                    print("matching .npy file not found; trying to load as a regular imzML...")
                 lr_cube, height, width = load_imzml_to_cube(args.input, reference_mzs)
 
         if lr_cube is None:
-            print("加载输入图像失败!")
+            print("failed to load the input image!")
             return
 
-        # === 修改：启用文件级自适应 global_scale 时，跳过“乘 1e6”量纲对齐 ===
+        # when file-level adaptive global_scale is enabled, skip the "x1e6" dimension alignment
         inference_align_factor = 1.0
         if ENABLE_AUTO_INTENSITY_ALIGNMENT and (not ENABLE_FILEWISE_GLOBAL_SCALE):
             cube_max = float(np.max(lr_cube)) if lr_cube.size else 0.0
             if (cube_max > 0.0) and (cube_max < float(AUTO_INTENSITY_ALIGN_THRESHOLD)):
                 inference_align_factor = float(AUTO_INTENSITY_ALIGN_FACTOR)
-                print(f"[数据对齐] 检测到低强度文件 (Max={cube_max:.6f})，放大 {inference_align_factor:g} 倍以适配 global_scale")
+                print(f"[data alignment] low-intensity file detected (Max={cube_max:.6f}); scaling up by {inference_align_factor:g}x to fit global_scale")
                 lr_cube = lr_cube * inference_align_factor
         # ==========================================
 
-        print(f"输入LR图像大小: {height}x{width}, 预计输出HR图像大小: {height*downsample_factor}x{width*downsample_factor}")
+        print(f"input LR image size: {height}x{width}, expected output HR size: {height*downsample_factor}x{width*downsample_factor}")
 
-        # === 新增：显示坐标信息用于诊断 ===
+        # show coordinate info for diagnostics
         if "psf" in args.input.lower():
-             print(f"LR文件坐标系统信息: [PSF模式] 使用隐式网格 ({height}x{width})")
+             print(f"LR file coordinate info: [PSF mode] using an implicit grid ({height}x{width})")
         else:
             try:
                 parser = ImzMLParser(args.input)
                 coords = np.array(parser.coordinates)
                 unique_x = np.unique(coords[:, 0])
                 unique_y = np.unique(coords[:, 1])
-                print(f"LR文件坐标系统信息:")
-                print(f"  - X坐标: 范围={unique_x[0]}~{unique_x[-1]}, 数量={len(unique_x)}")
-                print(f"  - Y坐标: 范围={unique_y[0]}~{unique_y[-1]}, 数量={len(unique_y)}")
+                print(f"LR file coordinate info:")
+                print(f"  - X coords: range={unique_x[0]}~{unique_x[-1]}, count={len(unique_x)}")
+                print(f"  - Y coords: range={unique_y[0]}~{unique_y[-1]}, count={len(unique_y)}")
                 if len(unique_x) > 1:
                     x_diffs = np.diff(np.sort(unique_x))
                     common_x_diff = np.bincount(x_diffs).argmax()
-                    print(f"  - X间距: 最常见={common_x_diff}")
+                    print(f"  - X spacing: most common={common_x_diff}")
                 if len(unique_y) > 1:
                     y_diffs = np.diff(np.sort(unique_y))
                     common_y_diff = np.bincount(y_diffs).argmax()
-                    print(f"  - Y间距: 最常见={common_y_diff}")
+                    print(f"  - Y spacing: most common={common_y_diff}")
             except Exception as e:
-                # 只是诊断信息，出错了也不要打印 traceback 吓人
-                print(f"LR文件坐标系统信息: 无法解析 (非标准XML或Dummy文件)")
+                # diagnostics only; do not print a scary traceback on error
+                print(f"LR file coordinate info: could not parse (non-standard XML or a dummy file)")
             
-        # === 新增：添加信号强度统计信息用于诊断 ===
+        # add signal-intensity statistics for diagnostics
         non_zero_lr = lr_cube[lr_cube > 0]
         if len(non_zero_lr) > 0:
-            print(f"LR数据统计信息:")
-            print(f"  - 最小值(非零): {np.min(non_zero_lr):.2f}")
-            print(f"  - 最大值: {np.max(lr_cube):.2f}")
-            print(f"  - 平均值(非零): {np.mean(non_zero_lr):.2f}")
-            print(f"  - 95%分位点: {np.percentile(non_zero_lr, 95):.2f}")
+            print(f"LR data statistics:")
+            print(f"  - min (non-zero): {np.min(non_zero_lr):.2f}")
+            print(f"  - max: {np.max(lr_cube):.2f}")
+            print(f"  - mean (non-zero): {np.mean(non_zero_lr):.2f}")
+            print(f"  - 95th percentile: {np.percentile(non_zero_lr, 95):.2f}")
         
-        # 应用模型进行超分辨率处理
-        print("应用模型生成超分辨率图像中...")
-        # 传递 sampler 模式到 apply_model_to_image（通过函数属性传递，避免改签名）
+        # apply the model for super-resolution
+        print("applying the model to generate the super-resolution image...")
+        # pass the sampler mode to apply_model_to_image (via a function attribute, to avoid changing the signature)
         apply_model_to_image._sampler_override = getattr(args, 'sampler', 'ddim')
-        print(f"  采样器模式: {apply_model_to_image._sampler_override}")
+        print(f"  sampler mode: {apply_model_to_image._sampler_override}")
         hr_cube = apply_model_to_image(
             model, lr_cube, PATCH_SIZE_LR, STEP_LR, args.batch_size, device,
-            downsample_method=downsample_method,  # [fix] 关键：传入真实方法，避免永远走 skip
+            downsample_method=downsample_method,  # [fix] pass the real method to avoid always taking the skip path
             downsample_factor=downsample_factor,
             norm_strategy=norm_strategy,
             global_scale_factor=global_scale_factor,
@@ -2944,128 +2949,93 @@ def main():
             global_norm=global_norm
         )
 
-        # === 新增：显示强度回拉信息用于诊断 ===
+        # show intensity-rescale info for diagnostics
         if ENABLE_POST_INTENSITY_RESCALE:
             lr_gmax = float(lr_cube.max())
             hr_gmax = float(hr_cube.max())
-            print(f"强度回拉前 - LR_max: {lr_gmax:.2f}, HR_max: {hr_gmax:.2f}")
+            print(f"before intensity rescale - LR_max: {lr_gmax:.2f}, HR_max: {hr_gmax:.2f}")
         # ==========================================
 
-        # === 新增：HR数据分析 ===
+        # HR data analysis
         non_zero_hr = hr_cube[hr_cube > 0]
         if len(non_zero_hr) > 0:
-            print(f"\nHR数据统计信息:")
-            print(f"  - 最小值(非零): {np.min(non_zero_hr):.2f}")
-            print(f"  - 最大值: {np.max(hr_cube):.2f}")
-            print(f"  - 平均值(非零): {np.mean(non_zero_hr):.2f}")
-            print(f"  - 95%分位点: {np.percentile(non_zero_hr, 95):.2f}")
+            print(f"\nHR data statistics:")
+            print(f"  - min (non-zero): {np.min(non_zero_hr):.2f}")
+            print(f"  - max: {np.max(hr_cube):.2f}")
+            print(f"  - mean (non-zero): {np.mean(non_zero_hr):.2f}")
+            print(f"  - 95th percentile: {np.percentile(non_zero_hr, 95):.2f}")
             
-            # 计算和显示强度变化比例
+            # compute and show the intensity change ratio
             lr_max = np.max(lr_cube)
             hr_max = np.max(hr_cube)
             ratio = hr_max / lr_max if lr_max > 0 else 0
 
-            print(f"LR->HR最大强度比例: {ratio:.4f}×")
+            print(f"LR->HR max intensity ratio: {ratio:.4f}x")
 
-        # 添加基本检查，确保HR数据有效
+        # basic check to ensure the HR data is valid
         if hr_cube is None or hr_cube.size == 0:
-            raise ValueError("生成的高分辨率数据无效")
+            raise ValueError("the generated high-resolution data is invalid")
         
         if np.all(hr_cube == 0):
-            print("警告: 生成的高分辨率数据全为零，可能存在问题")
+            print("warning: the generated high-resolution data is all zeros; there may be a problem")
             
-        # 检查是否有NaN或无限值
+        # check for NaN or infinite values
         if np.any(~np.isfinite(hr_cube)):
-            print("警告: 生成的高分辨率数据包含NaN或无限值，已修正")
+            print("warning: the generated high-resolution data contained NaN or infinite values; corrected")
             hr_cube = np.nan_to_num(hr_cube, nan=0.0, posinf=0.0, neginf=0.0)
 
-        # === 物理一致性回填（仅对 skip 下采样生效） ===
-        # 建议保留此处逻辑。如果模型预测略有偏差，这可以强制让原始观测点的数据绝对准确。
-        # if downsample_method == 'skip' and ENABLE_SKIP_REINJECT:
-        #     try:
-        #         skip = int(downsample_factor)
-        #         # 计算切片范围
-        #         limit_y = min(lr_cube.shape[0], hr_cube.shape[0] // skip)
-        #         limit_x = min(lr_cube.shape[1], hr_cube.shape[1] // skip)
-                
-        #         if limit_y > 0 and limit_x > 0:
-        #             print(f"[Skip Reinject] 正在执行物理一致性回填 (Alpha={SKIP_REINJECT_ALPHA})...")
-                    
-        #             # 构造切片 (NumPy 切片效率极高)
-        #             # HR 采样点: 每隔 skip 取一个点
-        #             hr_slice_y = slice(0, limit_y * skip, skip)
-        #             hr_slice_x = slice(0, limit_x * skip, skip)
-                    
-        #             # LR 对应点: 直接取对应区域
-        #             lr_limit_slice_y = slice(0, limit_y)
-        #             lr_limit_slice_x = slice(0, limit_x)
 
-        #             # 执行融合
-        #             # Alpha=0: 完全覆盖（强制一致性）
-        #             # Alpha>0: 软融合（平滑过渡）
-        #             if SKIP_REINJECT_ALPHA <= 0.0:
-        #                 hr_cube[hr_slice_y, hr_slice_x, :] = lr_cube[lr_limit_slice_y, lr_limit_slice_x, :]
-        #             else:
-        #                 hr_orig = hr_cube[hr_slice_y, hr_slice_x, :]
-        #                 lr_orig = lr_cube[lr_limit_slice_y, lr_limit_slice_x, :]
-        #                 hr_cube[hr_slice_y, hr_slice_x, :] = (1.0 - SKIP_REINJECT_ALPHA) * hr_orig + SKIP_REINJECT_ALPHA * lr_orig
-                        
-        #             print(f"  └─ 已修正 {limit_y*limit_x} 个原始观测点的值")
-        #     except Exception as e:
-        #         print(f"回填真实观测值失败: {e}")
-        # =======================================================
-
-        # 保存结果之前释放所有不必要的内存
-        del lr_cube  # 不再需要LR图像
+        # free all unnecessary memory before saving
+        del lr_cube  # the LR image is no longer needed
         gc.collect()
         
-        # 在保存之前添加验证步骤
+        # add a validation step before saving
         try:
-            print("开始保存结果到imzML文件...")
+            print("saving the result to an imzML file...")
             
-            # 释放GPU内存
+            # free GPU memory
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             model.cpu()
             del model
             gc.collect()
             
-            # 检查HR数据中是否有足够的非零值
+            # check that the HR data has enough non-zero values
             non_zero_ratio = np.count_nonzero(hr_cube) / hr_cube.size
-            print(f"HR数据中非零值比例: {non_zero_ratio:.6f}")
+            print(f"non-zero ratio in the HR data: {non_zero_ratio:.6f}")
             
-            # HR数据统计信息
-            print(f"HR数据统计: 最小值={hr_cube.min()}, 最大值={hr_cube.max()}, 平均值={hr_cube.mean()}")
+            # HR data statistics
+            print(f"HR data stats: min={hr_cube.min()}, max={hr_cube.max()}, mean={hr_cube.mean()}")
             
-            # 使用转置后的数据保存
+            # save using the transposed data
             save_imzml(hr_cube, reference_mzs, args.output, args.input)
-            print(f"超分辨率处理完成，结果已保存到 {args.output}")
+            print(f"super-resolution complete; result saved to {args.output}")
             
         except MemoryError as me:
-            print(f"保存时内存不足: {str(me)}")
-            print("尝试使用更节省内存的方法保存...")
+            print(f"out of memory while saving: {str(me)}")
+            print("trying a more memory-efficient save method...")
             
-            # 内存优化方案：逐通道保存为npy文件
+            # memory-efficient approach: save per-channel as npy files
             backup_path = args.output.replace('.imzML', '_backup.npy')
             np.save(backup_path, hr_cube)
-            print(f"已将数据备份到 {backup_path}")
+            print(f"backed up the data to {backup_path}")
             
-            # 清理内存
+            # clean up memory
             del hr_cube
             gc.collect()
 
-        # 检测是否需要进行PSNR评估
+        # check whether PSNR evaluation is needed
         if len(sys.argv) != 1 and args.eval_ref:
-            print(f"[CLI评估] 加载评估参考文件: {args.eval_ref}")
+            print(f"[CLI eval] loading the evaluation reference file: {args.eval_ref}")
             original_hr_cube, resolved_source = load_reference_cube_for_evaluation(args.eval_ref, reference_mzs)
             if original_hr_cube is not None:
-                print(f"[CLI评估] 评估参考加载成功: {resolved_source}")
+                print(f"[CLI eval] evaluation reference loaded successfully: {resolved_source}")
                 hr_cube_local = locals().get('hr_cube', None)
                 if hr_cube_local is None:
                     backup_path = args.output.replace('.imzML', '_backup.npy')
                     if os.path.isfile(backup_path):
                         hr_cube_local = np.load(backup_path)
-                        print(f"[CLI评估] 已从备份加载 hr_cube: {backup_path}")
+                        print(f"[CLI eval] loaded hr_cube from backup: {backup_path}")
 
                 if hr_cube_local is not None:
                     h_pred, w_pred, _ = hr_cube_local.shape
@@ -3092,7 +3062,7 @@ def main():
                         use_top_k=True,
                         top_k_num=EVAL_TOP_K_NUM
                     )
-                    print("\n===== CLI评估结果 =====")
+                    print("\n===== CLI evaluation results =====")
                     print_eval_summary("All Valid", eval_all)
                     print_eval_summary(f"Top-K ({eval_top['selection_tag']})", eval_top)
 
@@ -3101,62 +3071,62 @@ def main():
 
                     eval_output_path = args.output.replace('.imzML', '_evaluation.txt')
                     write_dual_eval_report(eval_output_path, resolved_source, args.output, eval_all, eval_top)
-                    print(f"[CLI评估] 结果已保存到: {eval_output_path}")
+                    print(f"[CLI eval] results saved to: {eval_output_path}")
                 else:
-                    print("[CLI评估] hr_cube 不可用，跳过评估。")
+                    print("[CLI eval] hr_cube unavailable; skipping evaluation.")
             else:
-                print("[CLI评估] 评估参考加载失败，跳过评估。")
+                print("[CLI eval] failed to load the evaluation reference; skipping evaluation.")
 
-        if len(sys.argv) == 1:  # GUI模式
-            # 添加评估选项对话框
+        if len(sys.argv) == 1:  # GUI mode
+            # add an evaluation-option dialog
             root = Tk()
             root.withdraw()
-            evaluate_option = messagebox.askyesno("评估选项", 
-                                                "是否要计算PSNR等评估指标？\n\n"
-                                                "如果选择是，您可以提供：\n"
-                                                "1) 原始高分辨率 imzML\n"
-                                                "2) R 导出结果入口（.npy / .RData / _metadata.csv / _mz.txt）")
+            evaluate_option = messagebox.askyesno("evaluation options", 
+                                                "compute evaluation metrics such as PSNR?\n\n"
+                                                "if yes, you can provide:\n"
+                                                "1) the original high-resolution imzML\n"
+                                                "2) an R-export entry (.npy / .RData / _metadata.csv / _mz.txt)")
             if evaluate_option:
-                print("请选择用于比较的原始高分辨率文件（imzML 或 R 导出入口）...")
+                print("please choose the original high-resolution file for comparison (imzML or R-export entry)...")
                 original_hr_path = filedialog.askopenfilename(
-                    title="选择评估参考文件（imzML 或 R 导出入口）", 
+                    title="choose the evaluation reference file (imzML or R-export entry)", 
                     filetypes=[
-                        ("支持的评估文件", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
-                        ("imzML文件", "*.imzML"),
-                        ("NumPy矩阵", "*.npy"),
-                        ("RData文件", "*.RData"),
-                        ("CSV元数据", "*_metadata.csv"),
-                        ("MZ文本", "*_mz.txt"),
-                        ("所有文件", "*.*")
+                        ("supported evaluation files", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
+                        ("imzML files", "*.imzML"),
+                        ("NumPy matrices", "*.npy"),
+                        ("RData files", "*.RData"),
+                        ("CSV metadata", "*_metadata.csv"),
+                        ("MZ text", "*_mz.txt"),
+                        ("all files", "*.*")
                     ]
                 )
                 if original_hr_path:
-                    print(f"加载评估参考文件: {original_hr_path}")
+                    print(f"loading the evaluation reference file: {original_hr_path}")
                     original_hr_cube, resolved_source = load_reference_cube_for_evaluation(
                         original_hr_path, reference_mzs
                     )
                     if original_hr_cube is None:
-                        print("加载评估参考文件失败，跳过评估。")
+                        print("failed to load the evaluation reference file; skipping evaluation.")
                         return
-                    print(f"✓ 评估参考加载成功: {resolved_source}")
-                    print("计算评估指标...")
-                    # === 新增：中心裁剪预测和真实HR到共同区域 ===
-                    # 在访问 hr_cube 之前确保其已定义；否则尝试从备份加载或跳过评估
+                    print(f"evaluation reference loaded successfully: {resolved_source}")
+                    print("computing evaluation metrics...")
+                    # center-crop the prediction and the true HR to a common region
+                    # ensure hr_cube is defined before accessing it; otherwise load from backup or skip evaluation
                     hr_cube_local = locals().get('hr_cube', None)
                     if hr_cube_local is None:
                         backup_path = args.output.replace('.imzML', '_backup.npy')
                         if os.path.isfile(backup_path):
                             try:
                                 hr_cube_local = np.load(backup_path)
-                                print(f"已从备份加载 hr_cube: {backup_path}")
+                                print(f"loaded hr_cube from backup: {backup_path}")
                             except Exception as e:
-                                print(f"无法从备份加载 hr_cube: {e}")
-                                print("跳过评估。")
+                                print(f"could not load hr_cube from backup: {e}")
+                                print("skipping evaluation.")
                                 return
                         else:
-                            print("hr_cube 不可用，跳过评估。")
+                            print("hr_cube unavailable; skipping evaluation.")
                             return
-                    # 确保后续代码使用已绑定的 hr_cube 变量
+                    # ensure later code uses the bound hr_cube variable
                     hr_cube = hr_cube_local
 
                     h_pred, w_pred, _ = hr_cube.shape
@@ -3171,7 +3141,7 @@ def main():
                     w_start_true = (w_true - w_target) // 2
                     original_hr_cropped = original_hr_cube[h_start_true : h_start_true + h_target,
                                                            w_start_true : w_start_true + w_target, :]
-                    # 用裁剪后的数据计算评估指标
+                    # compute evaluation metrics on the cropped data
                     eval_all = evaluate_hr_cube(
                         hr_cube_cropped,
                         original_hr_cropped,
@@ -3183,7 +3153,7 @@ def main():
                         use_top_k=True,
                         top_k_num=EVAL_TOP_K_NUM
                     )
-                    print("\n===== 评估结果 =====")
+                    print("\n===== evaluation results =====")
                     print_eval_summary("All Valid", eval_all)
                     print_eval_summary(f"Top-K ({eval_top['selection_tag']})", eval_top)
                     
@@ -3192,14 +3162,14 @@ def main():
 
                     eval_output_path = args.output.replace('.imzML', '_evaluation.txt')
                     write_dual_eval_report(eval_output_path, resolved_source, args.output, eval_all, eval_top)
-                    print(f"评估结果已保存到: {eval_output_path}")
+                    print(f"evaluation results saved to: {eval_output_path}")
                     
-                    # 添加绘制图表的选项
-                    plot_option = messagebox.askyesno("绘制图表", 
-                                                    "是否要绘制各通道的评估指标小提琴图？\n\n这将生成一个PNG文件，显示每个通道的PSNR、SSIM、MAE和MSE分布。")
+                    # add an option to plot charts
+                    plot_option = messagebox.askyesno("plot charts", 
+                                                    "plot per-channel evaluation metric violin plots?\n\nthis generates a PNG showing each channel's PSNR, SSIM, MAE and MSE distributions.")
                     
                     if plot_option:
-                        print("正在生成通道指标小提琴图...")
+                        print("generating the channel-metric violin plots...")
                         plot_channel_metrics(
                             eval_all['channel_metrics'],
                             args.output,
@@ -3212,45 +3182,45 @@ def main():
                             label=eval_top['selection_tag'],
                             tag=eval_top['selection_tag']
                         )
-                        print("图表生成完成。")
+                        print("chart generation complete.")
     except SystemExit as e:
-        # 检查是否是用户主动退出（如在文件选择中取消）
+        # check whether the user exited intentionally (e.g. cancelled a file dialog)
         if e.code != 0:
-            print("\n使用示例:")
+            print("\nusage example:")
             print("python apply_superres_unet.py --input input.imzML --output output.imzML --model model.pth --ref_mz ref_mzs.npy --batch_size 32 --device cuda")
-            print("\n参数说明:")
-            print("  --input: 输入低分辨率imzML文件路径")
-            print("  --output: 输出高分辨率imzML文件路径")
-            print("  --model: 训练好的模型路径")
-            print("  --ref_mz: 参考m/z数组文件路径")
-            print("  --batch_size: 推理批次大小 (默认: 32)")
-            print("  --device: 使用设备，可选 'cuda' 或 'cpu' (默认: cuda)")
+            print("\nargument descriptions:")
+            print("  --input: input low-resolution imzML file path")
+            print("  --output: output high-resolution imzML file path")
+            print("  --model: trained model path")
+            print("  --ref_mz: reference m/z array file path")
+            print("  --batch_size: inference batch size (default: 32)")
+            print("  --device: device to use, 'cuda' or 'cpu' (default: cuda)")
 
     except Exception as e:
-        error_msg = f"发生错误: {str(e)}"
+        error_msg = f"an error occurred: {str(e)}"
         print(error_msg)
         import traceback
 
-        # 始终落盘完整堆栈，避免 GUI 模式下错误信息被弹窗吞掉
+        # always write the full stack to disk so GUI mode does not swallow the error in a dialog
         crash_log_path = os.path.join(os.path.dirname(__file__), "apply_superres_unet_crash.log")
         tb_text = traceback.format_exc()
         try:
             with open(crash_log_path, 'w', encoding='utf-8') as fh:
                 fh.write(error_msg + "\n\n")
                 fh.write(tb_text)
-            print(f"错误堆栈已保存到: {crash_log_path}")
+            print(f"error stack saved to: {crash_log_path}")
         except Exception as log_err:
-            print(f"写入错误日志失败: {log_err}")
+            print(f"failed to write the error log: {log_err}")
         
-        # 如果在GUI模式下，显示错误对话框
+        # in GUI mode, show an error dialog
         if len(sys.argv) == 1:
             try:
                 root = Tk()
                 root.withdraw()
-                messagebox.showerror("错误", error_msg + f"\n\n详细堆栈见:\n{crash_log_path}")
+                messagebox.showerror("error", error_msg + f"\n\ndetailed stack at:\n{crash_log_path}")
                 root.destroy()
             except:
-                pass  # 如果显示错误对话框时也出错，就忽略
+                pass  # ignore if showing the error dialog itself fails
 
         traceback.print_exc()
 

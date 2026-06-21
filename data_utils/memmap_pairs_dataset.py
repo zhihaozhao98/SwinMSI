@@ -24,10 +24,10 @@ def _to_numpy(a):
     return np.asarray(a)
 
 class MemmapPairsDataset(Dataset):
-    """
-    Windows 多进程友好的轻量 Dataset：
-    - 只持有 lr/hr 的 memmap 元数据 (filename, dtype, shape)
-    - 在子进程里懒加载打开文件句柄
+    """Lightweight, multiprocessing-friendly dataset.
+
+    Holds only the lr/hr memmap metadata (filename, dtype, shape) and lazily opens
+    the file handles inside each worker process.
     """
     def __init__(
         self,
@@ -67,7 +67,7 @@ class MemmapPairsDataset(Dataset):
         lr = _to_numpy(lr_mm[real_idx])
         hr = _to_numpy(hr_mm[real_idx])
 
-        # 期望是 2D (H,W)
+        # expect 2D (H, W)
         if lr.ndim != 2 or hr.ndim != 2:
             lr = np.squeeze(lr)
             hr = np.squeeze(hr)
@@ -168,7 +168,7 @@ class MemmapPairsDataset(Dataset):
         else:
             local_max_hr = 0.0
 
-        # 关键修复：LR/HR 使用同一缩放基准，避免削弱 LR->HR 幅值映射学习
+        # use a shared scale for LR and HR so the LR->HR magnitude mapping is preserved
         if local_max_lr <= 0.0 and local_max_hr <= 0.0:
             shared_max_val = 1.0
         else:

@@ -131,32 +131,32 @@ def _pick_files_gui(args):
     root.withdraw()
 
     if not args.model:
-        print("请选择模型权重(.pth)...")
+        print("select the model checkpoint (.pth)...")
         args.model = filedialog.askopenfilename(
-            title="选择模型权重",
-            filetypes=[("PyTorch模型", "*.pth"), ("所有文件", "*.*")],
+            title="select model checkpoint",
+            filetypes=[("PyTorch model", "*.pth"), ("all files", "*.*")],
         )
 
     if not args.ref_mz:
-        print("请选择参考m/z(.npy)...")
+        print("select the reference m/z (.npy)...")
         args.ref_mz = filedialog.askopenfilename(
-            title="选择参考m/z",
-            filetypes=[("NumPy数组", "*.npy"), ("所有文件", "*.*")],
+            title="select reference m/z",
+            filetypes=[("NumPy array", "*.npy"), ("all files", "*.*")],
         )
 
     if not args.hr_ref:
-        print("请选择HR参考文件(imzML/npy/RData)...")
+        print("select the HR reference file (imzML/npy/RData)...")
         args.hr_ref = filedialog.askopenfilename(
-            title="选择HR参考文件",
+            title="select HR reference file",
             filetypes=[
-                ("支持文件", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
-                ("所有文件", "*.*"),
+                ("supported files", "*.imzML *.npy *.RData *_metadata.csv *_mz.txt"),
+                ("all files", "*.*"),
             ],
         )
 
     if not args.out_dir:
-        print("请选择结果保存文件夹...")
-        args.out_dir = filedialog.askdirectory(title="选择结果保存文件夹")
+        print("select the output directory...")
+        args.out_dir = filedialog.askdirectory(title="select output directory")
 
     root.destroy()
     return args
@@ -176,7 +176,7 @@ def main():
     parser.add_argument("--gui", action="store_true", help="Use file dialogs to choose inputs")
     args = parser.parse_args()
 
-    # 无参数运行时，自动进入 GUI 选择模式（类似 apply 脚本）
+    # with no arguments, fall back to GUI file selection (like the apply script)
     if len(sys.argv) == 1 or bool(args.gui):
         args = _pick_files_gui(args)
 
@@ -191,13 +191,13 @@ def main():
         missing.append("--out_dir")
     if missing:
         raise FileNotFoundError(
-            "以下路径缺失或无效: " + ", ".join(missing) + "\n"
-            "请通过命令行传参，或使用 --gui / 直接无参数运行进行文件选择。"
+            "the following paths are missing or invalid: " + ", ".join(missing) + "\n"
+            "pass them on the command line, or run with --gui / no arguments to select files."
         )
 
     if args.lr_ref:
         print(f"Note: --lr_ref={args.lr_ref}")
-        print("Note: AE-only 检查仅使用 HR->AE->HR，不使用 LR 文件。")
+        print("Note: the AE-only check uses HR->AE->HR only and does not use the LR file.")
 
     print(f"Resolved --model: {args.model}")
     print(f"Resolved --ref_mz: {args.ref_mz}")

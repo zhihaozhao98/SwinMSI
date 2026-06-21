@@ -158,3 +158,35 @@ cython_debug/
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# ===== Project-specific (MSI super-resolution) =====
+# Editor / IDE settings
+.vscode/
+.idea/
+
+# AI-assistant working files (not for publication)
+.claude/
+CLAUDE.md
+
+# Model weights / checkpoints (large binaries - do not commit)
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+
+# MSI / imaging data and cached arrays (distribute separately, not via git)
+*.imzML
+*.ibd
+*.mzML
+*.raw
+*.npy
+*.npz
+*.pkl
+*.memmap
+
+# Experiment outputs / logs
+runs/
+outputs/
+results/
+*_evaluation*.txt
+*_evaluation*.csv
