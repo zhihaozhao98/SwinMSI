@@ -2,7 +2,7 @@
 
 A systematic benchmark of deep super-resolution (SR) methods for **single-modality**
 mass spectrometry imaging (MSI), and the code for the paper
-*"Super-Resolution for Accelerating Single-Modality Mass Spectrometry Imaging."*
+_"Super-Resolution for Accelerating Single-Modality Mass Spectrometry Imaging."_
 
 The benchmark trains and evaluates seven representative SR approaches for 4× MSI
 reconstruction under one identical pipeline. A simple regression model —
@@ -12,12 +12,12 @@ diffusion-based (BBDM, LDM), and transfer-learning (MOSR) baselines.
 
 ## Methods benchmarked
 
-| Family | Methods |
-|---|---|
-| Interpolation | bilinear, bicubic |
-| Convolutional | U-Net |
-| Transformer | **SwinIR (ours)** |
-| Diffusion | BBDM, LDM |
+| Family            | Methods                                                |
+| ----------------- | ------------------------------------------------------ |
+| Interpolation     | bilinear, bicubic                                      |
+| Convolutional     | U-Net                                                  |
+| Transformer       | **SwinIR (ours)**                                      |
+| Diffusion         | BBDM, LDM                                              |
 | Transfer learning | MOSR (ESRGAN/RRDBNet backbone, applied single-modally) |
 
 ## Installation
@@ -80,8 +80,7 @@ blur followed by 4× bicubic downsampling.
 Large binaries — data files (`*.imzML`, `*.npy`, …) and trained model weights
 (`*.pth`) — are **not** tracked in git. Configure the data locations in `config.py`
 (or via the `MSI_IMZML_FOLDER` / `MSI_BASE_FOLDER` / `MSI_REF_MZ_FILE` environment
-variables). Trained model weights are archived separately on Zenodo
-([DOI to be added upon publication]).
+variables). Trained model weights are available from the corresponding author upon reasonable request.
 
 ## Usage
 
