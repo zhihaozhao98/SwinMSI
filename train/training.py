@@ -1,3 +1,10 @@
+# --- repo-root path bootstrap (auto-added for the train/evaluation/preprocess layout) ---
+import os as _os, sys as _sys
+_repo_root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+if _repo_root not in _sys.path:
+    _sys.path.insert(0, _repo_root)
+# --- end bootstrap ---
+
 import torch
 import time
 import random
@@ -284,7 +291,7 @@ def _get_real_val_apply_module():
         return None
 
     try:
-        import apply_superres_unet as apply_superres_eval
+        from evaluation import apply_superres_unet as apply_superres_eval
         _REAL_VAL_APPLY_MODULE = apply_superres_eval
         return _REAL_VAL_APPLY_MODULE
     except Exception as e:

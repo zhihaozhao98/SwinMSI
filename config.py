@@ -1,15 +1,17 @@
 import os
 import torch
 
-# ===== Paths =====
+# ===== Paths — EDIT THESE to point to your local data =====
+# Each path can also be overridden without editing this file by setting the
+# corresponding environment variable (MSI_IMZML_FOLDER / MSI_BASE_FOLDER / MSI_REF_MZ_FILE).
 # Must match OUTPUT_DIR in the downsampling script. The R/PSF downsampling pipeline
 # stores results under .../processed_results/data/downsampled-4-psf, so point this
 # at the folder that actually contains those .npy files.
-IMZML_FOLDER = r"D:\metaspace data\mouse_data\processed_results\data"
-BASE_FOLDER = r"D:\metaspace data\mouse_data"
+IMZML_FOLDER = os.environ.get("MSI_IMZML_FOLDER", r"D:\metaspace data\mouse_data\processed_results\data")
+BASE_FOLDER = os.environ.get("MSI_BASE_FOLDER", r"D:\metaspace data\mouse_data")
 
 # unified reference m/z file produced by the downsampling script
-REF_MZ_FILE = r"D:\metaspace data\mouse_data\processed_results\data\downsampled-4-psf-bicubic\cmz.npy"
+REF_MZ_FILE = os.environ.get("MSI_REF_MZ_FILE", r"D:\metaspace data\mouse_data\processed_results\data\downsampled-4-psf-bicubic\cmz.npy")
 
 # folders of the downsampled data, keyed by factor and method
 DOWNSAMPLED_FOLDERS = {

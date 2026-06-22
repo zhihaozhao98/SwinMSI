@@ -1,4 +1,11 @@
 # Bilinear / bicubic interpolation super-resolution baseline.
+# --- repo-root path bootstrap (auto-added for the train/evaluation/preprocess layout) ---
+import os as _os, sys as _sys
+_repo_root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+if _repo_root not in _sys.path:
+    _sys.path.insert(0, _repo_root)
+# --- end bootstrap ---
+
 import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 os.environ['OMP_NUM_THREADS'] = '1'

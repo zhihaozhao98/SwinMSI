@@ -1,0 +1,29 @@
+# Python 3.10+
+# Core deep-learning stack — install the CUDA build of torch/torchvision that
+# matches your GPU and driver (see https://pytorch.org). Versions below are the
+# ones used in this work (CUDA 12.8).
+torch==2.11.0
+torchvision==0.26.0
+
+# Scientific computing
+numpy==1.26.4
+pandas==2.3.3
+scipy==1.15.3
+scikit-image==0.25.2
+scikit-learn==1.7.2
+matplotlib==3.10.8
+
+# Mass-spectrometry imaging / image I/O
+pyimzml==1.5.5
+opencv-python==4.12.0.88
+SimpleITK==2.5.5
+
+# Model and utility libraries
+einops==0.8.2
+omegaconf==2.3.0
+tqdm==4.67.1
+psutil==7.2.1
+
+# Perceptual metric for evaluation (LPIPS); pyiqa provides additional IQA metrics
+lpips
+pyiqa

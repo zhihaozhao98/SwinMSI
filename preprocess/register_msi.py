@@ -15,6 +15,13 @@ differences across channels and acquisitions.
 
 Created 2026-05-23 for DESI 200um vs 50um adjacent-slice evaluation.
 """
+# --- repo-root path bootstrap (auto-added for the train/evaluation/preprocess layout) ---
+import os as _os, sys as _sys
+_repo_root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+if _repo_root not in _sys.path:
+    _sys.path.insert(0, _repo_root)
+# --- end bootstrap ---
+
 import numpy as np
 import SimpleITK as sitk
 

@@ -26,6 +26,13 @@ variability between sections -- but relative model rankings remain valid.
 
 Created 2026-05-23.
 """
+# --- repo-root path bootstrap (auto-added for the train/evaluation/preprocess layout) ---
+import os as _os, sys as _sys
+_repo_root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+if _repo_root not in _sys.path:
+    _sys.path.insert(0, _repo_root)
+# --- end bootstrap ---
+
 import os
 os.environ.setdefault('KMP_DUPLICATE_LIB_OK', 'TRUE')
 
@@ -45,14 +52,14 @@ from omegaconf import OmegaConf
 # `models` and break `apply_superres_unet`'s imports. ResShift's path is added
 # lazily inside load_resshift() (and only when --model resshift is used).
 # ----------------------------------------------------------------------------
-RESSHIFT_DIR = r'G:\python\ResShift-journal'
+RESSHIFT_DIR = os.environ.get('RESSHIFT_DIR', '')  # optional ResShift baseline: set this env var to use --model resshift
 MSI_DIR      = os.path.dirname(os.path.abspath(__file__))
 if MSI_DIR not in sys.path:
     sys.path.insert(0, MSI_DIR)
 
 # Borrow IO / evaluation / save / plot from apply_superres_unet
 import apply_superres_unet as A   # noqa: E402
-from register_msi import register_cubes, apply_transform_to_cube  # noqa: E402
+from preprocess.register_msi import register_cubes, apply_transform_to_cube  # noqa: E402
 
 
 # ============================================================================
