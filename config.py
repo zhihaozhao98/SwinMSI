@@ -63,6 +63,17 @@ HR_PAD_MULTIPLE = LR_PAD_MULTIPLE * CURRENT_STAGE
 TRAIN_RATIO = 0.7
 VAL_RATIO = 0.2
 RANDOM_SEED = 42
+# Split granularity:
+#   'dataset' = whole datasets are assigned to train/val/test (no patch from one dataset
+#               ever appears in two splits). This matches the manuscript's "dataset-level"
+#               split and prevents train/test leakage. RECOMMENDED.
+#   'patch'   = legacy behavior: pool all patches and shuffle globally (fast, but patches
+#               from the same image can land in both train and test -> leakage).
+SPLIT_LEVEL = 'dataset'
+# Dataset basenames (substring match, no extension) that must be held out as the TEST set
+# and are NEVER used for training/validation. Put the reported benchmark image(s) here so
+# the evaluation is on genuinely unseen data. Leave empty [] for a random dataset-level split.
+HELD_OUT_TEST_FILES = ['2018_01_22_DESIMousebrain_coronal']
 
 MZ_TOLERANCE = 0.1
 
@@ -301,7 +312,7 @@ NONINTERACTIVE_MANUAL_FILTER = False      # no manual filtering in non-interacti
 NONINTERACTIVE_OVERWRITE_LOADED_PKL = False  # whether to write back the loaded pkl after training
 
 # ===== Learning-rate scheduler =====
-SCHEDULER_PATIENCE = 15         # decay LR after 15 epochs without improvement
+SCHEDULER_PATIENCE = 100        # hold LR ~1e-4 for the high-LR phase (match paper's 300@1e-4); was 15 (decayed too fast on unrepresentative val loss)
 SCHEDULER_FACTOR = 0.7          # decay multiplier
 SCHEDULER_MIN_LR = 1e-5         # LR floor
 

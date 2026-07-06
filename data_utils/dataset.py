@@ -39,6 +39,8 @@ from config import (
     SANITIZE_NONFINITE_IN_DATASET,
     USE_R_PROCESSED_DATA,
     RESULTS_FOLDER,  # used by the cleanup_memmap safety check
+    SPLIT_LEVEL,
+    HELD_OUT_TEST_FILES,
 )
 from .patch_operations import patch_has_sufficient_data
 import json
@@ -726,13 +728,24 @@ class MSIPatchDatasetOverlapping(Dataset):
             self.train_indices = loaded_data['train_indices']
             self.val_indices = loaded_data['val_indices']
             self.test_indices = loaded_data['test_indices']
-            
+
             # rebuild the training index set for augmentation checks
             self.train_indices_set = set(self.train_indices)
 
             self.image_norm_params = loaded_data['image_norm_params']
             self.channel_norm_params = loaded_data['channel_norm_params']
             self.patch_source_info = loaded_data['patch_source_info']
+
+            # Re-derive the train/val/test split from the CURRENT config (SPLIT_LEVEL /
+            # HELD_OUT_TEST_FILES) rather than trusting the split saved in the cache. This makes
+            # a change of split policy (e.g., holding out a benchmark dataset) take effect on the
+            # cached patches WITHOUT re-patching the whole dataset. Patches are reused as-is;
+            # only the split assignment is recomputed.
+            if len(self.patch_source_info) == len(self.lr_patches):
+                self._split_data()
+            else:
+                print("warning: patch_source_info length != patches; keeping the cached split "
+                      "(set NONINTERACTIVE_DATA_STRATEGY='reprocess' to rebuild with the new split).")
 
             # after loading, crop HR patches to a multiple of the downsampling factor
             print("\nchecking and cropping HR patches to a multiple of the downsampling factor...")
@@ -849,35 +862,84 @@ class MSIPatchDatasetOverlapping(Dataset):
     # MODIFIED: Splits into train, validation, and test based on PATCHES (Random Shuffle) to ensure consistent distribution
     def _split_data(self):
         """
-        Switch from per-file splitting to a global random patch shuffle split.
-        Reason: fixes the train/val/test loss distribution mismatch so the val set reflects training difficulty.
+        Split patches into train/val/test.
+
+        SPLIT_LEVEL='dataset' (default, recommended): assign WHOLE datasets to each split so
+        no dataset contributes patches to more than one split (no train/test leakage; this is
+        the "dataset-level" split described in the manuscript). Any dataset whose basename
+        matches an entry in HELD_OUT_TEST_FILES is forced into the test split and is never
+        used for training/validation.
+
+        SPLIT_LEVEL='patch' (legacy): pool all patches and shuffle globally. Fast, but patches
+        from the same image can appear in both train and test.
         """
-        # note: len() still works if already converted to a numpy array
         if len(self.lr_patches) == 0:
             print("Warning: No patches loaded, cannot split data.")
             return
 
         num_patches = len(self.lr_patches)
-        print(f"\n=== dataset split (global random patch shuffle) ===")
+
+        # ---- legacy global patch shuffle ----
+        if str(SPLIT_LEVEL).lower() == 'patch':
+            print(f"\n=== dataset split (global random patch shuffle) ===")
+            print(f"total patches: {num_patches}")
+            indices = np.arange(num_patches)
+            np.random.seed(self.random_seed)
+            np.random.shuffle(indices)
+            train_end = int(num_patches * self.train_ratio)
+            val_end = train_end + int(num_patches * self.val_ratio)
+            self.train_indices = indices[:train_end].tolist()
+            self.val_indices = indices[train_end:val_end].tolist()
+            self.test_indices = indices[val_end:].tolist()
+            self.train_indices_set = set(self.train_indices)
+            print(f"patch allocation -> train: {len(self.train_indices)}, val: {len(self.val_indices)}, test: {len(self.test_indices)}")
+            return
+
+        # ---- dataset-level split (no leakage) ----
+        print(f"\n=== dataset split (dataset-level, no leakage) ===")
         print(f"total patches: {num_patches}")
-        print("note: per-file exclusive splitting is disabled to fix the loss distribution mismatch.")
 
-        # generate all indices and shuffle
-        indices = np.arange(num_patches)
-        np.random.seed(self.random_seed)
-        np.random.shuffle(indices)
+        # group patch indices by their source dataset (hr_path)
+        groups = {}
+        for idx in range(num_patches):
+            src = self.patch_source_info[idx][0]  # hr_path
+            groups.setdefault(src, []).append(idx)
+        files = sorted(groups.keys())
 
-        # compute the split points
-        train_end = int(num_patches * self.train_ratio)
-        val_end = train_end + int(num_patches * self.val_ratio)
+        def _base(f):
+            return os.path.splitext(os.path.basename(str(f)))[0]
 
-        self.train_indices = indices[:train_end].tolist()
-        self.val_indices = indices[train_end:val_end].tolist()
-        self.test_indices = indices[val_end:].tolist()
+        held = [h for h in (HELD_OUT_TEST_FILES or []) if h]
+        test_files = [f for f in files if any(h in _base(f) for h in held)]
+        remaining = [f for f in files if f not in test_files]
 
-        # build sets for fast lookup
+        rng = np.random.RandomState(self.random_seed)
+        remaining = list(remaining)
+        rng.shuffle(remaining)
+
+        if test_files:
+            # explicit held-out test set; split the rest into train/val only
+            denom = self.train_ratio + self.val_ratio
+            n_train = int(round(len(remaining) * (self.train_ratio / denom))) if denom > 0 else len(remaining)
+            train_files = remaining[:n_train]
+            val_files = remaining[n_train:]
+        else:
+            # random dataset-level split by ratio
+            n = len(remaining)
+            n_train = int(n * self.train_ratio)
+            n_val = int(n * self.val_ratio)
+            train_files = remaining[:n_train]
+            val_files = remaining[n_train:n_train + n_val]
+            test_files = remaining[n_train + n_val:]
+
+        self.train_indices = [i for f in train_files for i in groups[f]]
+        self.val_indices = [i for f in val_files for i in groups[f]]
+        self.test_indices = [i for f in test_files for i in groups[f]]
         self.train_indices_set = set(self.train_indices)
 
+        print(f"datasets -> train: {len(train_files)}, val: {len(val_files)}, test: {len(test_files)}")
+        if held:
+            print(f"held-out test datasets ({len(test_files)}): " + ", ".join(_base(f) for f in test_files))
         print(f"patch allocation -> train: {len(self.train_indices)}, val: {len(self.val_indices)}, test: {len(self.test_indices)}")
 
     def get_train_dataset(self):

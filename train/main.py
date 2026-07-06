@@ -1526,6 +1526,20 @@ def main():
                 norm_strategy=NORM_STRATEGY,
             )
 
+            # RealVal (in-training PSNR-based model selection, the paper's protocol) needs the
+            # FULL patch_source_info and the global reference m/z on the eval dataset. The memory-
+            # mapped MemmapPairsDataset does not carry them, so attach them from the full dataset.
+            # Without this, RealVal is skipped and best-model/early-stop fall back to patch-space
+            # MAE, which plateaus almost immediately (the bicubic-residual dominates it) and stops
+            # training ~26x too early (badly under-trained, e.g. SSIM collapses).
+            _psi = getattr(full_dataset, 'patch_source_info', None)
+            _ref = getattr(full_dataset, 'global_reference_mzs', None)
+            for _ds in (train_dataset, val_dataset, test_dataset):
+                _ds.patch_source_info = _psi
+                _ds.global_reference_mzs = _ref
+            print(f"[RealVal-fix] attached patch_source_info (n={0 if _psi is None else len(_psi)}) "
+                  f"and global_reference_mzs (n={0 if _ref is None else len(_ref)}) to the memmap datasets")
+
     # actually create the DataLoader here (otherwise train_dataloader is undefined)
     train_dataloader = DataLoader(
         train_dataset,

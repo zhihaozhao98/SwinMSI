@@ -487,6 +487,14 @@ def _run_real_validation(model, device, real_val_cache, global_norm_data, *, nor
                 global_norm=global_norm_data,
             )
 
+            # The full HR image is not always an exact 4x of the LR (e.g. 230x182 vs 4x57=228,
+            # 4x45=180), so SR (= 4x LR) and HR can differ by 1-2 px. Crop both to the common
+            # spatial size so the per-channel metric does not raise a shape mismatch.
+            _ch = min(hr_cube.shape[0], sr_cube.shape[0])
+            _cw = min(hr_cube.shape[1], sr_cube.shape[1])
+            hr_cube = hr_cube[:_ch, :_cw, :]
+            sr_cube = sr_cube[:_ch, :_cw, :]
+
             for local_idx, channel_idx in enumerate(channel_indices):
                 orig_channel = hr_cube[:, :, local_idx]
                 pred_channel = sr_cube[:, :, local_idx]
@@ -1510,14 +1518,20 @@ def train_model(
                     json.dump(global_norm_data, f, indent=4)
             except Exception as e:
                 print(f"failed to save JSON: {e}")
+        elif not should_update_best_this_epoch:
+            # Non-monitoring epoch (RealVal enabled but not evaluated this epoch): the monitored
+            # metric (RealVal PSNR) was NOT re-measured, so the early-stopping counter must stay
+            # put. Counting patience every epoch while only measuring every REAL_VAL_EVERY epochs
+            # would stop training ~REAL_VAL_EVERY times too soon (badly under-trained).
+            pass
         else:
             patience_counter += 1
             best_value_for_log = float('inf') if best_monitor_value is None else float(best_monitor_value)
             print(f"val {monitor_msg} did not improve ({current_monitor_value:.6f} >= {best_value_for_log:.6f}). Patience: {patience_counter}/{patience}")
 
-            # early stopping
+            # early stopping (patience is now counted in monitoring checks, not raw epochs)
             if patience_counter >= patience:
-                print(f"\nearly stopping triggered! {monitor_msg} did not improve over {patience} consecutive epochs.")
+                print(f"\nearly stopping triggered! {monitor_msg} did not improve over {patience} consecutive checks.")
                 print(f"best model from epoch {best_epoch}, value: {best_value_for_log:.6f}")
                 break
 
