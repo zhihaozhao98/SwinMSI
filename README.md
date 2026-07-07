@@ -1,14 +1,23 @@
-# Deep Super-Resolution for Mass Spectrometry Imaging
+# SwinMSI: Single-Modality Super-Resolution for Accelerating Mass Spectrometry Imaging
 
-A systematic benchmark of deep super-resolution (SR) methods for **single-modality**
-mass spectrometry imaging (MSI), and the code for the paper
-_"Super-Resolution for Accelerating Single-Modality Mass Spectrometry Imaging."_
+**SwinMSI** reconstructs a full high-resolution MSI dataset (all m/z channels) from a
+single fast, low-resolution acquisition — using only the MSI data itself, with **no
+auxiliary optical modality or external pretraining corpus** — so that high spatial
+resolution can be traded for far shorter acquisition time.
 
-The benchmark trains and evaluates seven representative SR approaches for 4× MSI
-reconstruction under one identical pipeline. A simple regression model —
-**SwinIR with a plain Charbonnier loss and a parameter-free pixel-space residual
-connection** — gives the highest quantitative fidelity, outperforming convolutional,
-diffusion-based (BBDM, LDM), and transfer-learning (MOSR) baselines.
+This repository is the code for the paper
+_"SwinMSI: Single-Modality Super-Resolution for Accelerating Mass Spectrometry Imaging,"_
+a systematic benchmark of deep super-resolution (SR) methods for single-modality MSI.
+It trains and evaluates seven representative SR approaches for 4× reconstruction under
+one identical pipeline. A simple regression model — **SwinMSI (a SwinIR backbone) with a
+plain Charbonnier loss and a parameter-free pixel-space residual connection** — gives the
+highest quantitative fidelity, outperforming convolutional (U-Net), diffusion-based
+(BBDM, LDM), and transfer-learning (MOSR) baselines.
+
+> **Quickstart:** run ×4 super-resolution in your browser with the
+> [Colab notebook](https://colab.research.google.com/github/ZZh-CSU/MSI-Super-Resolution-Reconstruction/blob/main/examples/quickstart_colab.ipynb)
+> (`examples/quickstart_colab.ipynb`) — it downloads a sample DESI imzML and a trained
+> checkpoint and reconstructs one acquisition.
 
 ## Methods benchmarked
 
@@ -16,11 +25,25 @@ diffusion-based (BBDM, LDM), and transfer-learning (MOSR) baselines.
 | ----------------- | ------------------------------------------------------ |
 | Interpolation     | bilinear, bicubic                                      |
 | Convolutional     | U-Net                                                  |
-| Transformer       | **SwinIR (ours)**                                      |
+| Transformer       | **SwinMSI (ours)** — SwinIR backbone                    |
 | Diffusion         | BBDM, LDM                                              |
 | Transfer learning | MOSR (ESRGAN/RRDBNet backbone, applied single-modally) |
 
 ## Installation
+
+**With [uv](https://docs.astral.sh/uv/) (recommended):**
+
+```bash
+uv sync                    # create .venv and install everything (generates uv.lock)
+uv sync --extra metrics    # also install lpips / pyiqa for the LPIPS metric
+uv run python train/main.py  # run any command inside the environment
+```
+
+`pyproject.toml` pulls the CUDA 12.8 build of torch/torchvision from the official PyTorch
+index; for a different CUDA version (or CPU-only) edit the index URL under
+`[[tool.uv.index]]`.
+
+**With pip:**
 
 ```bash
 # Python 3.10+; install the CUDA build of torch matching your GPU (see pytorch.org)
@@ -35,8 +58,11 @@ Tested with Python 3.10 and PyTorch (CUDA 12.8) on a single NVIDIA RTX 4090 (BF1
 ```
 .
 ├── config.py                   # All configuration (paths, model, training)
-├── requirements.txt            # Python dependencies
+├── pyproject.toml              # uv / PEP 621 project + dependencies
+├── requirements.txt            # Python dependencies (pip)
 ├── global_norm_params.json     # Saved global normalization parameters
+├── examples/
+│   └── quickstart_colab.ipynb  # One-click ×4 SR demo (auto-downloads data + weights)
 ├── train/
 │   ├── main.py                 # Training entry point
 │   ├── training.py             # Training / fine-tuning loop
@@ -50,6 +76,7 @@ Tested with Python 3.10 and PyTorch (CUDA 12.8) on a single NVIDIA RTX 4090 (BF1
 │   ├── ae_only_recon_check.py  # Autoencoder reconstruction check (for LDM)
 │   └── draw_channel_metrics_from_csv.py
 ├── preprocess/
+│   ├── cardinal_to_python_peakpick.py # Pure-Python peak picking (R/Cardinal-free)
 │   ├── register_msi.py         # Shared affine registration for real adjacent sections
 │   ├── _diag_imzml.py          # imzML diagnostics
 │   └── download_metaspace.ipynb # Download public MSI datasets from METASPACE
@@ -77,12 +104,31 @@ Public training data are 70 high-resolution MSI datasets in imzML format from
 Low-resolution inputs are synthesized retrospectively by Gaussian point-spread-function
 blur followed by 4× bicubic downsampling.
 
+The self-acquired DESI-MSI datasets (rat brain, kidney, and testis; 200 µm and 50 µm
+imzML) are released on Hugging Face:
+[huggingface.co/datasets/Jack4688/MSI-SuperRes-DESI](https://huggingface.co/datasets/Jack4688/MSI-SuperRes-DESI)
+(CC-BY-4.0). Trained model weights for the benchmarked configurations will be released in
+a companion Hugging Face model repository.
+
 Large binaries — data files (`*.imzML`, `*.npy`, …) and trained model weights
 (`*.pth`) — are **not** tracked in git. Configure the data locations in `config.py`
 (or via the `MSI_IMZML_FOLDER` / `MSI_BASE_FOLDER` / `MSI_REF_MZ_FILE` environment
-variables). Trained model weights are available from the corresponding author upon reasonable request.
+variables).
 
 ## Usage
+
+### 0. Peak-pick imzML without R (optional)
+
+The MSI matrices were peak-picked with the R package Cardinal, but the identical pipeline
+(MAD peak picking at SNR = 3, 0.1-Da alignment, ≥ 0.3 % occurrence filtering, and TIC
+normalization) is reproduced in pure Python — **no R installation required**:
+
+```bash
+python preprocess/cardinal_to_python_peakpick.py INPUT.imzML --outdir OUT
+```
+
+This writes `<name>_matrix.npy`, `<name>_mz.txt`, and `<name>_metadata.csv` in the exact
+format the training/evaluation code expects (`USE_R_PROCESSED_DATA = True` in `config.py`).
 
 ### 1. Configure
 
@@ -101,7 +147,7 @@ PATCH_SIZE_LR     = 64         # HR patch = 4 x 64 = 256
 python train/main.py
 ```
 
-SwinIR is trained for 300 epochs at learning rate 1e-4, then fine-tuned for 100 epochs
+SwinMSI is trained for 300 epochs at learning rate 1e-4, then fine-tuned for 100 epochs
 at 1e-5, with a single Charbonnier loss and the parameter-free pixel-space residual
 connection.
 

@@ -11,7 +11,7 @@ training/evaluation matrices:
     readImzML                             ->  pyimzml.ImzMLParser
     peakPick(method="mad", SNR=3)         ->  MAD noise on the mean spectrum,
                                               find_peaks with height >= SNR * MAD
-    peakAlign(tolerance=0.5, units="mz")  ->  greedy 0.5-Da binning of the peak list
+    peakAlign(tolerance=0.1, units="mz")  ->  greedy 0.1-Da binning of the peak list
     peakFilter(freq.min=0.3)              ->  keep peaks present in >= 0.3% of spectra
     normalize(method="tic")               ->  per-pixel total-ion-current normalization
     export_to_py.R (RData -> .npy/.csv)   ->  np.save of the (n_pixels, n_features) matrix
@@ -86,7 +86,7 @@ def pick_peaks(grid, mean_spec):
 
 
 def align_peaks(peak_mzs, tol=ALIGN_TOL_DA):
-    """peakAlign(tolerance=0.5): greedily merge peaks within `tol` Da into one bin."""
+    """peakAlign(tolerance=0.1): greedily merge peaks within `tol` Da into one bin."""
     peak_mzs = np.sort(np.asarray(peak_mzs, float))
     if peak_mzs.size == 0:
         return peak_mzs
