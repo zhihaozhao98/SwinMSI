@@ -3,40 +3,42 @@ name = "swinmsi"
 version = "1.0.0"
 description = "SwinMSI: single-modality super-resolution for accelerating mass spectrometry imaging (MSI)."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11,<3.13"
 license = { text = "MIT" }
 authors = [
     { name = "Zhihao Zhao" },
     { name = "Hongmei Lu", email = "hongmeilu@csu.edu.cn" },
 ]
 
-# Core runtime dependencies (versions used in this work; CUDA 12.8 build of torch).
+# Core runtime dependencies, pinned to the exact versions used to produce the paper
+# (CUDA 12.1 build of torch on a single NVIDIA RTX 4090).
 dependencies = [
-    "torch==2.11.0",
-    "torchvision==0.26.0",
+    "torch==2.5.1",
+    "torchvision==0.20.1",
     "numpy==1.26.4",
-    "pandas==2.3.3",
-    "scipy==1.15.3",
-    "scikit-image==0.25.2",
-    "scikit-learn==1.7.2",
-    "matplotlib==3.10.8",
-    "pyimzml==1.5.5",
-    "opencv-python==4.12.0.88",
+    "scipy==1.13.1",
+    "scikit-image==0.24.0",
+    "scikit-learn==1.8.0",
+    "pandas==2.3.0",
+    "matplotlib==3.9.2",
+    "opencv-python==4.11.0.86",
     "SimpleITK==2.5.5",
-    "einops==0.8.2",
+    "pyimzml==1.5.5",
+    "einops==0.8.1",
     "omegaconf==2.3.0",
-    "tqdm==4.67.1",
-    "psutil==7.2.1",
+    "tqdm==4.66.5",
+    "psutil==5.9.0",
 ]
 
 [project.optional-dependencies]
 # Perceptual metric (LPIPS) and extra image-quality metrics; needed only to reproduce
 # the LPIPS column. Install with:  uv sync --extra metrics
-metrics = ["lpips", "pyiqa"]
+metrics = ["lpips==0.1.4", "pyiqa==0.1.14.1"]
 
 [project.urls]
 Repository = "https://github.com/ZZh-CSU/MSI-Super-Resolution-Reconstruction"
 Dataset = "https://huggingface.co/datasets/Jack4688/MSI-SuperRes-DESI"
+Weights = "https://huggingface.co/Jack4688/SwinMSI-weights"
 
 # --- uv configuration ---------------------------------------------------------
 # This is research code that is run in place (python train/main.py, etc.), not an
@@ -44,14 +46,14 @@ Dataset = "https://huggingface.co/datasets/Jack4688/MSI-SuperRes-DESI"
 [tool.uv]
 package = false
 
-# Pull the CUDA 12.8 builds of torch/torchvision from the official PyTorch index.
+# Pull the CUDA 12.1 builds of torch/torchvision from the official PyTorch index.
 # For a different CUDA version (or CPU-only), change the URL below to the matching
 # index from https://pytorch.org (e.g. .../whl/cpu or .../whl/cu124).
 [tool.uv.sources]
-torch = { index = "pytorch-cu128" }
-torchvision = { index = "pytorch-cu128" }
+torch = { index = "pytorch-cu121" }
+torchvision = { index = "pytorch-cu121" }
 
 [[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
 explicit = true

@@ -31,26 +31,65 @@ highest quantitative fidelity, outperforming convolutional (U-Net), diffusion-ba
 
 ## Installation
 
-**With [uv](https://docs.astral.sh/uv/) (recommended):**
+The environment is managed with [**uv**](https://docs.astral.sh/uv/). `pyproject.toml`
+declares the dependencies and `uv.lock` pins the exact resolved versions, so the
+environment is fully reproducible.
+
+**1. Install uv** (once, any shell):
 
 ```bash
-uv sync                    # create .venv and install everything (generates uv.lock)
-uv sync --extra metrics    # also install lpips / pyiqa for the LPIPS metric
-uv run python train/main.py  # run any command inside the environment
+# macOS / Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# Windows PowerShell
+powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+# or, in any Python:  pip install uv
 ```
 
-`pyproject.toml` pulls the CUDA 12.8 build of torch/torchvision from the official PyTorch
-index; for a different CUDA version (or CPU-only) edit the index URL under
-`[[tool.uv.index]]`.
+**2. Create the environment and install the packages** (from the repository root):
 
-**With pip:**
+```bash
+git clone https://github.com/ZZh-CSU/MSI-Super-Resolution-Reconstruction.git
+cd MSI-Super-Resolution-Reconstruction
+uv sync                    # creates .venv and installs the locked dependencies
+uv sync --extra metrics    # optional: also install lpips / pyiqa for the LPIPS metric
+```
+
+`uv sync` reads `uv.lock` and reproduces the exact environment (no manual `pip install`
+needed). `pyproject.toml` pulls the CUDA 12.1 build of torch/torchvision from the official
+PyTorch index; for a different CUDA version (or CPU-only) edit the index URL under
+`[[tool.uv.index]]` and re-run `uv sync`.
+
+**3. Verify the environment runs — one pass, no data or weights required:**
+
+```bash
+uv run python examples/smoke_test.py
+```
+
+Expected output (device/version vary):
+
+```text
+device            : cuda
+torch             : 2.5.1+cu121
+SwinMSI parameters: 11.9 M
+input  (LR) shape : (1, 1, 64, 64)
+output (SR) shape : (1, 1, 256, 256)
+OK: environment and model run correctly (4x super-resolution).
+```
+
+Run any other command inside the environment by prefixing it with `uv run`, e.g.
+`uv run python train/main.py`.
+
+<details>
+<summary>Alternative: install with pip</summary>
 
 ```bash
 # Python 3.10+; install the CUDA build of torch matching your GPU (see pytorch.org)
 pip install -r requirements.txt
 ```
 
-Tested with Python 3.10 and PyTorch (CUDA 12.8) on a single NVIDIA RTX 4090 (BF16).
+</details>
+
+Tested with Python 3.12 and PyTorch 2.5.1 (CUDA 12.1) on a single NVIDIA RTX 4090 (BF16).
 `lpips` / `pyiqa` are optional (imported only when the LPIPS metric is computed).
 
 ## Repository structure
@@ -62,6 +101,7 @@ Tested with Python 3.10 and PyTorch (CUDA 12.8) on a single NVIDIA RTX 4090 (BF1
 ├── requirements.txt            # Python dependencies (pip)
 ├── global_norm_params.json     # Saved global normalization parameters
 ├── examples/
+│   ├── smoke_test.py           # Environment check: build model + 4× forward pass
 │   └── quickstart_colab.ipynb  # One-click ×4 SR demo (auto-downloads data + weights)
 ├── train/
 │   ├── main.py                 # Training entry point
