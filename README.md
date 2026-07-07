@@ -107,8 +107,10 @@ blur followed by 4× bicubic downsampling.
 The self-acquired DESI-MSI datasets (rat brain, kidney, and testis; 200 µm and 50 µm
 imzML) are released on Hugging Face:
 [huggingface.co/datasets/Jack4688/MSI-SuperRes-DESI](https://huggingface.co/datasets/Jack4688/MSI-SuperRes-DESI)
-(CC-BY-4.0). Trained model weights for the benchmarked configurations will be released in
-a companion Hugging Face model repository.
+(CC-BY-4.0). The trained model weights (SwinMSI, U-Net, BBDM, and LDM) are available on
+Hugging Face:
+[huggingface.co/Jack4688/SwinMSI-weights](https://huggingface.co/Jack4688/SwinMSI-weights)
+(CC-BY-4.0).
 
 Large binaries — data files (`*.imzML`, `*.npy`, …) and trained model weights
 (`*.pth`) — are **not** tracked in git. Configure the data locations in `config.py`
