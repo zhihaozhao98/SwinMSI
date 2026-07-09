@@ -87,15 +87,14 @@ def tissue_dice(a, b, frac=0.10):
     return float(2.0 * inter / s) if s > 0 else 0.0
 
 
-def apply_affine(img, warp, shape_hw, interp=cv2.INTER_LINEAR):
+def apply_affine(img, warp, shape_hw, interp=cv2.INTER_NEAREST):
     """Apply the 2x3 warp to `img` by inverse mapping onto an H x W grid.
 
     interp:
-        cv2.INTER_LINEAR  (default) reproduces the reported adjacent-section
-                          metrics (Table S6);
-        cv2.INTER_NEAREST keeps the ion-image pixels crisp for display and avoids
-                          a second bilinear smoothing, as described for the
-                          channel images in Method S1 / Figure S3.
+        cv2.INTER_NEAREST (default) keeps the ion-image pixels crisp and avoids a
+                          second bilinear smoothing, matching the nearest-neighbor
+                          warping described in Method S1 / Figure S2 / Figure S3;
+        cv2.INTER_LINEAR  bilinear alternative (smoother, but blurs MSI pixels).
     """
     H, W = shape_hw
     return cv2.warpAffine(img.astype(np.float32), warp, (W, H),
