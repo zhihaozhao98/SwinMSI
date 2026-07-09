@@ -195,8 +195,11 @@ def parse_args():
     ap.add_argument('--anchor_mzs', type=str, default=None,
                     help='Override anchor m/z list, comma-separated '
                          '(e.g. "760.5851,888.6221")')
-    ap.add_argument('--no_bspline', action='store_true',
-                    help='Skip B-spline refinement (affine only)')
+    ap.add_argument('--use_bspline', action='store_true',
+                    help='Opt in to B-spline (local elastic) refinement on top of '
+                         'the affine. Default OFF: the reported real-data results '
+                         'use affine only, with NO deformable warp (Method S1; see '
+                         'preprocess/register_ecc.py). B-spline is exploratory only.')
     ap.add_argument('--bspline_grid', type=int, default=8,
                     help='B-spline NxN control grid resolution')
     ap.add_argument('--anchor_tol', type=float, default=0.15,
@@ -364,11 +367,11 @@ def main():
     else:
         print(f'\n[5/7] registering SR to HR  '
               f'(mode={args.reg_mode}, '
-              f'affine{"+B-spline" if not args.no_bspline else " only (no B-spline)"})...')
+              f'affine{"+B-spline" if args.use_bspline else " only (no B-spline, default)"})...')
         transform, reg_log, (fixed_anchor, moving_anchor) = register_cubes(
             moving_cube=sr_cube, fixed_cube=hr_cube,
             anchor_mzs=anchors, reference_mzs=reference_mzs,
-            use_bspline=(not args.no_bspline),
+            use_bspline=args.use_bspline,
             bspline_grid=args.bspline_grid,
             anchor_tol=args.anchor_tol,
             mode=args.reg_mode,

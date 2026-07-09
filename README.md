@@ -117,7 +117,8 @@ Tested with Python 3.12 and PyTorch 2.5.1 (CUDA 12.1) on a single NVIDIA RTX 409
 │   └── draw_channel_metrics_from_csv.py
 ├── preprocess/
 │   ├── cardinal_to_python_peakpick.py # Pure-Python peak picking (R/Cardinal-free)
-│   ├── register_msi.py         # Shared affine registration for real adjacent sections
+│   ├── register_ecc.py         # Shared-affine ECC registration for real adjacent sections (Method S1; used for the results)
+│   ├── register_msi.py         # Alternative MI affine + optional B-spline (exploratory; NOT used for the reported results)
 │   ├── _diag_imzml.py          # imzML diagnostics
 │   └── download_metaspace.ipynb # Download public MSI datasets from METASPACE
 ├── models/

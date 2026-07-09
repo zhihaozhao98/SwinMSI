@@ -2,6 +2,17 @@
 """
 SimpleITK-based registration utility for MSI cubes (real adjacent-slice setting).
 
+    NOTE -- EXPLORATORY / ALTERNATIVE UTILITY, NOT THE REPORTED METHOD.
+    The paper's reported real-data results (Method S1; Figure 5c,d, Figure S3,
+    Table S6) use a SINGLE global-affine ECC registration with NO deformable
+    warp -- see preprocess/register_ecc.py. Method S1 deliberately avoids any
+    deformable (B-spline) warp, which would locally bend the SR image to match
+    the HR and fabricate molecular distributions not present in the data. The
+    Mattes-MI affine + optional B-spline procedure below is provided only as an
+    exploratory alternative; the B-spline (local elastic) refinement was NOT
+    used for the reported results (evaluation runs with affine only / B-spline
+    disabled).
+
 Used to align a `moving_cube` (e.g. the SR output of a model in HR-scale frame)
 to a `fixed_cube` (e.g. the ground-truth HR cube measured on an adjacent tissue
 section) using 1-N anchor m/z channels with strong anatomical contrast.
