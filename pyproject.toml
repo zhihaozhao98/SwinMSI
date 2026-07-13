@@ -1,9 +1,9 @@
 [project]
 name = "swinmsi"
 version = "1.0.0"
-description = "SwinMSI: single-modality super-resolution for accelerating mass spectrometry imaging (MSI)."
+description = "SwinMSI: window-attention super-resolution exploiting long-range self-similarity for mass spectrometry imaging (MSI)."
 readme = "README.md"
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.13,<3.14"
 license = { text = "MIT" }
 authors = [
     { name = "Zhihao Zhao" },

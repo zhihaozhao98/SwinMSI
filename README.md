@@ -1,4 +1,4 @@
-# SwinMSI: Single-Modality Super-Resolution for Accelerating Mass Spectrometry Imaging
+# SwinMSI: Window-Attention Super-Resolution Exploiting Long-Range Self-Similarity for Mass Spectrometry Imaging
 
 **SwinMSI** reconstructs a full high-resolution MSI dataset (all m/z channels) from a
 single fast, low-resolution acquisition — using only the MSI data itself, with **no
@@ -15,7 +15,7 @@ highest quantitative fidelity, outperforming convolutional (U-Net), diffusion-ba
 (BBDM, LDM), and transfer-learning (MOSR) baselines.
 
 > **Quickstart:** run ×4 super-resolution in your browser with the
-> [Colab notebook](https://colab.research.google.com/github/ZZh-CSU/MSI-Super-Resolution-Reconstruction/blob/main/examples/quickstart_colab.ipynb)
+> [Colab notebook](https://colab.research.google.com/github/zhihaozhao98/SwinMSI/blob/main/examples/quickstart_colab.ipynb)
 > (`examples/quickstart_colab.ipynb`) — it downloads a sample DESI imzML and a trained
 > checkpoint and reconstructs one acquisition.
 
@@ -48,8 +48,8 @@ powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
 **2. Create the environment and install the packages** (from the repository root):
 
 ```bash
-git clone https://github.com/ZZh-CSU/MSI-Super-Resolution-Reconstruction.git
-cd MSI-Super-Resolution-Reconstruction
+git clone https://github.com/zhihaozhao98/SwinMSI.git
+cd SwinMSI
 uv sync                    # creates .venv and installs the locked dependencies
 uv sync --extra metrics    # optional: also install lpips / pyiqa for the LPIPS metric
 ```
@@ -79,17 +79,7 @@ OK: environment and model run correctly (4x super-resolution).
 Run any other command inside the environment by prefixing it with `uv run`, e.g.
 `uv run python train/main.py`.
 
-<details>
-<summary>Alternative: install with pip</summary>
-
-```bash
-# Python 3.10+; install the CUDA build of torch matching your GPU (see pytorch.org)
-pip install -r requirements.txt
-```
-
-</details>
-
-Tested with Python 3.12 and PyTorch 2.5.1 (CUDA 12.1) on a single NVIDIA RTX 4090 (BF16).
+Tested with Python 3.13 and PyTorch 2.5.1 (CUDA 12.1) on a single NVIDIA RTX 4090 (BF16).
 `lpips` / `pyiqa` are optional (imported only when the LPIPS metric is computed).
 
 ## Repository structure
@@ -98,7 +88,6 @@ Tested with Python 3.12 and PyTorch 2.5.1 (CUDA 12.1) on a single NVIDIA RTX 409
 .
 ├── config.py                   # All configuration (paths, model, training)
 ├── pyproject.toml              # uv / PEP 621 project + dependencies
-├── requirements.txt            # Python dependencies (pip)
 ├── global_norm_params.json     # Saved global normalization parameters
 ├── examples/
 │   ├── smoke_test.py           # Environment check: build model + 4× forward pass
@@ -147,10 +136,10 @@ blur followed by 4× bicubic downsampling.
 
 The self-acquired DESI-MSI datasets (rat brain, kidney, and testis; 200 µm and 50 µm
 imzML) are released on Hugging Face:
-[huggingface.co/datasets/Jack4688/MSI-SuperRes-DESI](https://huggingface.co/datasets/Jack4688/MSI-SuperRes-DESI)
+[huggingface.co/datasets/ZhihaoZhao/MSI-SuperRes-DESI](https://huggingface.co/datasets/ZhihaoZhao/MSI-SuperRes-DESI)
 (CC-BY-4.0). The trained model weights (SwinMSI, U-Net, BBDM, and LDM) are available on
 Hugging Face:
-[huggingface.co/Jack4688/SwinMSI-weights](https://huggingface.co/Jack4688/SwinMSI-weights)
+[huggingface.co/ZhihaoZhao/SwinMSI-weights](https://huggingface.co/ZhihaoZhao/SwinMSI-weights)
 (CC-BY-4.0).
 
 Large binaries — data files (`*.imzML`, `*.npy`, …) and trained model weights
