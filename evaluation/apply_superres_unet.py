@@ -379,7 +379,8 @@ def parse_args():
     else:
         # command-line mode
         args = parser.parse_args()
-        required_args = ['input', 'output', 'model', 'ref_mz']
+        # ref_mz is optional: if omitted, all m/z are auto-extracted from the input imzML (see below)
+        required_args = ['input', 'output', 'model']
         missing = [arg for arg in required_args if not getattr(args, arg)]
         if missing:
             missing_str = ', '.join(f'--{arg}' for arg in missing)
