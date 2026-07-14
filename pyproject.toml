@@ -7,6 +7,10 @@ requires-python = ">=3.13,<3.14"
 license = { text = "MIT" }
 authors = [
     { name = "Zhihao Zhao" },
+    { name = "Yuanxia Lv" },
+    { name = "Yaoyu Zhuang" },
+    { name = "Zhimin Zhang", email = "zmzhang@csu.edu.cn" },
+    { name = "Qian Wu", email = "qianwu@csu.edu.cn" },
     { name = "Hongmei Lu", email = "hongmeilu@csu.edu.cn" },
 ]
 
