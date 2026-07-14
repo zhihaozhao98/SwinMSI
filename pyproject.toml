@@ -36,9 +36,9 @@ dependencies = [
 metrics = ["lpips==0.1.4", "pyiqa==0.1.14.1"]
 
 [project.urls]
-Repository = "https://github.com/ZZh-CSU/MSI-Super-Resolution-Reconstruction"
-Dataset = "https://huggingface.co/datasets/Jack4688/MSI-SuperRes-DESI"
-Weights = "https://huggingface.co/Jack4688/SwinMSI-weights"
+Repository = "https://github.com/zhihaozhao98/SwinMSI"
+Dataset = "https://huggingface.co/datasets/ZhihaoZhao/MSI-SuperRes-DESI"
+Weights = "https://huggingface.co/ZhihaoZhao/SwinMSI-weights"
 
 # --- uv configuration ---------------------------------------------------------
 # This is research code that is run in place (python train/main.py, etc.), not an

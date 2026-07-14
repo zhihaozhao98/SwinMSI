@@ -1,13 +1,17 @@
 # SwinMSI: Window-Attention Super-Resolution Exploiting Long-Range Self-Similarity for Mass Spectrometry Imaging
 
 **SwinMSI** reconstructs a full high-resolution MSI dataset (all m/z channels) from a
-single fast, low-resolution acquisition — using only the MSI data itself, with **no
-auxiliary optical modality or external pretraining corpus** — so that high spatial
-resolution can be traded for far shorter acquisition time.
+single fast, low-resolution acquisition, so that high spatial resolution can be traded
+for far shorter acquisition time. It uses a Swin-Transformer (window-attention) backbone
+whose shifted-window self-attention exploits the **long-range self-similarity** of MSI ion
+images — the recurrent anatomical structures (cortical layers, cerebellar folia,
+white-matter tracts) — to recover fine detail that convolutional networks miss. The model
+operates on the MSI data alone, so no co-registered optical modality is required.
 
 This repository is the code for the paper
-_"SwinMSI: Single-Modality Super-Resolution for Accelerating Mass Spectrometry Imaging,"_
-a systematic benchmark of deep super-resolution (SR) methods for single-modality MSI.
+_"SwinMSI: Window-Attention Super-Resolution Exploiting Long-Range Self-Similarity for
+Mass Spectrometry Imaging,"_ a systematic benchmark of deep super-resolution (SR) methods
+for single-modality MSI.
 It trains and evaluates seven representative SR approaches for 4× reconstruction under
 one identical pipeline. A simple regression model — **SwinMSI (a SwinIR backbone) with a
 plain Charbonnier loss and a parameter-free pixel-space residual connection** — gives the
@@ -80,6 +84,8 @@ Run any other command inside the environment by prefixing it with `uv run`, e.g.
 `uv run python train/main.py`.
 
 Tested with Python 3.13 and PyTorch 2.5.1 (CUDA 12.1) on a single NVIDIA RTX 4090 (BF16).
+Python 3.13 is the newest version supported by the pinned PyTorch 2.5.1 build; Python 3.14
+is not yet covered by official PyTorch wheels, so the environment targets 3.13.
 `lpips` / `pyiqa` are optional (imported only when the LPIPS metric is computed).
 
 ## Repository structure
@@ -108,8 +114,7 @@ Tested with Python 3.13 and PyTorch 2.5.1 (CUDA 12.1) on a single NVIDIA RTX 409
 │   ├── cardinal_to_python_peakpick.py # Pure-Python peak picking (R/Cardinal-free)
 │   ├── register_ecc.py         # Shared-affine ECC registration for real adjacent sections (Method S1; used for the results)
 │   ├── register_msi.py         # Alternative MI affine + optional B-spline (exploratory; NOT used for the reported results)
-│   ├── _diag_imzml.py          # imzML diagnostics
-│   └── download_metaspace.ipynb # Download public MSI datasets from METASPACE
+│   └── _diag_imzml.py          # imzML diagnostics
 ├── models/
 │   ├── swinir.py               # SwinIR backbone (final model)
 │   ├── unet.py                 # U-Net baseline
@@ -130,9 +135,11 @@ from anywhere in the project.
 ## Data and model weights
 
 Public training data are 70 high-resolution MSI datasets in imzML format from
-[METASPACE](https://metaspace2020.eu) (see `preprocess/download_metaspace.ipynb`).
-Low-resolution inputs are synthesized retrospectively by Gaussian point-spread-function
-blur followed by 4× bicubic downsampling.
+[METASPACE](https://metaspace2020.eu) (mouse brain and kidney, `FINISHED` status). They
+can be browsed and downloaded from the METASPACE website, or queried programmatically with
+the [`metaspace2020`](https://pypi.org/project/metaspace2020/) Python client. Low-resolution
+inputs are synthesized retrospectively by Gaussian point-spread-function blur followed by
+4× bicubic downsampling.
 
 The self-acquired DESI-MSI datasets (rat brain, kidney, and testis; 200 µm and 50 µm
 imzML) are released on Hugging Face:
