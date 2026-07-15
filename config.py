@@ -75,6 +75,14 @@ SPLIT_LEVEL = 'dataset'
 # the evaluation is on genuinely unseen data. Leave empty [] for a random dataset-level split.
 HELD_OUT_TEST_FILES = ['2018_01_22_DESIMousebrain_coronal']
 
+# Datasets whose filename contains ANY of these keywords are EXCLUDED from the whole
+# pipeline (train/val/test). Used to hold an entire organ out so it stays a genuine,
+# unseen cross-organ generalization test.
+#   []                      = use every dataset      -> full-dataset MAIN-BENCHMARK model
+#   ['kidney', 'kidnezz']   = hold kidney out (60/70) -> BRAIN-ONLY cross-organ model
+# NOTE: set this back to [] before training/committing the main-benchmark model.
+EXCLUDE_TRAIN_KEYWORDS = ['kidney', 'kidnezz']
+
 MZ_TOLERANCE = 0.1
 
 # ===== Patch filtering thresholds =====
@@ -363,7 +371,8 @@ REAL_VAL_EVERY = 10                 # run real evaluation every N epochs (also a
 REAL_VAL_MAX_CHANNELS = 64          # number of validation channels sampled
 REAL_VAL_MONITOR_METRIC = 'psnr'    # 'psnr' | 'ssim' | 'pcc' | 'mae' | 'mse' | 'lpips' | 'niqe'
 REAL_VAL_MONITOR_USE_TOP_K = True   # True = pick best by Top-K metric; False = by All Valid
-RESULTS_FOLDER = os.path.join(BASE_FOLDER, f"results_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}_progressive")  # x2->x4 progressive ablation; avoids overwriting the directly-trained best_model
+_EXCL_TAG = "_brainonly" if EXCLUDE_TRAIN_KEYWORDS else ""
+RESULTS_FOLDER = os.path.join(BASE_FOLDER, f"results_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}_progressive{_EXCL_TAG}")  # _brainonly keeps the kidney-held-out run separate from the full-70 model
 os.makedirs(RESULTS_FOLDER, exist_ok=True)
 MZ_CLUSTERING_METHOD = 'dbscan'
 

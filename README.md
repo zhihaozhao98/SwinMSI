@@ -8,6 +8,15 @@ images — the recurrent anatomical structures (cortical layers, cerebellar foli
 white-matter tracts) — to recover fine detail that convolutional networks miss. The model
 operates on the MSI data alone, so no co-registered optical modality is required.
 
+<p align="center">
+  <img src="docs/figure1_architecture.png" alt="SwinMSI architecture" width="100%">
+</p>
+
+<p align="center"><em>SwinMSI ×4 super-resolution: shallow feature extraction, deep feature
+extraction by six stacked residual Swin Transformer blocks (RSTB), and a pixel-shuffle
+reconstruction head, with a parameter-free pixel-space residual connection to the
+bicubic-upsampled input.</em></p>
+
 This repository is the code for the paper
 _"SwinMSI: Window-Attention Super-Resolution Exploiting Long-Range Self-Similarity for
 Mass Spectrometry Imaging,"_ a systematic benchmark of deep super-resolution (SR) methods

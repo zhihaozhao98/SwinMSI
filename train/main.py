@@ -1338,7 +1338,16 @@ def main():
     else:
         file_pairs = pair_files(current_data_folder, IMZML_FOLDER, LR_SUFFIX)
     # ===============================
-    
+
+    # --- organ hold-out: drop pairs whose LR filename matches any excluded keyword
+    #     (config.EXCLUDE_TRAIN_KEYWORDS) so a held-out organ stays a genuine unseen test
+    _excl = getattr(cfg_module, 'EXCLUDE_TRAIN_KEYWORDS', []) or []
+    if _excl:
+        _before = len(file_pairs)
+        file_pairs = [(_hr, _lr) for (_hr, _lr) in file_pairs
+                      if not any(str(_k).lower() in os.path.basename(_lr).lower() for _k in _excl)]
+        print(f"[EXCLUDE] dropped {_before - len(file_pairs)} pair(s) matching {_excl}; {len(file_pairs)} dataset(s) remain")
+
     if not file_pairs:
         print("error: no valid file pairs found")
         exit(1)
