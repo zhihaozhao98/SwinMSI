@@ -144,7 +144,7 @@ from anywhere in the project.
 ## Data and model weights
 
 Public training data are 70 high-resolution MSI datasets in imzML format from
-[METASPACE](https://metaspace2020.eu) (mouse brain and kidney, `FINISHED` status). They
+[METASPACE](https://metaspace2020.eu) (60 rodent-brain and 10 kidney sections). They
 can be browsed and downloaded from the METASPACE website, or queried programmatically with
 the [`metaspace2020`](https://pypi.org/project/metaspace2020/) Python client. Low-resolution
 inputs are synthesized retrospectively by Gaussian point-spread-function blur followed by

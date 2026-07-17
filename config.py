@@ -42,7 +42,7 @@ USE_PROGRESSIVE_MODEL = False
 # 'SwinIR_Classical' (~28M params, stronger but slower, needs more data)
 # 'UNet' (legacy, converges below bicubic on MSI SR, not recommended)
 # 'UNet_4x_Progressive' (legacy progressive training)
-MODEL_TYPE = 'SwinIR_Classical'
+MODEL_TYPE = 'UNet'
 
 # ===== Patches and data processing =====
 PATCH_SIZE_LR = 64
@@ -81,7 +81,7 @@ HELD_OUT_TEST_FILES = ['2018_01_22_DESIMousebrain_coronal']
 #   []                      = use every dataset      -> full-dataset MAIN-BENCHMARK model
 #   ['kidney', 'kidnezz']   = hold kidney out (60/70) -> BRAIN-ONLY cross-organ model
 # NOTE: set this back to [] before training/committing the main-benchmark model.
-EXCLUDE_TRAIN_KEYWORDS = ['kidney', 'kidnezz']
+EXCLUDE_TRAIN_KEYWORDS = []
 
 MZ_TOLERANCE = 0.1
 
