@@ -167,9 +167,10 @@ variables).
 
 ### 0. Peak-pick imzML without R (optional)
 
-The MSI matrices were peak-picked with the R package Cardinal, but the identical pipeline
-(MAD peak picking at SNR = 3, 0.1-Da alignment, ≥ 0.3 % occurrence filtering, and TIC
-normalization) is reproduced in pure Python — **no R installation required**:
+The MSI matrices published with this work were peak-picked with the R package Cardinal.
+The same four-step pipeline (per-spectrum MAD peak picking at SNR = 3, 0.1-Da alignment,
+occurrence filtering, and TIC normalization) is also provided as a pure-Python
+equivalent — **no R installation required**:
 
 ```bash
 python preprocess/cardinal_to_python_peakpick.py INPUT.imzML --outdir OUT
@@ -177,6 +178,13 @@ python preprocess/cardinal_to_python_peakpick.py INPUT.imzML --outdir OUT
 
 This writes `<name>_matrix.npy`, `<name>_mz.txt`, and `<name>_metadata.csv` in the exact
 format the training/evaluation code expects (`USE_R_PROCESSED_DATA = True` in `config.py`).
+
+> **Equivalent, not identical.** This is an independent reimplementation: low-level
+> peak-detection details differ from Cardinal's, so the feature set is close to but not
+> the same as the published one (on the benchmark image: 1,802 vs 1,902 features, with
+> 85 % of the Cardinal peaks matched within the 0.1-Da alignment tolerance). Use it to
+> process **new** imzML data in a pure-Python workflow; to reproduce the published
+> results exactly, use the deposited processed matrices instead.
 
 ### 1. Configure
 

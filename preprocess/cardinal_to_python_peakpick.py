@@ -1,20 +1,30 @@
 # -*- coding: utf-8 -*-
 """
-Pure-Python replacement for the R/Cardinal preprocessing pipeline
+Pure-Python equivalent of the R/Cardinal preprocessing pipeline
 (cardinal_clean.R + export_to_py.R). No R installation is required.
 
-It reproduces, step for step, the Cardinal workflow used to build the
+It follows the same four steps as the Cardinal workflow used to build the
 training/evaluation matrices:
 
     Cardinal (R)                         ->  this script (Python)
     ----------------------------------       -------------------------------------
     readImzML                             ->  pyimzml.ImzMLParser
-    peakPick(method="mad", SNR=3)         ->  MAD noise on the mean spectrum,
+    peakPick(method="mad", SNR=3)         ->  per-spectrum MAD noise floor,
                                               find_peaks with height >= SNR * MAD
-    peakAlign(tolerance=0.1, units="mz")  ->  greedy 0.1-Da binning of the peak list
-    peakFilter(freq.min=0.3)              ->  keep peaks present in >= 0.3% of spectra
+    peakAlign(tolerance=0.5, units="mz")  ->  reference axis = peaks of the mean spectrum,
+                                              greedily binned (see ALIGN_TOL_DA below)
+    peakFilter(freq.min=0.3)              ->  keep bins in which a peak was DETECTED in
+                                              >= 30% of the spectra (Cardinal reads
+                                              freq.min as a FRACTION, so 0.3 means 30%)
     normalize(method="tic")               ->  per-pixel total-ion-current normalization
     export_to_py.R (RData -> .npy/.csv)   ->  np.save of the (n_pixels, n_features) matrix
+
+NOTE ON EQUIVALENCE. This is an independent reimplementation, not a bit-for-bit port of
+Cardinal: low-level peak-detection details differ, so the feature set it returns is
+similar to, but not identical with, the Cardinal output used in the paper. The processed
+matrices used for the published results are deposited alongside the data, so the paper
+can be reproduced exactly without either R or this script; use this script to process
+new imzML data in a pure-Python workflow.
 
 Outputs (identical names/format to export_to_py.R, so load_r_processed_data() and the
 rest of the codebase read them unchanged — set USE_R_PROCESSED_DATA=True and point the
@@ -39,8 +49,14 @@ from pyimzml.ImzMLParser import ImzMLParser
 
 # --- parameters matching the Cardinal pipeline used to preprocess the MSI data ---
 SNR = 3.0            # peakPick SNR
-ALIGN_TOL_DA = 0.1   # peakAlign tolerance (Da) — matches the manuscript (0.1 Da)
-FREQ_MIN_FRAC = 0.003  # peakFilter freq.min = 0.3%
+# Binning width of the reference axis. NOTE: this is NOT the same knob as Cardinal's
+# peakAlign(tolerance=0.5): Cardinal matches each spectrum's peaks to a reference axis,
+# whereas this script greedily bins the mean-spectrum peaks. 0.1 was chosen empirically
+# because it reproduces the Cardinal feature count most closely (1,802 vs 1,902 on the
+# benchmark image; 0.5 over-merges to 1,091).
+ALIGN_TOL_DA = 0.1
+FREQ_MIN_FRAC = 0.3  # peakFilter freq.min: a FRACTION of spectra (Cardinal's convention),
+                     # i.e. keep peaks detected in >= 30% of the spectra
 COMMON_BIN_DA = 0.01   # fine grid used to accumulate the mean spectrum
 MZ_LO, MZ_HI = None, None  # optional m/z crop (None = full range)
 
@@ -78,11 +94,53 @@ def build_mean_spectrum(parser, sample_max=4000):
 
 
 def pick_peaks(grid, mean_spec):
-    """peakPick(method='mad', SNR=3): peaks above SNR * MAD noise floor."""
+    """peakPick(method='mad', SNR=3) on a mean spectrum (kept for reference/debugging;
+    the pipeline uses the per-spectrum version below, as Cardinal does)."""
     noise = mad(mean_spec[mean_spec > 0]) if np.any(mean_spec > 0) else mad(mean_spec)
     min_dist = int(round(0.05 / COMMON_BIN_DA))  # >= ~0.05 Da apart, as in Cardinal defaults
     idx, _ = find_peaks(mean_spec, height=SNR * noise, distance=max(1, min_dist))
     return grid[idx]
+
+
+def pick_peaks_per_spectrum(parser, snr=SNR):
+    """peakPick(method='mad', SNR) applied to EVERY spectrum, as Cardinal does.
+
+    Returns a list of per-pixel detected-peak m/z arrays. Detecting per pixel (rather
+    than on a mean spectrum) is what makes peakFilter's occurrence count meaningful:
+    a peak is 'present' in a pixel only if it was actually detected there.
+    """
+    n = len(parser.coordinates)
+    per_pixel = []
+    for i in range(n):
+        mzs, ints = parser.getspectrum(i)
+        mzs = np.asarray(mzs, float); ints = np.asarray(ints, float)
+        if ints.size == 0:
+            per_pixel.append(np.empty(0, np.float32)); continue
+        nz = ints[ints > 0]
+        noise = mad(nz) if nz.size else mad(ints)
+        idx, _ = find_peaks(ints, height=snr * noise)
+        per_pixel.append(mzs[idx].astype(np.float32))
+    return per_pixel
+
+
+def occurrence_counts(per_pixel, centers, tol=ALIGN_TOL_DA):
+    """peakFilter: in how many spectra was a peak detected within tol/2 of each center."""
+    counts = np.zeros(len(centers), np.int64)
+    if len(centers) == 0:
+        return counts
+    half = tol / 2.0
+    for pk in per_pixel:
+        if pk.size == 0:
+            continue
+        j = np.searchsorted(centers, pk)
+        j = np.clip(j, 1, len(centers) - 1)
+        left, right = centers[j - 1], centers[j]
+        idx = np.where((pk - left) <= (right - pk), j - 1, j)
+        idx = np.clip(idx, 0, len(centers) - 1)
+        ok = np.abs(pk - centers[idx]) <= half
+        if ok.any():
+            counts[np.unique(idx[ok])] += 1
+    return counts
 
 
 def align_peaks(peak_mzs, tol=ALIGN_TOL_DA):
@@ -124,24 +182,36 @@ def build_matrix(parser, ref_mzs, tol=ALIGN_TOL_DA):
     return mat, coords, occ
 
 
-def process_one(imzml_path, outdir):
+def process_one(imzml_path, outdir, snr=SNR, freq_min=FREQ_MIN_FRAC, report_only=False, align_tol=ALIGN_TOL_DA):
     name = os.path.splitext(os.path.basename(imzml_path))[0]
     print(f"\n=== {name} ===")
     p = ImzMLParser(imzml_path)
     n = len(p.coordinates)
     print(f"  pixels: {n}")
 
+    # peakAlign in Cardinal matches each spectrum's peaks to a common reference axis; we
+    # derive that axis from the mean spectrum (sparse and well separated), then use the
+    # per-spectrum detections only to score how often each reference peak is really seen.
     grid, mean_spec = build_mean_spectrum(p)
-    raw_peaks = pick_peaks(grid, mean_spec)
-    print(f"  peakPick (MAD, SNR={SNR:g}): {len(raw_peaks)} peaks")
+    ref = align_peaks(pick_peaks(grid, mean_spec), tol=align_tol)
+    print(f"  peakPick + peakAlign (tol={align_tol} Da): {len(ref)} reference peaks")
 
-    ref = align_peaks(raw_peaks)
-    print(f"  peakAlign (tol={ALIGN_TOL_DA} Da): {len(ref)} aligned peaks")
+    per_pixel = pick_peaks_per_spectrum(p, snr=snr)
+    print(f"  peakPick (per spectrum, MAD, SNR={snr:g}): "
+          f"{np.mean([q.size for q in per_pixel]):.0f} detections per spectrum")
 
-    mat, coords, occ = build_matrix(p, ref)
-    keep = occ >= max(1, int(FREQ_MIN_FRAC * n))  # peakFilter(freq.min=0.3%)
-    ref = ref[keep]; mat = mat[:, keep]
-    print(f"  peakFilter (freq.min={FREQ_MIN_FRAC*100:g}%): {int(keep.sum())} peaks kept")
+    counts = occurrence_counts(per_pixel, ref, tol=align_tol)
+    if report_only:                      # calibration aid: peaks kept vs freq.min
+        print("  peakFilter sweep (freq.min -> peaks kept):")
+        for f in (0.001, 0.003, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7):
+            print(f"    {f:<6} ({f*100:>5.1f}% of spectra): {int((counts >= max(1, round(f*n))).sum()):>5}")
+        return
+
+    keep = counts >= max(1, int(round(freq_min * n)))    # peakFilter(freq.min)
+    ref = ref[keep]
+    print(f"  peakFilter (freq.min={freq_min*100:g}%): {int(keep.sum())} peaks kept")
+
+    mat, coords, _ = build_matrix(p, ref)
     print(f"  matrix (pixels x features): {mat.shape}")
 
     # save in the exact format load_r_processed_data() expects (drop-in for export_to_py.R)
@@ -158,6 +228,13 @@ def main():
     ap = argparse.ArgumentParser(description="Pure-Python Cardinal-equivalent MSI peak picking.")
     ap.add_argument("input", help="an .imzML file or a folder of .imzML files")
     ap.add_argument("--outdir", default=None, help="output folder (default: alongside the input)")
+    ap.add_argument("--align-tol", type=float, default=ALIGN_TOL_DA, dest="align_tol",
+                    help=f"peakAlign tolerance in Da (default {ALIGN_TOL_DA})")
+    ap.add_argument("--snr", type=float, default=SNR, help=f"peakPick SNR (default {SNR:g})")
+    ap.add_argument("--freq-min", type=float, default=FREQ_MIN_FRAC, dest="freq_min",
+                    help=f"peakFilter freq.min as a FRACTION of spectra (default {FREQ_MIN_FRAC})")
+    ap.add_argument("--report-only", action="store_true", dest="report_only",
+                    help="print how many peaks survive each freq.min and exit (no files written)")
     args = ap.parse_args()
 
     if os.path.isdir(args.input):
@@ -171,7 +248,8 @@ def main():
     for f in files:
         outdir = args.outdir or os.path.join(os.path.dirname(os.path.abspath(f)), "python_processed")
         try:
-            process_one(f, outdir)
+            process_one(f, outdir, snr=args.snr, freq_min=args.freq_min,
+                        report_only=args.report_only, align_tol=args.align_tol)
         except Exception as e:
             print(f"  !! failed on {f}: {e}")
 
