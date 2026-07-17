@@ -21,8 +21,8 @@ This repository is the code for the paper
 _"SwinMSI: Window-Attention Super-Resolution Exploiting Long-Range Self-Similarity for
 Mass Spectrometry Imaging,"_ a systematic benchmark of deep super-resolution (SR) methods
 for single-modality MSI.
-It trains and evaluates seven representative SR approaches for 4× reconstruction under
-one identical pipeline. A simple regression model — **SwinMSI (a SwinIR backbone) with a
+It trains and evaluates SwinMSI against six representative SR baselines for 4× reconstruction
+under one identical pipeline. A simple regression model — **SwinMSI (a SwinIR backbone) with a
 plain Charbonnier loss and a parameter-free pixel-space residual connection** — gives the
 highest quantitative fidelity, outperforming convolutional (U-Net), diffusion-based
 (BBDM, LDM), and transfer-learning (MOSR) baselines.
@@ -120,7 +120,7 @@ is not yet covered by official PyTorch wheels, so the environment targets 3.13.
 │   ├── ae_only_recon_check.py  # Autoencoder reconstruction check (for LDM)
 │   └── draw_channel_metrics_from_csv.py
 ├── preprocess/
-│   ├── cardinal_to_python_peakpick.py # Pure-Python peak picking (R/Cardinal-free)
+│   ├── cardinal_to_python_peakpick.py # Pure-Python peak picking (Cardinal-equivalent)
 │   ├── register_ecc.py         # Shared-affine ECC registration for real adjacent sections (Method S1; used for the results)
 │   ├── register_msi.py         # Alternative MI affine + optional B-spline (exploratory; NOT used for the reported results)
 │   └── _diag_imzml.py          # imzML diagnostics
