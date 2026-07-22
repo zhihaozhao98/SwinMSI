@@ -202,7 +202,8 @@ python preprocess/make_lr_pairs.py     --hr-dir  ./processed_results/data     --
 
 Each ion image is blurred with a Gaussian point-spread function (sigma = 1.0 HR pixel)
 and resampled bicubically to a quarter of its linear size, which stands in for probe
-broadening during fast continuous scanning.
+broadening during fast continuous scanning. `--method mean` selects the alternative
+4x4 block-average decimation instead, so the two degradations can be compared.
 
 ### 1. Configure
 

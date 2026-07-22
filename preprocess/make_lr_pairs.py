@@ -7,6 +7,11 @@ is the ``psf`` degradation referred to throughout the manuscript. The PSF stands
 the broadening of the desorption/ionization probe during fast continuous scanning, so the
 synthetic pairs resemble a genuine fast acquisition more closely than plain pixel binning.
 
+``--method bicubic`` (the default) is the protocol used throughout the manuscript and
+follows the MOSR convention; ``--method mean`` gives the alternative 4x4 block-average
+decimation that the manuscript refers to as simple pixel averaging, so the two can be
+compared directly.
+
 The output keeps the same three-file layout as the input, with ``_downsampled_<f>_psf``
 appended to the stem, so it can be consumed directly by ``config.DOWNSAMPLED_FOLDERS``.
 
@@ -24,6 +29,7 @@ import os
 import numpy as np
 import pandas as pd
 from scipy.ndimage import gaussian_filter
+from skimage.measure import block_reduce
 from skimage.transform import resize as sk_resize
 
 
@@ -36,14 +42,28 @@ def matrix_to_cube(matrix, meta):
     return cube
 
 
-def degrade(cube, factor, sigma):
-    """Gaussian PSF blur followed by bicubic decimation, one m/z channel at a time.
+def degrade(cube, factor, sigma, method="bicubic"):
+    """Gaussian PSF blur followed by decimation, one m/z channel at a time.
 
-    The whole image is resampled to (H // factor, W // factor); it is deliberately not
-    cropped to a multiple of the factor first. Bicubic interpolation has negative side
-    lobes, so the result is clipped at zero to keep intensities physical.
+    With ``method='bicubic'`` the whole image is resampled to (H // factor, W // factor);
+    it is deliberately not cropped to a multiple of the factor first. Bicubic
+    interpolation has negative side lobes, so the result is clipped at zero to keep
+    intensities physical. With ``method='mean'`` the image is edge-padded up to a
+    multiple of the factor and block-averaged instead, giving (ceil(H / factor),
+    ceil(W / factor)).
     """
     h, w, c = cube.shape
+    if method == "mean":
+        pad = ((0, (factor - h % factor) % factor), (0, (factor - w % factor) % factor))
+        out = None
+        for k in range(c):
+            blur = gaussian_filter(cube[:, :, k], sigma=sigma, mode="reflect")
+            small = block_reduce(np.pad(blur, pad, mode="edge"), (factor, factor), np.mean)
+            if out is None:
+                out = np.zeros(small.shape + (c,), dtype=np.float32)
+            out[:, :, k] = np.clip(small, 0, None)
+        return out
+
     h2, w2 = max(1, h // factor), max(1, w // factor)
     out = np.zeros((h2, w2, c), dtype=np.float32)
     for k in range(c):
@@ -69,6 +89,8 @@ def main():
     ap.add_argument("--out-dir", required=True, help="folder to write the LR triplets into")
     ap.add_argument("--factor", type=int, default=4, help="integer downsampling factor")
     ap.add_argument("--sigma", type=float, default=1.0, help="Gaussian PSF width in HR pixels")
+    ap.add_argument("--method", choices=("bicubic", "mean"), default="bicubic",
+                    help="decimation after the PSF blur (default: bicubic, as in the manuscript)")
     ap.add_argument("--overwrite", action="store_true", help="rebuild pairs that already exist")
     a = ap.parse_args()
 
@@ -86,7 +108,7 @@ def main():
 
         meta = pd.read_csv(os.path.join(a.hr_dir, stem + "_metadata.csv"))
         cube = matrix_to_cube(np.load(hr_path), meta)
-        lr_matrix, lr_meta = cube_to_matrix(degrade(cube, a.factor, a.sigma))
+        lr_matrix, lr_meta = cube_to_matrix(degrade(cube, a.factor, a.sigma, a.method))
 
         np.save(out_matrix, lr_matrix)
         lr_meta.to_csv(os.path.join(a.out_dir, tag + "_metadata.csv"), index=False)
