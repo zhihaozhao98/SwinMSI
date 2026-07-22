@@ -120,7 +120,9 @@ is not yet covered by official PyTorch wheels, so the environment targets 3.13.
 │   ├── ae_only_recon_check.py  # Autoencoder reconstruction check (for LDM)
 │   └── draw_channel_metrics_from_csv.py
 ├── preprocess/
+│   ├── download_metaspace.ipynb # Download the public corpus and build the training pairs
 │   ├── cardinal_to_python_peakpick.py # Pure-Python peak picking (Cardinal-equivalent)
+│   ├── make_lr_pairs.py        # Synthesize the LR training pairs (PSF sigma=1 + bicubic /4)
 │   ├── register_ecc.py         # Shared-affine ECC registration for real adjacent sections (Method S1; used for the results)
 │   ├── register_msi.py         # Alternative MI affine + optional B-spline (exploratory; NOT used for the reported results)
 │   └── _diag_imzml.py          # imzML diagnostics
@@ -168,9 +170,9 @@ variables).
 ### 0. Peak-pick imzML without R (optional)
 
 The MSI matrices published with this work were peak-picked with the R package Cardinal.
-The same four-step pipeline (per-spectrum MAD peak picking at SNR = 3, 0.1-Da alignment,
-occurrence filtering, and TIC normalization) is also provided as a pure-Python
-equivalent — **no R installation required**:
+The same four-step pipeline (per-spectrum MAD peak picking at SNR = 3, alignment onto a
+common m/z axis, occurrence filtering at 30 %, and TIC normalization) is also provided as
+a pure-Python equivalent — **no R installation required**:
 
 ```bash
 python preprocess/cardinal_to_python_peakpick.py INPUT.imzML --outdir OUT
@@ -179,12 +181,28 @@ python preprocess/cardinal_to_python_peakpick.py INPUT.imzML --outdir OUT
 This writes `<name>_matrix.npy`, `<name>_mz.txt`, and `<name>_metadata.csv` in the exact
 format the training/evaluation code expects (`USE_R_PROCESSED_DATA = True` in `config.py`).
 
-> **Equivalent, not identical.** This is an independent reimplementation: low-level
-> peak-detection details differ from Cardinal's, so the feature set is close to but not
-> the same as the published one (on the benchmark image: 1,802 vs 1,902 features, with
-> 85 % of the Cardinal peaks matched within the 0.1-Da alignment tolerance). Use it to
+> **Equivalent, not identical.** This is an independent reimplementation. Cardinal matches
+> each spectrum's peaks onto a reference axis with a 0.5-Da tolerance, whereas this script
+> greedily bins the mean-spectrum peaks; a 0.1-Da bin reproduces the Cardinal feature count
+> most closely (1,802 vs 1,902 on the benchmark image, 85 % of the Cardinal peaks matched;
+> a 0.5-Da bin over-merges to 1,091). Use it to
 > process **new** imzML data in a pure-Python workflow; to reproduce the published
 > results exactly, use the deposited processed matrices instead.
+
+### 0b. Build the low-resolution training pairs
+
+`preprocess/download_metaspace.ipynb` documents the whole corpus-construction chain
+(METASPACE query and download, peak picking, LR synthesis, and the dataset-level split).
+The degradation step itself is a standalone script that reproduces the published LR
+matrices bit for bit:
+
+```bash
+python preprocess/make_lr_pairs.py     --hr-dir  ./processed_results/data     --out-dir ./processed_results/data/downsampled-4-psf-bicubic/processed_results/data     --factor 4 --sigma 1.0
+```
+
+Each ion image is blurred with a Gaussian point-spread function (sigma = 1.0 HR pixel)
+and resampled bicubically to a quarter of its linear size, which stands in for probe
+broadening during fast continuous scanning.
 
 ### 1. Configure
 
