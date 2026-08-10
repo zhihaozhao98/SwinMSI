@@ -599,6 +599,13 @@ def create_model():
                     drop_rate=swin_drop_rate,
                 )
 
+        # ============ MOSR RRDBNet backbone (for the fairness comparison) ============
+        elif MODEL_TYPE == 'MOSR':
+            from models.mosr_rrdb import build_mosr
+            _mosr_pre = getattr(cfg_module, 'MOSR_PRETRAINED', None)
+            print(f"[ModelConfig] MOSR RRDBNet backbone, warm-start={_mosr_pre}")
+            model = build_mosr(pretrained_path=_mosr_pre)
+
         # ============ UNet backbone (legacy) ============
         else:
             from models.unet import UNet, UNet_4x_Progressive

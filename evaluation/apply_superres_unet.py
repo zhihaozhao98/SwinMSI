@@ -663,6 +663,11 @@ def load_model(model_path, device):
                 _is_classical = (_embed_dim_w is not None and _embed_dim_w.shape[0] >= 180)
                 print(f"detected SwinIR weights (Classical={_is_classical})")
 
+            # MOSR RRDBNet, wrapped for single-channel MSI (keys prefixed 'rrdb.')
+            is_mosr_model = any(k.startswith('rrdb.') for k in sd_keys)
+            if is_mosr_model:
+                print("detected MOSR RRDBNet weights (single-channel wrapper)")
+
             # skip mode forces UNet (Input=1, Output=1)
             if downsample_method == 'skip':
                 print("skip mode detected; using the new UNet (Input=1, Output=1)")
@@ -713,6 +718,11 @@ def load_model(model_path, device):
                         model_var_type=bbdm_model_var_type,
                         cond_channels=cond_channels
                     )
+                elif is_mosr_model:
+                    # ============ MOSR RRDBNet inference path ============
+                    from models.mosr_rrdb import MOSRSingleChannel
+                    print("selected model: MOSR (single-channel RRDBNet, no pixel residual)")
+                    m = MOSRSingleChannel()
                 elif is_swinir_model:
                     # ============ SwinIR inference path ============
                     from models.swinir import swinir_lightweight_x4, swinir_classical_x4

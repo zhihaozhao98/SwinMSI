@@ -42,7 +42,10 @@ USE_PROGRESSIVE_MODEL = False
 # 'SwinIR_Classical' (~28M params, stronger but slower, needs more data)
 # 'UNet' (legacy, converges below bicubic on MSI SR, not recommended)
 # 'UNet_4x_Progressive' (legacy progressive training)
-MODEL_TYPE = 'UNet'
+MODEL_TYPE = 'MOSR'
+# Warm-start path for MODEL_TYPE = 'MOSR' (the released ESRGAN/RRDBNet checkpoint).
+# Only used when MODEL_TYPE == 'MOSR'; also set USE_PIXEL_RESIDUAL = False for it.
+MOSR_PRETRAINED = r'G:\python\MOSR-master\MOSR-master\models\pretrained_models\MOSR.2.0.pth'  # e.g. r'G:\python\MOSR-master\MOSR-master\models\pretrained_models\MOSR.2.0.pth'
 
 # ===== Patches and data processing =====
 PATCH_SIZE_LR = 64
@@ -202,7 +205,7 @@ LATENT_AE_LPIPS_NET = 'vgg'  # 'alex' is lighter, 'vgg' is heavier
 LATENT_OUTPUT_RESIDUAL = False
 # pixel-space global residual: output = bicubic(LR) + UNet(x_t, t, lr_cond); the model
 # then only needs to learn the high-frequency residual, with bicubic as a lower bound
-USE_PIXEL_RESIDUAL = True
+USE_PIXEL_RESIDUAL = False
 # latent scale calibration (enable before retraining diffusion_only; keep 1.0 for old models)
 LATENT_SCALE_FACTOR = 0.62
 
@@ -372,7 +375,10 @@ REAL_VAL_MAX_CHANNELS = 64          # number of validation channels sampled
 REAL_VAL_MONITOR_METRIC = 'psnr'    # 'psnr' | 'ssim' | 'pcc' | 'mae' | 'mse' | 'lpips' | 'niqe'
 REAL_VAL_MONITOR_USE_TOP_K = True   # True = pick best by Top-K metric; False = by All Valid
 _EXCL_TAG = "_brainonly" if EXCLUDE_TRAIN_KEYWORDS else ""
-RESULTS_FOLDER = os.path.join(BASE_FOLDER, f"results_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}_progressive{_EXCL_TAG}")  # _brainonly keeps the kidney-held-out run separate from the full-70 model
+# keep non-SwinIR backbones (e.g. the MOSR fairness run) in their own folder so they
+# never overwrite the main SwinMSI/U-Net checkpoints
+_MODEL_TAG = "_mosr_ft" if MODEL_TYPE == 'MOSR' else ""
+RESULTS_FOLDER = os.path.join(BASE_FOLDER, f"results_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}_progressive{_EXCL_TAG}{_MODEL_TAG}")  # _brainonly keeps the kidney-held-out run separate from the full-70 model
 os.makedirs(RESULTS_FOLDER, exist_ok=True)
 MZ_CLUSTERING_METHOD = 'dbscan'
 
