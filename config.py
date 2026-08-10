@@ -7,11 +7,11 @@ import torch
 # Must match OUTPUT_DIR in the downsampling script. The R/PSF downsampling pipeline
 # stores results under .../processed_results/data/downsampled-4-psf, so point this
 # at the folder that actually contains those .npy files.
-IMZML_FOLDER = os.environ.get("MSI_IMZML_FOLDER", r"D:\metaspace data\mouse_data\processed_results\data")
-BASE_FOLDER = os.environ.get("MSI_BASE_FOLDER", r"D:\metaspace data\mouse_data")
+IMZML_FOLDER = os.environ.get("MSI_IMZML_FOLDER", "path/to/metaspace_data/processed_results/data")
+BASE_FOLDER = os.environ.get("MSI_BASE_FOLDER", "path/to/metaspace_data")
 
 # unified reference m/z file produced by the downsampling script
-REF_MZ_FILE = os.environ.get("MSI_REF_MZ_FILE", r"D:\metaspace data\mouse_data\processed_results\data\downsampled-4-psf-bicubic\cmz.npy")
+REF_MZ_FILE = os.environ.get("MSI_REF_MZ_FILE", "path/to/metaspace_data/processed_results/data/downsampled-4-psf-bicubic/cmz.npy")
 
 # folders of the downsampled data, keyed by factor and method
 DOWNSAMPLED_FOLDERS = {
@@ -42,10 +42,10 @@ USE_PROGRESSIVE_MODEL = False
 # 'SwinIR_Classical' (~28M params, stronger but slower, needs more data)
 # 'UNet' (legacy, converges below bicubic on MSI SR, not recommended)
 # 'UNet_4x_Progressive' (legacy progressive training)
-MODEL_TYPE = 'MOSR'
+MODEL_TYPE = 'SwinIR_Lightweight'
 # Warm-start path for MODEL_TYPE = 'MOSR' (the released ESRGAN/RRDBNet checkpoint).
 # Only used when MODEL_TYPE == 'MOSR'; also set USE_PIXEL_RESIDUAL = False for it.
-MOSR_PRETRAINED = r'G:\python\MOSR-master\MOSR-master\models\pretrained_models\MOSR.2.0.pth'  # e.g. r'G:\python\MOSR-master\MOSR-master\models\pretrained_models\MOSR.2.0.pth'
+MOSR_PRETRAINED = os.environ.get("MOSR_PRETRAINED", "path/to/MOSR/pretrained_models/MOSR.2.0.pth")  # the released ESRGAN/RRDBNet MOSR checkpoint
 
 # ===== Patches and data processing =====
 PATCH_SIZE_LR = 64
@@ -205,7 +205,7 @@ LATENT_AE_LPIPS_NET = 'vgg'  # 'alex' is lighter, 'vgg' is heavier
 LATENT_OUTPUT_RESIDUAL = False
 # pixel-space global residual: output = bicubic(LR) + UNet(x_t, t, lr_cond); the model
 # then only needs to learn the high-frequency residual, with bicubic as a lower bound
-USE_PIXEL_RESIDUAL = False
+USE_PIXEL_RESIDUAL = True
 # latent scale calibration (enable before retraining diffusion_only; keep 1.0 for old models)
 LATENT_SCALE_FACTOR = 0.62
 

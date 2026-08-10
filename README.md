@@ -1,4 +1,4 @@
-# SwinMSI: Window-Attention Super-Resolution Exploiting Long-Range Self-Similarity for Mass Spectrometry Imaging
+# SwinMSI: A Hierarchical Transformer Trained from Scratch for Rapid and High-Fidelity Super-Resolution of Mass Spectrometry Imaging without External Priors
 
 **SwinMSI** reconstructs a full high-resolution MSI dataset (all m/z channels) from a
 single fast, low-resolution acquisition, so that high spatial resolution can be traded
@@ -18,9 +18,9 @@ reconstruction head, with a parameter-free pixel-space residual connection to th
 bicubic-upsampled input.</em></p>
 
 This repository is the code for the paper
-_"SwinMSI: Window-Attention Super-Resolution Exploiting Long-Range Self-Similarity for
-Mass Spectrometry Imaging,"_ a systematic benchmark of deep super-resolution (SR) methods
-for single-modality MSI.
+_"SwinMSI: A Hierarchical Transformer Trained from Scratch for Rapid and High-Fidelity
+Super-Resolution of Mass Spectrometry Imaging without External Priors,"_ a systematic
+benchmark of deep super-resolution (SR) methods for single-modality MSI.
 It trains and evaluates SwinMSI against six representative SR baselines for 4× reconstruction
 under one identical pipeline. A simple regression model — **SwinMSI (a SwinIR backbone) with a
 plain Charbonnier loss and a parameter-free pixel-space residual connection** — gives the
