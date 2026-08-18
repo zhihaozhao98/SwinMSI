@@ -27,10 +27,17 @@ plain Charbonnier loss and a parameter-free pixel-space residual connection** �
 highest quantitative fidelity, outperforming convolutional (U-Net), diffusion-based
 (BBDM, LDM), and transfer-learning (MOSR) baselines.
 
-> **Quickstart:** run ×4 super-resolution in your browser with the
+> **Two ways to try SwinMSI:**
+>
+> **1. In your browser, no install (quickest).** Open the
 > [Colab notebook](https://colab.research.google.com/github/zhihaozhao98/SwinMSI/blob/main/examples/quickstart_colab.ipynb)
-> (`examples/quickstart_colab.ipynb`) — it downloads a sample DESI imzML and a trained
-> checkpoint and reconstructs one acquisition.
+> (`examples/quickstart_colab.ipynb`), set **Runtime → Change runtime type → GPU**, then
+> **Runtime → Run all**. It downloads a real DESI acquisition and the trained SwinMSI
+> checkpoint from Hugging Face, runs one ×4 reconstruction, and shows the low-resolution
+> input, the SwinMSI result, and the real high-resolution reference side by side.
+>
+> **2. Locally.** Follow [Installation](#installation) below (one-command `uv` setup), then
+> run `uv run python examples/smoke_test.py` for a 30-second environment check.
 
 ## Methods benchmarked
 

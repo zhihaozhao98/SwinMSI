@@ -379,7 +379,11 @@ _EXCL_TAG = "_brainonly" if EXCLUDE_TRAIN_KEYWORDS else ""
 # never overwrite the main SwinMSI/U-Net checkpoints
 _MODEL_TAG = "_mosr_ft" if MODEL_TYPE == 'MOSR' else ""
 RESULTS_FOLDER = os.path.join(BASE_FOLDER, f"results_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}_progressive{_EXCL_TAG}{_MODEL_TAG}")  # _brainonly keeps the kidney-held-out run separate from the full-70 model
-os.makedirs(RESULTS_FOLDER, exist_ok=True)
+# Only create the results folder once a real data location is configured, so that
+# `import config` stays side-effect-free when BASE_FOLDER is still the placeholder path
+# (e.g. a reviewer running examples/smoke_test.py before pointing at any data).
+if os.path.isdir(BASE_FOLDER):
+    os.makedirs(RESULTS_FOLDER, exist_ok=True)
 MZ_CLUSTERING_METHOD = 'dbscan'
 
 
@@ -476,7 +480,8 @@ def update_stage_config(stage, downsample_method=None):
     STEP_HR = int(PATCH_SIZE_HR * STEP_FACTOR)
     LR_SUFFIX = get_current_lr_suffix()
     RESULTS_FOLDER = os.path.join(BASE_FOLDER, f"results_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}")
-    os.makedirs(RESULTS_FOLDER, exist_ok=True)
+    if os.path.isdir(BASE_FOLDER):
+        os.makedirs(RESULTS_FOLDER, exist_ok=True)
 
     print(f"config updated to x{CURRENT_STAGE} stage, downsample method: {DOWNSAMPLE_METHOD}")
     print(f"patch size: LR={PATCH_SIZE_LR}, HR={PATCH_SIZE_HR}, step: LR={STEP_LR}, HR={STEP_HR}")
