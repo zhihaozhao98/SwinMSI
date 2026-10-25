@@ -41,6 +41,8 @@ from config import (
     RESULTS_FOLDER,  # used by the cleanup_memmap safety check
     SPLIT_LEVEL,
     HELD_OUT_TEST_FILES,
+    EXCLUDE_TRAIN_KEYWORDS,
+    NONINTERACTIVE_MODE,
 )
 from .patch_operations import patch_has_sufficient_data
 import json
@@ -278,7 +280,7 @@ def load_r_processed_data(original_path, target_mzs=None, mz_tolerance=None):
             global _ALIGN_LOGGED
             if not _ALIGN_LOGGED:
                 tol = ALIGN_MZ_TOLERANCE if mz_tolerance is None else float(mz_tolerance)
-                print(f"[MZ Align] method: searchsorted nearest-neighbor, tolerance={tol}")
+                print(f"[MZ Align] method: nearest reference m/z (closest peak kept), tolerance={tol}")
                 _ALIGN_LOGGED = True
             # find the mz list for this file
             if 'mz_txt_path' not in locals() or mz_txt_path is None:
@@ -299,21 +301,33 @@ def load_r_processed_data(original_path, target_mzs=None, mz_tolerance=None):
                         new_c = len(target_mzs)
                         new_cube = np.zeros((h, w, new_c), dtype=np.float32)
                         
-                        # find nearest neighbors
-                        idxs = np.searchsorted(target_mzs, local_mzs)
-                        idxs = np.clip(idxs, 0, new_c - 1)
-                        
-                        # compute the error
-                        matched_targets = target_mzs[idxs]
-                        diff = np.abs(matched_targets - local_mzs)
-                        valid_mask = diff <= (ALIGN_MZ_TOLERANCE if mz_tolerance is None else mz_tolerance)
-                        
-                        # fill
-                        for i in range(len(local_mzs)):
-                            if valid_mask[i]:
-                                target_idx = idxs[i]
-                                # Copy data
-                                new_cube[:, :, target_idx] = cube[:, :, i]
+                        # Nearest reference m/z for every local peak. searchsorted alone returns the
+                        # insertion index, i.e. the first reference >= the peak; a peak that sits a
+                        # rounding error above its own reference (e.g. a float32 copy of the same
+                        # value) was then assigned to the next reference and dropped as out of
+                        # tolerance, leaving the correct channel empty. Compare both neighbours.
+                        tol = ALIGN_MZ_TOLERANCE if mz_tolerance is None else float(mz_tolerance)
+                        ref = np.asarray(target_mzs, dtype=np.float64).ravel()
+                        loc = np.asarray(local_mzs, dtype=np.float64).ravel()
+                        order = np.argsort(ref, kind='stable')
+                        ref_sorted = ref[order]
+                        if ref_sorted.size == 1:
+                            pos = np.zeros(loc.size, dtype=np.int64)
+                        else:
+                            j = np.clip(np.searchsorted(ref_sorted, loc), 1, ref_sorted.size - 1)
+                            left, right = ref_sorted[j - 1], ref_sorted[j]
+                            pos = np.where(np.abs(loc - left) <= np.abs(right - loc), j - 1, j)
+                        diff = np.abs(ref_sorted[pos] - loc)
+                        idxs = order[pos]                       # back to the caller's reference order
+
+                        # several local peaks can fall on one reference; keep the closest one
+                        best = {}
+                        for i in np.nonzero(diff <= tol)[0]:
+                            t = int(idxs[i])
+                            if t not in best or diff[i] < diff[best[t]]:
+                                best[t] = int(i)
+                        for target_idx, i in best.items():
+                            new_cube[:, :, target_idx] = cube[:, :, i]
                         
                         # explicitly free the large cube (new_cube is a deep copy)
                         # without this, memory could double instantly and crash
@@ -694,6 +708,9 @@ class MSIPatchDatasetOverlapping(Dataset):
                     print("warning: the loaded data does not match the current config:")
                     for msg in mismatch:
                         print(f"  - {msg}")
+                    if NONINTERACTIVE_MODE:
+                        print("non-interactive mode: refusing a cache that does not match the current config")
+                        return False
                     user_input = input("continue using the loaded data? [y/N]: ")
                     if user_input.lower() != 'y':
                         return False
@@ -872,6 +889,14 @@ class MSIPatchDatasetOverlapping(Dataset):
 
         SPLIT_LEVEL='patch' (legacy): pool all patches and shuffle globally. Fast, but patches
         from the same image can appear in both train and test.
+
+        SPLIT_LEVEL='patch_heldout': the held-out test datasets (HELD_OUT_TEST_FILES) and the
+        excluded datasets (EXCLUDE_TRAIN_KEYWORDS) are removed first, exactly as in the
+        dataset-level split; the patches of all remaining datasets are then shuffled into
+        train/val. The test data never reach training, while every non-test dataset contributes
+        to training. Validation patches overlap spatially with training patches, so the
+        validation score is optimistic and should be used for monitoring, not for picking an
+        early checkpoint.
         """
         if len(self.lr_patches) == 0:
             print("Warning: No patches loaded, cannot split data.")
@@ -895,8 +920,8 @@ class MSIPatchDatasetOverlapping(Dataset):
             print(f"patch allocation -> train: {len(self.train_indices)}, val: {len(self.val_indices)}, test: {len(self.test_indices)}")
             return
 
-        # ---- dataset-level split (no leakage) ----
-        print(f"\n=== dataset split (dataset-level, no leakage) ===")
+        # ---- dataset-level split (no leakage); 'patch_heldout' shares the exclusion steps ----
+        print(f"\n=== dataset split ({'patch-level, test datasets held out' if str(SPLIT_LEVEL).lower() == 'patch_heldout' else 'dataset-level, no leakage'}) ===")
         print(f"total patches: {num_patches}")
 
         # group patch indices by their source dataset (hr_path)
@@ -909,6 +934,16 @@ class MSIPatchDatasetOverlapping(Dataset):
         def _base(f):
             return os.path.splitext(os.path.basename(str(f)))[0]
 
+        # datasets excluded from the whole pipeline (config.EXCLUDE_TRAIN_KEYWORDS). Applied here as
+        # well, so that the exclusion also holds when patches come from a cache built before it.
+        excl = [str(k).lower() for k in (EXCLUDE_TRAIN_KEYWORDS or []) if k]
+        if excl:
+            dropped = [f for f in files if any(k in _base(f).lower() for k in excl)]
+            files = [f for f in files if f not in dropped]
+            n_drop = sum(len(groups[f]) for f in dropped)
+            print(f"[EXCLUDE] dropped {len(dropped)} dataset(s) ({n_drop} patches) matching {EXCLUDE_TRAIN_KEYWORDS}: "
+                  + ", ".join(_base(f) for f in dropped))
+
         held = [h for h in (HELD_OUT_TEST_FILES or []) if h]
         test_files = [f for f in files if any(h in _base(f) for h in held)]
         remaining = [f for f in files if f not in test_files]
@@ -916,6 +951,21 @@ class MSIPatchDatasetOverlapping(Dataset):
         rng = np.random.RandomState(self.random_seed)
         remaining = list(remaining)
         rng.shuffle(remaining)
+
+        if str(SPLIT_LEVEL).lower() == 'patch_heldout':
+            pool = np.array([i for f in remaining for i in groups[f]], dtype=np.int64)
+            rng.shuffle(pool)
+            denom = self.train_ratio + self.val_ratio
+            n_train = int(round(len(pool) * (self.train_ratio / denom))) if denom > 0 else len(pool)
+            self.train_indices = pool[:n_train].tolist()
+            self.val_indices = pool[n_train:].tolist()
+            self.test_indices = [i for f in test_files for i in groups[f]]
+            self.train_indices_set = set(self.train_indices)
+            print(f"[patch_heldout] test datasets held out: {len(test_files)} "
+                  + ("(" + ", ".join(_base(f) for f in test_files) + ")" if test_files else ""))
+            print(f"[patch_heldout] patches of the remaining {len(remaining)} datasets shuffled into train/val")
+            print(f"patch allocation -> train: {len(self.train_indices)}, val: {len(self.val_indices)}, test: {len(self.test_indices)}")
+            return
 
         if test_files:
             # explicit held-out test set; split the rest into train/val only

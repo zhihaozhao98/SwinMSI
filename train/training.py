@@ -68,6 +68,9 @@ from config import (
     REAL_VAL_MAX_CHANNELS,
     REAL_VAL_MONITOR_METRIC,
     REAL_VAL_MONITOR_USE_TOP_K,
+    REAL_VAL_PER_DATASET_CHANNELS,
+    REAL_VAL_MONITOR_SCOPE,
+    REAL_VAL_PROTOCOL,
 )
 # compatibility import: do not error when an old config lacks MAX_BATCHES_PER_EPOCH
 try:
@@ -85,6 +88,14 @@ except ImportError:
 import copy  # for EMA deepcopy
 # ====================================
 import torch.nn.functional as F
+
+
+def _unet_residual_flag(model):
+    """For checkpoints: True/False for the U-Net pixel-residual switch, None for other backbones."""
+    m = getattr(model, "module", model)
+    if type(m).__name__ != "UNet":
+        return None
+    return bool(getattr(m, "use_input_residual", False))
 
 
 def _get_sr_factor_from_model(model, fallback=None):
@@ -416,7 +427,17 @@ def _prepare_real_validation_cache(eval_dataset, max_channels):
         channel_counter.items(),
         key=lambda kv: (-kv[1], kv[0][0], kv[0][1], kv[0][2])
     )
-    if max_channels is not None and int(max_channels) > 0:
+    per_dataset = int(REAL_VAL_PER_DATASET_CHANNELS or 0)
+    if per_dataset > 0:
+        # up to N channels from every validation dataset, so no single large image dominates
+        taken = Counter()
+        balanced = []
+        for key, count in ranked:
+            if taken[(key[0], key[1])] < per_dataset:
+                balanced.append((key, count))
+                taken[(key[0], key[1])] += 1
+        ranked = balanced
+    elif max_channels is not None and int(max_channels) > 0:
         ranked = ranked[:int(max_channels)]
 
     grouped_channels = defaultdict(list)
@@ -467,6 +488,14 @@ def _run_real_validation(model, device, real_val_cache, global_norm_data, *, nor
     model.eval()
     records = []
 
+    # checkpoint selection scores the tissue region by default; calculate_metrics reads the
+    # protocol from its own module, so it is switched here and restored afterwards
+    eval_protocol = str(REAL_VAL_PROTOCOL or 'inherit').strip().lower()
+    if eval_protocol == 'inherit':
+        eval_protocol = str(EVAL_PROTOCOL).strip().lower()
+    previous_protocol = getattr(apply_eval, 'EVAL_PROTOCOL', None)
+    apply_eval.EVAL_PROTOCOL = eval_protocol
+
     try:
         for item in real_val_cache:
             lr_cube = item['lr_cube']
@@ -504,7 +533,7 @@ def _run_real_validation(model, device, real_val_cache, global_norm_data, *, nor
                 if ch_max <= 1e-6:
                     metrics = _zero_eval_metrics()
                 else:
-                    protocol = str(EVAL_PROTOCOL).strip().lower()
+                    protocol = eval_protocol
                     if protocol == 'mosr':
                         metrics = apply_eval.calculate_metrics(orig_channel, pred_channel, mask=None)
                     else:
@@ -523,6 +552,8 @@ def _run_real_validation(model, device, real_val_cache, global_norm_data, *, nor
                     'channel_idx': int(channel_idx),
                 })
     finally:
+        if previous_protocol is not None:
+            apply_eval.EVAL_PROTOCOL = previous_protocol
         if was_training:
             model.train()
 
@@ -533,6 +564,16 @@ def _run_real_validation(model, device, real_val_cache, global_norm_data, *, nor
     total_valid = len([r for r in records if r['metrics']['psnr'] > 0])
     top_k = min(int(EVAL_TOP_K_NUM), total_valid)
 
+    # per-dataset means, then their mean: every validation dataset gets the same weight
+    by_dataset = defaultdict(list)
+    for r in records:
+        if r['metrics']['psnr'] > 0:
+            by_dataset[r['metrics']['hr_path']].append(r)
+    per_dataset = {path: _summarize_eval_records(rs, selection_tag='dataset')['average_metrics']
+                   for path, rs in by_dataset.items()}
+    dataset_mean = {k: float(np.mean([m[k] for m in per_dataset.values()])) if per_dataset else 0.0
+                    for k in ('psnr', 'ssim', 'mae', 'mse', 'pcc')}
+
     return {
         'all_valid': _summarize_eval_records(
             [r for r in records if r['metrics']['psnr'] > 0],
@@ -542,6 +583,7 @@ def _run_real_validation(model, device, real_val_cache, global_norm_data, *, nor
             records[:top_k],
             selection_tag=f"Top {top_k}"
         ),
+        'dataset_mean': {'average_metrics': dataset_mean, 'n_datasets': len(per_dataset), 'per_dataset': per_dataset},
         'records': records,
         'top_k_size': top_k,
         'total_valid': total_valid,
@@ -553,8 +595,12 @@ def _extract_real_val_monitor(real_val_results):
         return None, None, None
 
     metric_key = str(REAL_VAL_MONITOR_METRIC).strip().lower()
-    scope_key = 'top_k' if bool(REAL_VAL_MONITOR_USE_TOP_K) else 'all_valid'
-    scope_label = 'Top-K' if bool(REAL_VAL_MONITOR_USE_TOP_K) else 'All'
+    if str(REAL_VAL_MONITOR_SCOPE).strip().lower() == 'dataset_mean' and real_val_results.get('dataset_mean', {}).get('n_datasets'):
+        scope_key = 'dataset_mean'
+        scope_label = f"DatasetMean({real_val_results['dataset_mean']['n_datasets']})"
+    else:
+        scope_key = 'top_k' if bool(REAL_VAL_MONITOR_USE_TOP_K) else 'all_valid'
+        scope_label = 'Top-K' if bool(REAL_VAL_MONITOR_USE_TOP_K) else 'All'
     metrics = real_val_results[scope_key]['average_metrics']
     monitor_value = float(metrics.get(metric_key, float('nan')))
     monitor_mode = 'max' if metric_key in ('psnr', 'ssim', 'pcc') else 'min'
@@ -1356,6 +1402,10 @@ def train_model(
                     apply_eval.print_eval_summary("RealVal All Valid", real_val_results['all_valid'])
                     if bool(EVAL_USE_TOP_K):
                         apply_eval.print_eval_summary("RealVal Top-K", real_val_results['top_k'])
+                dm = real_val_results.get('dataset_mean', {})
+                if dm.get('n_datasets'):
+                    print(f"[RealVal] mean over {dm['n_datasets']} validation datasets: "
+                          f"PSNR {dm['average_metrics']['psnr']:.4f}, SSIM {dm['average_metrics']['ssim']:.4f}")
 
                 real_monitor_value, real_monitor_mode, real_monitor_msg = _extract_real_val_monitor(real_val_results)
                 if real_monitor_value is not None and np.isfinite(real_monitor_value):
@@ -1409,6 +1459,7 @@ def train_model(
                         'loss_type': loss_type if loss_type is not None else LOSS_TYPE,
                         'dropout_rate': getattr(model, 'dropout_rate', DROPOUT_RATE),
                         'use_pixel_residual': bool(USE_PIXEL_RESIDUAL),
+                        'unet_input_residual': _unet_residual_flag(model),
                         'latent_training_phase': getattr(model, 'latent_training_phase', None),
                         # inference prefers model_config.dropout_rate
                         'model_config': {
@@ -1497,6 +1548,7 @@ def train_model(
                     'upscale_factor': _get_sr_factor_from_model(model),
                     'patch_size_hr': int(PATCH_SIZE_LR * _get_sr_factor_from_model(model)),
                     'use_pixel_residual': bool(USE_PIXEL_RESIDUAL),
+                    'unet_input_residual': _unet_residual_flag(model),
                     # GaussianDiffusion has no num_timesteps
                     'timesteps': None,
                     'beta_schedule': DIFFUSION_BETA_SCHEDULE,

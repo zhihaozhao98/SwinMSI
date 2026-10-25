@@ -190,3 +190,8 @@ outputs/
 results/
 *_evaluation*.txt
 *_evaluation*.csv
+
+# machine-specific settings (see config_local.example.py)
+config_local.py
+# local project notes
+AGENTS.md

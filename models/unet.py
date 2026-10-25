@@ -748,15 +748,20 @@ class PixelShuffleUpBlock(nn.Module):
 
 
 class UNet(nn.Module):
-    def __init__(self, n_channels_in=1, n_channels_out=1, bilinear=True, upscale_factor=1, dropout_rate=0.0, use_norm=True, **kwargs):
+    def __init__(self, n_channels_in=1, n_channels_out=1, bilinear=True, upscale_factor=1, dropout_rate=0.0, use_norm=True,
+                 use_input_residual=False, **kwargs):
         super(UNet, self).__init__()
         self.n_channels_in = n_channels_in
         self.n_channels_out = n_channels_out
         self.dropout_rate = dropout_rate
         self.upscale_factor = upscale_factor
+        # Pixel-space global residual: output = bicubic(LR) + network output, the same formulation
+        # SwinMSI uses. Off by default so that checkpoints trained without it load unchanged
+        # (the U-Net baseline in the original submission predicted the HR image directly).
+        self.use_input_residual = bool(use_input_residual)
 
         base = 64
-        print(f"initializing UNet (base={base}, mode=PixelShuffle(ICNR), NAFBlock)")
+        print(f"initializing UNet (base={base}, mode=PixelShuffle(ICNR), pixel residual={self.use_input_residual})")
 
         self.inc = DoubleConv(n_channels_in, base, dropout_rate=dropout_rate, use_norm=use_norm)
         self.down1 = Down(base, base*2, dropout_rate=dropout_rate, use_norm=use_norm)
@@ -840,11 +845,25 @@ class UNet(nn.Module):
         if target_hr_size is not None and logits.shape[-2:] != target_hr_size:
             logits = F.interpolate(logits, size=target_hr_size, mode='bicubic', align_corners=False)
 
-        # align and add (guard, rarely triggered)
+        # align the bicubic base to the output size (guard, rarely triggered)
         if base.shape[-2:] != logits.shape[-2:]:
             base = F.interpolate(base, size=logits.shape[-2:], mode='bicubic', align_corners=False)
 
+        if self.use_input_residual:
+            return base + logits
         return logits
+
+    def zero_init_reconstruction_head(self):
+        """With the pixel residual on, zero the 1x1 output conv so training starts from
+        output = bicubic(LR), the same zero-init convention used for SwinMSI. Without the
+        residual this is a no-op, keeping the default initialization of the original baseline."""
+        if not self.use_input_residual:
+            print("[UNet] pixel residual off: output head keeps its default initialization")
+            return
+        nn.init.zeros_(self.outc.weight)
+        if self.outc.bias is not None:
+            nn.init.zeros_(self.outc.bias)
+        print("[UNet] zero-initialized the output head (initial output = bicubic(LR))")
 
 
 class DilatedResidualBlock(nn.Module):

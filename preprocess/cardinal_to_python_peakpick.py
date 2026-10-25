@@ -16,8 +16,14 @@ training/evaluation matrices:
     peakFilter(freq.min=0.3)              ->  keep bins in which a peak was DETECTED in
                                               >= 30% of the spectra (Cardinal reads
                                               freq.min as a FRACTION, so 0.3 means 30%)
-    normalize(method="tic")               ->  per-pixel total-ion-current normalization
+    normalize(method="tic")               ->  optional (--tic), OFF by default; see below
     export_to_py.R (RData -> .npy/.csv)   ->  np.save of the (n_pixels, n_features) matrix
+
+NOTE ON NORMALIZATION. cardinal_clean.R queues normalize(method="tic"), but Cardinal applies
+queued steps only when process() is called, and the matrices used in the paper were exported
+without it: they are NOT TIC-normalized (raw peak intensities). This script therefore does not
+normalize by default, so that its output matches those matrices; pass --tic to divide every
+pixel by its total ion current.
 
 NOTE ON EQUIVALENCE. This is an independent reimplementation, not a bit-for-bit port of
 Cardinal: low-level peak-detection details differ, so the feature set it returns is
@@ -157,8 +163,8 @@ def align_peaks(peak_mzs, tol=ALIGN_TOL_DA):
     return np.array(centers)
 
 
-def build_matrix(parser, ref_mzs, tol=ALIGN_TOL_DA):
-    """Extract intensities at the reference m/z (sum within +/- tol/2) and TIC-normalize,
+def build_matrix(parser, ref_mzs, tol=ALIGN_TOL_DA, tic_normalize=False):
+    """Extract intensities at the reference m/z (sum within +/- tol/2), optionally TIC-normalize,
     returning a (n_pixels, n_features) matrix in coordinate order (exactly like export_to_py.R),
     the (x, y) coordinates, and the per-peak occurrence count."""
     C = len(ref_mzs)
@@ -173,16 +179,18 @@ def build_matrix(parser, ref_mzs, tol=ALIGN_TOL_DA):
         mzs = np.asarray(mzs, float); ints = np.asarray(ints, float)
         li = np.searchsorted(mzs, lo); ri = np.searchsorted(mzs, hi)
         row = np.array([ints[a:b].sum() if b > a else 0.0 for a, b in zip(li, ri)], np.float64)
-        tic = row.sum()
-        if tic > 0:
-            row = row / tic  # normalize(method='tic')
+        if tic_normalize:
+            tic = row.sum()
+            if tic > 0:
+                row = row / tic  # normalize(method='tic')
         occ += (row > 0)
         mat[i, :] = row.astype(np.float32)
         coords.append((x, y))
     return mat, coords, occ
 
 
-def process_one(imzml_path, outdir, snr=SNR, freq_min=FREQ_MIN_FRAC, report_only=False, align_tol=ALIGN_TOL_DA):
+def process_one(imzml_path, outdir, snr=SNR, freq_min=FREQ_MIN_FRAC, report_only=False, align_tol=ALIGN_TOL_DA,
+                tic_normalize=False):
     name = os.path.splitext(os.path.basename(imzml_path))[0]
     print(f"\n=== {name} ===")
     p = ImzMLParser(imzml_path)
@@ -211,8 +219,8 @@ def process_one(imzml_path, outdir, snr=SNR, freq_min=FREQ_MIN_FRAC, report_only
     ref = ref[keep]
     print(f"  peakFilter (freq.min={freq_min*100:g}%): {int(keep.sum())} peaks kept")
 
-    mat, coords, _ = build_matrix(p, ref)
-    print(f"  matrix (pixels x features): {mat.shape}")
+    mat, coords, _ = build_matrix(p, ref, tic_normalize=tic_normalize)
+    print(f"  matrix (pixels x features): {mat.shape}, TIC normalization: {'on' if tic_normalize else 'off'}")
 
     # save in the exact format load_r_processed_data() expects (drop-in for export_to_py.R)
     os.makedirs(outdir, exist_ok=True)
@@ -235,6 +243,9 @@ def main():
                     help=f"peakFilter freq.min as a FRACTION of spectra (default {FREQ_MIN_FRAC})")
     ap.add_argument("--report-only", action="store_true", dest="report_only",
                     help="print how many peaks survive each freq.min and exit (no files written)")
+    ap.add_argument("--tic", action="store_true",
+                    help="divide every pixel by its total ion current (off by default; the paper's matrices "
+                         "are not normalized)")
     args = ap.parse_args()
 
     if os.path.isdir(args.input):
@@ -249,7 +260,7 @@ def main():
         outdir = args.outdir or os.path.join(os.path.dirname(os.path.abspath(f)), "python_processed")
         try:
             process_one(f, outdir, snr=args.snr, freq_min=args.freq_min,
-                        report_only=args.report_only, align_tol=args.align_tol)
+                        report_only=args.report_only, align_tol=args.align_tol, tic_normalize=args.tic)
         except Exception as e:
             print(f"  !! failed on {f}: {e}")
 

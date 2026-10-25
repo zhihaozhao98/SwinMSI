@@ -1,22 +1,39 @@
 import os
 import torch
 
-# ===== Paths — EDIT THESE to point to your local data =====
+# Machine-specific settings (local data paths, the experiment to run) can be kept in an
+# untracked config_local.py next to this file: any name defined there overrides the default
+# below. See config_local.example.py. config_local.py is listed in .gitignore.
+try:
+    import config_local as _local_cfg
+except ImportError:
+    _local_cfg = None
+
+
+def _local(name, default):
+    return getattr(_local_cfg, name, default)
+
+
+# ===== Paths — EDIT THESE (or set them in config_local.py) to point to your local data =====
 # Each path can also be overridden without editing this file by setting the
 # corresponding environment variable (MSI_IMZML_FOLDER / MSI_BASE_FOLDER / MSI_REF_MZ_FILE).
 # Must match OUTPUT_DIR in the downsampling script. The R/PSF downsampling pipeline
 # stores results under .../processed_results/data/downsampled-4-psf, so point this
 # at the folder that actually contains those .npy files.
-IMZML_FOLDER = os.environ.get("MSI_IMZML_FOLDER", "path/to/metaspace_data/processed_results/data")
-BASE_FOLDER = os.environ.get("MSI_BASE_FOLDER", "path/to/metaspace_data")
+IMZML_FOLDER = os.environ.get("MSI_IMZML_FOLDER", _local("IMZML_FOLDER", "path/to/metaspace_data/processed_results/data"))
+BASE_FOLDER = os.environ.get("MSI_BASE_FOLDER", _local("BASE_FOLDER", "path/to/metaspace_data"))
 
 # unified reference m/z file produced by the downsampling script
-REF_MZ_FILE = os.environ.get("MSI_REF_MZ_FILE", "path/to/metaspace_data/processed_results/data/downsampled-4-psf-bicubic/cmz.npy")
+REF_MZ_FILE = os.environ.get("MSI_REF_MZ_FILE", _local("REF_MZ_FILE", "path/to/metaspace_data/processed_results/data/downsampled-4-psf-bicubic/cmz.npy"))
 
 # folders of the downsampled data, keyed by factor and method
 DOWNSAMPLED_FOLDERS = {
     2: {'psf': os.path.join(IMZML_FOLDER, "downsampled-2-psf-bicubic", "processed_results", "data")},
-    4: {'psf': os.path.join(IMZML_FOLDER, "downsampled-4-psf-bicubic", "processed_results", "data")},
+    4: {'psf': os.path.join(IMZML_FOLDER, "downsampled-4-psf-bicubic", "processed_results", "data"),
+        # coarse-raster operators of preprocess/make_lr_pairs.py (R2.3 / R3.3): keep every 4th pixel
+        # (same spray spot, larger step) or average each 4x4 block (spray spot as large as the coarse pixel)
+        'decimate': os.path.join(IMZML_FOLDER, "downsampled-4-decimate", "processed_results", "data"),
+        'area': os.path.join(IMZML_FOLDER, "downsampled-4-area", "processed_results", "data")},
     8: {'psf': os.path.join(IMZML_FOLDER, "downsampled-8-psf", "processed_results", "data")}
 }
 
@@ -32,25 +49,30 @@ else:
 
 # ===== Training stage and model =====
 PROGRESSIVE_TRAINING = False
-CURRENT_STAGE = 4
+CURRENT_STAGE = _local("CURRENT_STAGE", 4)
 PRETRAINED_MODEL_PATH = None
 DOWNSAMPLE_FACTOR = CURRENT_STAGE
-DOWNSAMPLE_METHOD = 'psf'
+DOWNSAMPLE_METHOD = _local("DOWNSAMPLE_METHOD", 'psf')   # 'psf' = manuscript pairs; 'decimate' / 'area' = coarse-raster operators
 USE_PROGRESSIVE_MODEL = False
 # ===== Backbone =====
-# 'SwinIR' / 'SwinIR_Lightweight' (~12M params, recommended starting point)
-# 'SwinIR_Classical' (~28M params, stronger but slower, needs more data)
-# 'UNet' (legacy, converges below bicubic on MSI SR, not recommended)
+# 'SwinIR_Classical'   (11.9 M params: embed dim 180, six RSTB x six Swin layers) = SwinMSI in the paper
+# 'SwinIR_Lightweight' (0.9 M params: embed dim 60, four RSTB) smaller variant, not used in the paper
+#                      ('SwinIR' is an alias of the lightweight variant)
+# 'UNet'               convolutional U-Net baseline; UNET_INPUT_RESIDUAL adds the pixel residual
 # 'UNet_4x_Progressive' (legacy progressive training)
-MODEL_TYPE = 'SwinIR_Lightweight'
+# 'MOSR'               RRDBNet backbone of MOSR (fairness fine-tuning run)
+MODEL_TYPE = _local("MODEL_TYPE", 'SwinIR_Classical')
+# U-Net only: add the same pixel-space residual as SwinMSI (output = bicubic(LR) + network output).
+# The U-Net baseline of the original submission was trained WITHOUT it (the flag did not exist then).
+UNET_INPUT_RESIDUAL = _local("UNET_INPUT_RESIDUAL", False)
 # Warm-start path for MODEL_TYPE = 'MOSR' (the released ESRGAN/RRDBNet checkpoint).
 # Only used when MODEL_TYPE == 'MOSR'; also set USE_PIXEL_RESIDUAL = False for it.
 MOSR_PRETRAINED = os.environ.get("MOSR_PRETRAINED", "path/to/MOSR/pretrained_models/MOSR.2.0.pth")  # the released ESRGAN/RRDBNet MOSR checkpoint
 
 # ===== Patches and data processing =====
-PATCH_SIZE_LR = 64
+PATCH_SIZE_LR = _local("PATCH_SIZE_LR", 64)
 PATCH_SIZE_HR = PATCH_SIZE_LR * DOWNSAMPLE_FACTOR
-STEP_FACTOR = 0.25
+STEP_FACTOR = _local("STEP_FACTOR", 0.25)
 STEP_LR = int(PATCH_SIZE_LR * STEP_FACTOR)
 STEP_HR = int(PATCH_SIZE_HR * STEP_FACTOR)
 MAX_PATCHES_PER_FILE = 500000
@@ -72,7 +94,11 @@ RANDOM_SEED = 42
 #               split and prevents train/test leakage. RECOMMENDED.
 #   'patch'   = legacy behavior: pool all patches and shuffle globally (fast, but patches
 #               from the same image can land in both train and test -> leakage).
-SPLIT_LEVEL = 'dataset'
+#   'patch_heldout' = HELD_OUT_TEST_FILES and EXCLUDE_TRAIN_KEYWORDS are removed first, then
+#               the patches of all remaining datasets are shuffled into train/val. The test
+#               data never reach training; validation overlaps training spatially, so use it
+#               for monitoring and train for the fixed schedule.
+SPLIT_LEVEL = _local("SPLIT_LEVEL", 'dataset')
 # Dataset basenames (substring match, no extension) that must be held out as the TEST set
 # and are NEVER used for training/validation. Put the reported benchmark image(s) here so
 # the evaluation is on genuinely unseen data. Leave empty [] for a random dataset-level split.
@@ -84,7 +110,7 @@ HELD_OUT_TEST_FILES = ['2018_01_22_DESIMousebrain_coronal']
 #   []                      = use every dataset      -> full-dataset MAIN-BENCHMARK model
 #   ['kidney', 'kidnezz']   = hold kidney out (60/70) -> BRAIN-ONLY cross-organ model
 # NOTE: set this back to [] before training/committing the main-benchmark model.
-EXCLUDE_TRAIN_KEYWORDS = []
+EXCLUDE_TRAIN_KEYWORDS = _local("EXCLUDE_TRAIN_KEYWORDS", [])
 
 MZ_TOLERANCE = 0.1
 
@@ -145,8 +171,8 @@ INFERENCE_SKIP_REINJECT_ALPHA = 0.0
 CONV_BIAS_WITH_NORM = False
 CONV_BIAS_NO_NORM = False
 BATCH_SIZE = 16        # SwinIR_Classical x2 OOMs at batch=32 on a 24GB 4090; 16 is stable
-LEARNING_RATE = 1e-4   # matches the original SwinIR recipe; 5e-5 was too low for the Char+0.3*SSIM loss
-NUM_EPOCHS = 300       # phase 1: 300ep@1e-4, then phase 2: 100ep@1e-5 fine-tune
+LEARNING_RATE = _local("LEARNING_RATE", 1e-4)   # matches the original SwinIR recipe; 5e-5 was too low for the Char+0.3*SSIM loss
+NUM_EPOCHS = _local("NUM_EPOCHS", 300)          # phase 1: 300ep@1e-4, then phase 2: 100ep@1e-5 fine-tune
 PATIENCE = 30
 
 # ===== Per-epoch batch cap (bounds epoch length) =====
@@ -167,7 +193,7 @@ LOSS_TYPE = 'comprehensive'
 LOSS_DEBUG_INTERVAL = 0
 # deterministic regression path without dropout
 DROPOUT_RATE = 0.0
-CHECKPOINT_INTERVAL = 50
+CHECKPOINT_INTERVAL = _local("CHECKPOINT_INTERVAL", 50)
 ASSERT_LINEAR_OUTPUT_HEAD = True
 SR_HEAD_POST_SHUFFLE_ACTIVATION = False
 
@@ -205,7 +231,7 @@ LATENT_AE_LPIPS_NET = 'vgg'  # 'alex' is lighter, 'vgg' is heavier
 LATENT_OUTPUT_RESIDUAL = False
 # pixel-space global residual: output = bicubic(LR) + UNet(x_t, t, lr_cond); the model
 # then only needs to learn the high-frequency residual, with bicubic as a lower bound
-USE_PIXEL_RESIDUAL = True
+USE_PIXEL_RESIDUAL = _local("USE_PIXEL_RESIDUAL", True)
 # latent scale calibration (enable before retraining diffusion_only; keep 1.0 for old models)
 LATENT_SCALE_FACTOR = 0.62
 
@@ -312,13 +338,13 @@ REDIRECT_STDOUT_TO_FILE = False
 
 # ===== Non-interactive mode (one-click "Run Python File") =====
 # when on, main.py skips all input() prompts and uses the NONINTERACTIVE_* defaults
-NONINTERACTIVE_MODE = True
+NONINTERACTIVE_MODE = _local("NONINTERACTIVE_MODE", True)
 # data-source strategy: 'auto' = load the default pkl if present, else reprocess
 #            'load'  = force load from NONINTERACTIVE_DATA_LOAD_PATH
 #            'reprocess' = force reprocessing of the imzML
-NONINTERACTIVE_DATA_STRATEGY = 'auto'
-NONINTERACTIVE_DATA_LOAD_PATH = None      # None = default path under RESULTS_FOLDER
-NONINTERACTIVE_DATA_SAVE_PATH = None      # None = do not save; otherwise an absolute path
+NONINTERACTIVE_DATA_STRATEGY = _local("NONINTERACTIVE_DATA_STRATEGY", 'auto')
+NONINTERACTIVE_DATA_LOAD_PATH = _local("NONINTERACTIVE_DATA_LOAD_PATH", None)  # None = default path under RESULTS_FOLDER
+NONINTERACTIVE_DATA_SAVE_PATH = _local("NONINTERACTIVE_DATA_SAVE_PATH", None)  # None = do not save; otherwise an absolute path
 NONINTERACTIVE_MANUAL_FILTER = False      # no manual filtering in non-interactive mode
 NONINTERACTIVE_OVERWRITE_LOADED_PKL = False  # whether to write back the loaded pkl after training
 
@@ -371,14 +397,39 @@ EVAL_MOSR_HOTSPOT_PERCENTILE = 99.0
 REAL_VAL_ENABLE = True
 REAL_VAL_SPLIT = 'val'              # 'val' | 'test' (use 'val')
 REAL_VAL_EVERY = 10                 # run real evaluation every N epochs (also at start and end)
-REAL_VAL_MAX_CHANNELS = 64          # number of validation channels sampled
+REAL_VAL_MAX_CHANNELS = 64          # number of validation channels sampled (legacy mode only)
+# >0: take up to this many channels from EVERY validation dataset (those covered by the most
+# patches), so checkpoint selection weights all validation datasets equally. 0 = legacy: the
+# REAL_VAL_MAX_CHANNELS channels with the most patches overall, which with a dataset-level split
+# can all come from one or two large validation images.
+REAL_VAL_PER_DATASET_CHANNELS = _local("REAL_VAL_PER_DATASET_CHANNELS", 8)
 REAL_VAL_MONITOR_METRIC = 'psnr'    # 'psnr' | 'ssim' | 'pcc' | 'mae' | 'mse' | 'lpips' | 'niqe'
 REAL_VAL_MONITOR_USE_TOP_K = True   # True = pick best by Top-K metric; False = by All Valid
-_EXCL_TAG = "_brainonly" if EXCLUDE_TRAIN_KEYWORDS else ""
-# keep non-SwinIR backbones (e.g. the MOSR fairness run) in their own folder so they
-# never overwrite the main SwinMSI/U-Net checkpoints
-_MODEL_TAG = "_mosr_ft" if MODEL_TYPE == 'MOSR' else ""
-RESULTS_FOLDER = os.path.join(BASE_FOLDER, f"results_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}_progressive{_EXCL_TAG}{_MODEL_TAG}")  # _brainonly keeps the kidney-held-out run separate from the full-70 model
+# 'dataset_mean' = mean over validation datasets of each dataset's mean metric (needs
+# REAL_VAL_PER_DATASET_CHANNELS > 0); 'pooled' = the legacy Top-K / All Valid pooled over channels
+REAL_VAL_MONITOR_SCOPE = _local("REAL_VAL_MONITOR_SCOPE", 'dataset_mean')
+# Metric protocol used for checkpoint selection only (the reported metrics still follow
+# EVAL_PROTOCOL). 'legacy_masked' scores the tissue region (HR > 0.1% of the channel maximum);
+# 'mosr' scores the whole image, which in sparse MSI is dominated by empty background and therefore
+# favours leaving the bicubic input untouched. 'inherit' = use EVAL_PROTOCOL.
+REAL_VAL_PROTOCOL = _local("REAL_VAL_PROTOCOL", 'legacy_masked')
+if any('kidn' in str(k).lower() for k in EXCLUDE_TRAIN_KEYWORDS):
+    _EXCL_TAG = "_brainonly"
+elif EXCLUDE_TRAIN_KEYWORDS:
+    _EXCL_TAG = "_excl"
+else:
+    _EXCL_TAG = ""
+# keep non-SwinIR backbones (the MOSR fairness run, the U-Net baselines) in their own folders
+# so they never overwrite the main SwinMSI checkpoints
+if MODEL_TYPE == 'MOSR':
+    _MODEL_TAG = "_mosr_ft"
+elif MODEL_TYPE in ('UNet', 'UNet_4x_Progressive'):
+    _MODEL_TAG = "_unet_res" if UNET_INPUT_RESIDUAL else "_unet"
+else:
+    _MODEL_TAG = ""
+# optional extra suffix for the results folder (e.g. "_split_dataset"), set in config_local.py
+RUN_TAG = os.environ.get("MSI_RUN_TAG", _local("RUN_TAG", ""))
+RESULTS_FOLDER = os.path.join(BASE_FOLDER, f"results_x{CURRENT_STAGE}_{DOWNSAMPLE_METHOD}_progressive{_EXCL_TAG}{_MODEL_TAG}{RUN_TAG}")  # _brainonly keeps the kidney-held-out run separate from the full-70 model
 # Only create the results folder once a real data location is configured, so that
 # `import config` stays side-effect-free when BASE_FOLDER is still the placeholder path
 # (e.g. a reviewer running examples/smoke_test.py before pointing at any data).
@@ -469,8 +520,8 @@ def update_stage_config(stage, downsample_method=None):
         raise ValueError("training stage must be 2, 4 or 8")
 
     if downsample_method is not None:
-        if downsample_method not in ['average', 'skip', 'psf']:
-            raise ValueError("downsample method must be 'average', 'skip' or 'psf'")
+        if downsample_method not in ['average', 'skip', 'psf', 'decimate', 'area']:
+            raise ValueError("downsample method must be 'average', 'skip', 'psf', 'decimate' or 'area'")
         DOWNSAMPLE_METHOD = downsample_method
 
     CURRENT_STAGE = stage

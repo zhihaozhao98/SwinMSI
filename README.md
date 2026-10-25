@@ -153,17 +153,18 @@ from anywhere in the project.
 ## Data and model weights
 
 Public training data are 70 high-resolution MSI datasets in imzML format from
-[METASPACE](https://metaspace2020.eu) (60 rodent-brain and 10 kidney sections). They
+[METASPACE](https://metaspace2020.eu) (58 rodent-brain and 12 kidney sections). They
 can be browsed and downloaded from the METASPACE website, or queried programmatically with
 the [`metaspace2020`](https://pypi.org/project/metaspace2020/) Python client. Low-resolution
 inputs are synthesized retrospectively by Gaussian point-spread-function blur followed by
 4× bicubic downsampling.
 
-The self-acquired DESI-MSI datasets (rat brain, kidney, and testis; 200 µm and 50 µm
-imzML) are released on Hugging Face:
+The self-acquired DESI-MSI datasets (rat brain, kidney, and testis, 200 µm and 50 µm
+imzML; and the rats after middle cerebral artery occlusion with their controls as HDI peak
+lists) are released on Hugging Face:
 [huggingface.co/datasets/ZhihaoZhao/MSI-SuperRes-DESI](https://huggingface.co/datasets/ZhihaoZhao/MSI-SuperRes-DESI)
-(CC-BY-4.0). The trained model weights (SwinMSI, U-Net, BBDM, and LDM) are available on
-Hugging Face:
+(CC-BY-4.0). The trained model weights (SwinMSI, U-Net, BBDM, LDM, and the brain-only
+SwinMSI and U-Net models used for the kidney test) are available on Hugging Face:
 [huggingface.co/ZhihaoZhao/SwinMSI-weights](https://huggingface.co/ZhihaoZhao/SwinMSI-weights)
 (CC-BY-4.0).
 
@@ -177,9 +178,10 @@ variables).
 ### 0. Peak-pick imzML without R (optional)
 
 The MSI matrices published with this work were peak-picked with the R package Cardinal.
-The same four-step pipeline (per-spectrum MAD peak picking at SNR = 3, alignment onto a
-common m/z axis, occurrence filtering at 30 %, and TIC normalization) is also provided as
-a pure-Python equivalent — **no R installation required**:
+The same pipeline (per-spectrum MAD peak picking at SNR = 3, alignment onto a common m/z
+axis, and occurrence filtering at 30 %) is also provided as a pure-Python equivalent —
+**no R installation required**. Like the matrices used in the paper, its output is not
+intensity-normalized by default; pass `--tic` to divide every pixel by its total ion current:
 
 ```bash
 python preprocess/cardinal_to_python_peakpick.py INPUT.imzML --outdir OUT

@@ -150,8 +150,9 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Progressive super-resolution training")
     parser.add_argument('--stage', type=int, choices=[2, 4, 8], default=CURRENT_STAGE,
                         help='training stage (2, 4 or 8)')
-    parser.add_argument('--method', type=str, choices=['average', 'skip', 'psf'], default=DOWNSAMPLE_METHOD,
-                        help='downsampling method (average / skip / psf)')
+    parser.add_argument('--method', type=str, choices=['average', 'skip', 'psf', 'decimate', 'area'],
+                        default=DOWNSAMPLE_METHOD,
+                        help='downsampling method (average / skip / psf / decimate / area)')
     parser.add_argument('--progressive', action='store_true', 
                         help='enable progressive training (load the previous-stage model)')
     parser.add_argument('--model_path', type=str, default=None,
@@ -200,6 +201,8 @@ def parse_args():
                         help='DataLoader timeout (seconds) to avoid hanging forever')
     parser.add_argument('--no_pin_memory', action='store_true',
                         help='disable pin_memory')
+    parser.add_argument('--memmap_dataset', action='store_true',
+                        help='keep the memory-mapped dataset when using workers=0')
     # if not passed, use the config default (not a forced False)
     parser.add_argument('--persistent_workers', action='store_true',
                         help='enable persistent workers (only when workers>0; defaults to config.DATALOADER_PERSISTENT_WORKERS)')
@@ -624,19 +627,50 @@ def create_model():
                     in_ch = 1
                     sf = DOWNSAMPLE_FACTOR
 
-                print(f"[ModelConfig] UNet in_ch={in_ch}, upscale_factor={sf}, method={DOWNSAMPLE_METHOD}")
+                unet_residual = bool(getattr(cfg_module, 'UNET_INPUT_RESIDUAL', False))
+                print(f"[ModelConfig] UNet in_ch={in_ch}, upscale_factor={sf}, method={DOWNSAMPLE_METHOD}, "
+                      f"pixel residual={unet_residual}")
 
                 model = UNet(
                     n_channels_in=in_ch,
                     n_channels_out=1,
                     upscale_factor=sf,
-                    dropout_rate=DROPOUT_RATE
+                    dropout_rate=DROPOUT_RATE,
+                    use_input_residual=unet_residual,
                 )
 
     return model
 
+def _noninteractive_data_setup():
+    """Data-source choice without input() prompts, driven by the NONINTERACTIVE_* settings in config."""
+    strategy = str(getattr(cfg_module, 'NONINTERACTIVE_DATA_STRATEGY', 'auto')).lower()
+    load_path = getattr(cfg_module, 'NONINTERACTIVE_DATA_LOAD_PATH', None) or \
+        os.path.join(RESULTS_FOLDER, f"preprocessed_data_df{DOWNSAMPLE_FACTOR}.pkl")
+    save_path = getattr(cfg_module, 'NONINTERACTIVE_DATA_SAVE_PATH', None)
+    manual_filter = bool(getattr(cfg_module, 'NONINTERACTIVE_MANUAL_FILTER', False))
+
+    if strategy == 'reprocess':
+        data_load_path = None
+    elif strategy == 'load':
+        if not os.path.exists(load_path):
+            print(f"error: NONINTERACTIVE_DATA_LOAD_PATH does not exist: {load_path}")
+            exit(1)
+        data_load_path = load_path
+    else:  # 'auto'
+        data_load_path = load_path if os.path.exists(load_path) else None
+
+    print("\n=== data source (non-interactive) ===")
+    print(f"strategy: {strategy}")
+    print(f"load: {data_load_path if data_load_path else 'reprocess from the imzML/npy data'}")
+    print(f"save: {save_path if save_path else 'not saved'}")
+    return data_load_path, save_path, manual_filter, None
+
+
 def setup_user_interactions():
     """Handle all interactive user options."""
+    if getattr(cfg_module, 'NONINTERACTIVE_MODE', False):
+        return _noninteractive_data_setup()
+
     # === data-loading options ===
     print("\n=== data-loading options ===")
     print("1. load previously saved preprocessed data")
@@ -972,6 +1006,8 @@ def save_and_suggest_next_stage(model, train_losses, val_losses, test_losses, fu
         'bbdm_model_mean_type': mean_t,
         'bbdm_model_var_type': var_t,
         'use_pixel_residual': bool(getattr(cfg_module, 'USE_PIXEL_RESIDUAL', False)),
+        # the U-Net applies the pixel residual only when this is True (see models/unet.py)
+        'unet_input_residual': bool(getattr(model, 'use_input_residual', False)) if type(model).__name__ == 'UNet' else None,
         'file_log_params': file_log_params,
         'file_log_params_usage': 'training_record_only',
         'dataset_global_log_params': dataset_global_log,
@@ -1377,7 +1413,13 @@ def main():
         data_load_path = None
 
     # when loading old data, optionally overwrite-save an upgraded version
-    if data_load_path and not data_save_path:
+    if data_load_path and not data_save_path and getattr(cfg_module, 'NONINTERACTIVE_MODE', False):
+        if getattr(cfg_module, 'NONINTERACTIVE_OVERWRITE_LOADED_PKL', False):
+            data_save_path = data_load_path
+            print(f"\n[!] non-interactive: will overwrite the loaded cache after training: {data_save_path}")
+        else:
+            print(f"\n[!] non-interactive: the loaded cache is used read-only and will not be overwritten: {data_load_path}")
+    elif data_load_path and not data_save_path:
         print(f"\n[!] loaded file: {data_load_path}")
         overwrite_choice = input("    overwrite this file with the recomputed data (incl. min/max)? [Y/n]: ").strip().lower()
         if overwrite_choice == '' or overwrite_choice == 'y':
@@ -1480,7 +1522,7 @@ def main():
           f"timeout={TIMEOUT}, persistent_workers={PERSISTENT}, "
           f"prefetch_factor={(PREFETCH if PREFETCH is not None else 'N/A')}")
 
-    if NUM_WORKERS > 0:
+    if NUM_WORKERS > 0 or args.memmap_dataset:
         from data_utils.memmap_pairs_dataset import MemmapPairsDataset
 
         def _memmap_meta(store, name: str):
@@ -1555,6 +1597,8 @@ def main():
                 _ds.global_reference_mzs = _ref
             print(f"[RealVal-fix] attached patch_source_info (n={0 if _psi is None else len(_psi)}) "
                   f"and global_reference_mzs (n={0 if _ref is None else len(_ref)}) to the memmap datasets")
+            if NUM_WORKERS == 0:
+                print("[DataLoader] original memmap dataset retained with single-process loading")
 
     # actually create the DataLoader here (otherwise train_dataloader is undefined)
     train_dataloader = DataLoader(
@@ -1652,8 +1696,7 @@ def main():
                 print("  └─ expected initial SSIM ~ 0.85 (vs ~0.5 from random init)")
         elif bool(USE_PIXEL_RESIDUAL) and (not USE_DIFFUSION) and hasattr(model, 'zero_init_reconstruction_head'):
             model.zero_init_reconstruction_head()
-            print("[from scratch] zero-initialized the SwinIR reconstruction head")
-            print("  └─ initial output = bilinear(LR) + 0; the model only learns the high-frequency residual")
+            print("[from scratch] reconstruction-head init done (see the model message above)")
 
     # train the model
     # weight_decay=1e-2: strong regularization; Dropout is controlled by config.DROPOUT_RATE (eval() disables it at inference)

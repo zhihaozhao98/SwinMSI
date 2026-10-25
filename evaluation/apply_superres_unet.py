@@ -527,6 +527,8 @@ def load_model(model_path, device):
                 # sync the pixel-residual switch (supports old ckpts storing it at the top level)
                 if 'use_pixel_residual' not in config and 'use_pixel_residual' in model_info:
                     config['use_pixel_residual'] = model_info['use_pixel_residual']
+                if 'unet_input_residual' not in config and 'unet_input_residual' in model_info:
+                    config['unet_input_residual'] = model_info['unet_input_residual']
                 # ===============================================
             else:
                 state_dict = model_info if isinstance(model_info, dict) else model_info
@@ -568,6 +570,9 @@ def load_model(model_path, device):
             uses_groupnorm = model_config.get('uses_groupnorm', True)
             stable_for_small_batch = model_config.get('stable_for_small_batch', True)
             use_pixel_residual = bool(config.get('use_pixel_residual', False))
+            # U-Net: the residual is applied only for checkpoints that record unet_input_residual=True.
+            # Older U-Net checkpoints carry use_pixel_residual=True but were trained without it.
+            unet_input_residual = bool(config.get('unet_input_residual') or False)
 
             # read/infer dropout_rate and use it when building the model to avoid layer-index misalignment
             sd_keys = list(state_dict.keys()) if isinstance(state_dict, dict) else []
@@ -755,7 +760,8 @@ def load_model(model_path, device):
                         n_channels_in=cond_channels,
                         n_channels_out=1,
                         upscale_factor=int(sr_factor_model),
-                        dropout_rate=dropout_rate
+                        dropout_rate=dropout_rate,
+                        use_input_residual=unet_input_residual,
                     )
 
                 if m is not None:
