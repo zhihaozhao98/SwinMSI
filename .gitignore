@@ -173,6 +173,9 @@ CLAUDE.md
 *.pt
 *.ckpt
 *.safetensors
+weights/
+*_SwinMSI/
+*_SwinMSI_check/
 
 # MSI / imaging data and cached arrays (distribute separately, not via git)
 *.imzML
@@ -183,6 +186,9 @@ CLAUDE.md
 *.npz
 *.pkl
 *.memmap
+# ... except the small example dataset of the user guide
+!examples/demo/*.imzML
+!examples/demo/*.ibd
 
 # Experiment outputs / logs
 runs/

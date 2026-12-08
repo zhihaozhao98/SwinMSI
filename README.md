@@ -27,17 +27,32 @@ plain Charbonnier loss and a parameter-free pixel-space residual connection** �
 highest quantitative fidelity, outperforming convolutional (U-Net), diffusion-based
 (BBDM, LDM), and transfer-learning (MOSR) baselines.
 
-> **Two ways to try SwinMSI:**
->
-> **1. In your browser, no install (quickest).** Open the
-> [Colab notebook](https://colab.research.google.com/github/zhihaozhao98/SwinMSI/blob/main/examples/quickstart_colab.ipynb)
-> (`examples/quickstart_colab.ipynb`), set **Runtime → Change runtime type → GPU**, then
-> **Runtime → Run all**. It downloads a real DESI acquisition and the trained SwinMSI
-> checkpoint from Hugging Face, runs one ×4 reconstruction, and shows the low-resolution
-> input, the SwinMSI result, and the real high-resolution reference side by side.
->
-> **2. Locally.** Follow [Installation](#installation) below (one-command `uv` setup), then
-> run `uv run python examples/smoke_test.py` for a 30-second environment check.
+## Use SwinMSI on your own data
+
+No programming is needed. The **[user guide](docs/USER_GUIDE.md)** explains every step for MSI
+researchers, including how to prepare the data, how to test SwinMSI on your type of tissue, and
+what to do if something goes wrong.
+
+- **In the web browser (nothing to install):** open the Colab notebook
+  **[SwinMSI on your own data](https://colab.research.google.com/github/zhihaozhao98/SwinMSI/blob/main/examples/your_data_colab.ipynb)**
+  and click through its four steps.
+- **On Windows:** [download](https://github.com/zhihaozhao98/SwinMSI/archive/refs/heads/main.zip) and
+  extract SwinMSI, then drag your `.imzML` file onto **`SwinMSI.bat`**.
+- **On any system, with one command** (after installing [uv](https://docs.astral.sh/uv/)):
+
+  ```bash
+  uv run swinmsi_sr.py mydata.imzML
+  ```
+
+SwinMSI finds the main ions in the file, reconstructs their images on a 4× finer grid, and saves
+them as pictures and as a new imzML dataset. It runs with or without a graphics card. A small
+example dataset is in `examples/demo`.
+
+The notebook [`examples/quickstart_colab.ipynb`](https://colab.research.google.com/github/zhihaozhao98/SwinMSI/blob/main/examples/quickstart_colab.ipynb)
+reproduces the demonstration of the paper: it downloads a real 50 µm DESI acquisition, simulates
+the low-resolution input, and shows the input, the SwinMSI result, and the measurement side by side.
+
+The rest of this page describes how to reproduce the benchmark and train the models.
 
 ## Methods benchmarked
 
@@ -50,6 +65,9 @@ highest quantitative fidelity, outperforming convolutional (U-Net), diffusion-ba
 | Transfer learning | MOSR (ESRGAN/RRDBNet backbone, applied single-modally) |
 
 ## Installation
+
+This installs the full environment of the paper, for training and evaluation. (To apply SwinMSI to
+your own data, see [above](#use-swinmsi-on-your-own-data) instead.)
 
 The environment is managed with [**uv**](https://docs.astral.sh/uv/). `pyproject.toml`
 declares the dependencies and `uv.lock` pins the exact resolved versions, so the
@@ -99,21 +117,25 @@ OK: environment and model run correctly (4x super-resolution).
 Run any other command inside the environment by prefixing it with `uv run`, e.g.
 `uv run python train/main.py`.
 
-Tested with Python 3.13 and PyTorch 2.5.1 (CUDA 12.1) on a single NVIDIA RTX 4090 (BF16).
-Python 3.13 is the newest version supported by the pinned PyTorch 2.5.1 build; Python 3.14
-is not yet covered by official PyTorch wheels, so the environment targets 3.13.
+The environment uses Python 3.11 or 3.12 and PyTorch 2.5.1 (CUDA 12.1); the paper's results were
+obtained on a single NVIDIA RTX 4090 (BF16). uv downloads a suitable Python if none is installed.
 `lpips` / `pyiqa` are optional (imported only when the LPIPS metric is computed).
 
 ## Repository structure
 
 ```
 .
+├── swinmsi_sr.py               # Apply SwinMSI to your own imzML data (one command)
+├── SwinMSI.bat                 # The same for Windows, by drag and drop
+├── docs/USER_GUIDE.md          # Step-by-step guide for MSI researchers
 ├── config.py                   # All configuration (paths, model, training)
 ├── pyproject.toml              # uv / PEP 621 project + dependencies
 ├── global_norm_params.json     # Saved global normalization parameters
 ├── examples/
 │   ├── smoke_test.py           # Environment check: build model + 4× forward pass
-│   └── quickstart_colab.ipynb  # One-click ×4 SR demo (auto-downloads data + weights)
+│   ├── your_data_colab.ipynb   # Colab notebook for your own data
+│   ├── quickstart_colab.ipynb  # Demonstration of the paper (auto-downloads data + weights)
+│   └── demo/                   # Small example dataset (rat brain, DESI, 200 µm)
 ├── train/
 │   ├── main.py                 # Training entry point
 │   ├── training.py             # Training / fine-tuning loop
