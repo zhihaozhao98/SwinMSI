@@ -35,10 +35,15 @@ No data at hand? Use the example in the folder `examples/demo` (rat brain, DESI,
 
 Nothing is installed on your computer. You need a Google account.
 
-1. Open **[SwinMSI on your own data](https://colab.research.google.com/github/zhihaozhao98/SwinMSI/blob/main/examples/your_data_colab.ipynb)**.
+1. Open **[SwinMSI on your own data](https://colab.research.google.com/github/zhihaozhao98/SwinMSI/blob/main/examples/SwinMSI_on_your_own_data.ipynb)**.
 2. Run the four steps one after another by clicking the round ▶ button of each step:
    *prepare*, *choose your data*, *run*, *save the results*.
    If a window warns that the notebook is from GitHub, click *Run anyway*.
+
+The page asks Colab for a graphics card (GPU), which makes step 3 faster. If none is free,
+SwinMSI runs on the processor (CPU), only more slowly; the example then takes about 3 minutes.
+Step 1 shows which one is used. To choose yourself, use the menu *Runtime → Change runtime type*
+(*T4 GPU* or *CPU*) before step 1.
 
 Datasets up to about 500 MB can be uploaded directly. For larger ones, copy both files to your
 Google Drive first and choose *Google Drive* in step 2.

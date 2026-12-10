@@ -34,7 +34,7 @@ researchers, including how to prepare the data, how to test SwinMSI on your type
 what to do if something goes wrong.
 
 - **In the web browser (nothing to install):** open the Colab notebook
-  **[SwinMSI on your own data](https://colab.research.google.com/github/zhihaozhao98/SwinMSI/blob/main/examples/your_data_colab.ipynb)**
+  **[SwinMSI on your own data](https://colab.research.google.com/github/zhihaozhao98/SwinMSI/blob/main/examples/SwinMSI_on_your_own_data.ipynb)**
   and click through its four steps.
 - **On Windows:** [download](https://github.com/zhihaozhao98/SwinMSI/archive/refs/heads/main.zip) and
   extract SwinMSI, then drag your `.imzML` file onto **`SwinMSI.bat`**.
@@ -133,7 +133,7 @@ obtained on a single NVIDIA RTX 4090 (BF16). uv downloads a suitable Python if n
 ├── global_norm_params.json     # Saved global normalization parameters
 ├── examples/
 │   ├── smoke_test.py           # Environment check: build model + 4× forward pass
-│   ├── your_data_colab.ipynb   # Colab notebook for your own data
+│   ├── SwinMSI_on_your_own_data.ipynb  # Colab notebook for your own data
 │   ├── quickstart_colab.ipynb  # Demonstration of the paper (auto-downloads data + weights)
 │   └── demo/                   # Small example dataset (rat brain, DESI, 200 µm)
 ├── train/
