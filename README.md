@@ -144,6 +144,7 @@ obtained on a single NVIDIA RTX 4090 (BF16). uv downloads a suitable Python if n
 ├── evaluation/
 │   ├── apply_superres_unet.py  # Apply a trained model + Top-50 evaluation pipeline
 │   ├── apply_with_real_lrhr.py # Real adjacent-section / self-downsample evaluation
+│   ├── feature_agreement.py    # Feature-by-feature agreement with the HR image (Table 3)
 │   ├── evaluate_model.py       # Model evaluation utilities
 │   ├── bilinear_baseline.py    # Interpolation baselines (bilinear / bicubic)
 │   ├── ae_only_recon_check.py  # Autoencoder reconstruction check (for LDM)
@@ -265,6 +266,10 @@ python evaluation/apply_superres_unet.py --help
 
 # Real-data evaluation (controlled self-downsampling or adjacent-section comparison)
 python evaluation/apply_with_real_lrhr.py --model swinir --self_downsample ...
+
+# Feature-by-feature agreement with the measured HR image (Table 3 and Method S13):
+# boundaries, fine structures, FRC, segmentation (ARI), ion intensities, uncertainty
+python evaluation/feature_agreement.py --hr HR.npy --weights unet_best_model-399.pth --tta
 ```
 
 ## Evaluation protocol
@@ -274,6 +279,14 @@ all methods are compared under a **Top-50 protocol**: channels are ranked by
 `total intensity × largest-connected-component fraction`, and the 50 highest-scoring
 (strong, spatially coherent) channels are evaluated with per-image 99th-percentile
 normalization. Reported metrics are PSNR, SSIM, Pearson correlation (PCC), and LPIPS.
+
+To show which measurements benefit from super-resolution, `evaluation/feature_agreement.py`
+compares the LR image, bicubic interpolation, and the reconstruction with the HR image
+feature by feature: the location of fine-scale boundaries and fine structures (F1 score),
+detail above the LR sampling limit (Fourier ring correlation), the agreement of a k-means
+segmentation (adjusted Rand index), the intensity and contrast of fine structures, and the
+share of the error found by the test-time-augmentation uncertainty map. The definitions are
+given at the top of the script.
 
 ## Citation
 
