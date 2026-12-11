@@ -4,7 +4,7 @@
 This is the evaluation behind Table 3 and Table S21 of the paper (Method S13 of the
 Supporting Information). The low-resolution (LR) image, bicubic interpolation of it and
 a reconstruction are compared with the measured high-resolution (HR) image, one ion
-image (m/z channel) at a time and only inside the tissue.
+image (m/z channel) at a time and, except for the FRC, only inside the tissue.
 
 Spatial features
   boundary_f1      F1 score of fine-scale boundaries: the 10% of tissue pixels with the
@@ -13,7 +13,8 @@ Spatial features
   fine_f1          F1 score of fine structures: the 5% of tissue pixels with the largest
                    white top-hat (7 x 7 pixels, after Gaussian smoothing with sigma = 0.7
                    pixels; components of at least 10 pixels), matched within 1.5 pixels.
-  frc              Fourier ring correlation with the HR image, averaged over
+  frc              Fourier ring correlation with the HR image, computed on the whole image
+                   (mean-subtracted and multiplied by a Hann window) and averaged over
                    0.5/factor < f <= 0.40 cycles per HR pixel, i.e. above the sampling
                    limit of the LR image (0.125 for x4).
   ari              adjusted Rand index of a k-means segmentation of all evaluated channels
